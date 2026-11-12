@@ -11,6 +11,14 @@
 # Raw-socket scanners (masscan, naabu SYN mode) need CAP_NET_RAW at runtime.
 # Uncomment cap_add below to enable them; otherwise use connect scans
 # (e.g. `naabu -s c`). Leaving it commented keeps the hardened default.
+#
+# Recommended agent configuration (the "C10" winner of the tools/skills/prompt
+# eval in audit/local-qwen-eval-report.md): improved goal + planner/worker
+# orchestration prompts + offensive tools enabled, with skills OFF. Apply it to
+# the running instance once after `up` (idempotent, re-runnable):
+#   scripts/apply_recommended_config.py http://127.0.0.1:<port> <token_file>
+# It enables the custom tools, disables skill visibility, steers the planner and
+# worker prompts, and adds a "Recommended (C10)" task template with the improved goal.
 
 services:
   deadfall:
