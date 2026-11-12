@@ -1,0 +1,284 @@
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from typing import Any
+
+from deadfall.agent.session import AgentSession
+from deadfall.agent.worker import WorkerAgent, IntentResult
+from deadfall.agent.prompt import build_system_prompt
+from deadfall.llmpool.pool import LLMPool
+from deadfall.agent.tools import ToolRegistry
+from deadfall.agent.graph_nodes import hydrate, text as node_text
+from deadfall.agent.hooks import HookRegistry
+from deadfall.agent.permission import PermissionContext
+
+log = logging.getLogger("deadfall.agent.planner")
+
+
+@dataclass
+class TodoItem:
+    id: str
+    description: str
+    status: str = "pending"
+    assigned_to: str | None = None
+    result: IntentResult | None = None
+
+
+@dataclass
+class ExplorationGraph:
+    exploration_id: str
+    goals: list[dict[str, Any]] = field(default_factory=list)
+    intents: list[dict[str, Any]] = field(default_factory=list)
+    facts: list[dict[str, Any]] = field(default_factory=list)
+    assets: list[dict[str, Any]] = field(default_factory=list)
+
+    def pending_intents(self) -> list[dict[str, Any]]:
+        return [i for i in self.intents if not i.get("inherited") and i.get("state", "open") in ("open", "pending")]
+
+    def add_fact(self, fact: dict[str, Any]) -> None:
+        self.facts.append(fact)
+
+    def add_asset(self, asset: dict[str, Any]) -> None:
+        self.assets.append(asset)
+
+    def mark_intent_done(self, intent_id: str) -> None:
+        for i in self.intents:
+            if i["id"] == intent_id:
+                i["state"] = "done"
+                break
+
+    def summary(self) -> str:
+        lines = [f"exploration: {self.exploration_id}"]
+        lines.append(f"goals: {len(self.goals)}")
+        lines.append(f"intents: {len(self.intents)} ({len(self.pending_intents())} pending)")
+        lines.append(f"facts: {len(self.facts)}")
+        lines.append(f"assets: {len(self.assets)}")
+        return "\n".join(lines)
+
+
+@dataclass
+class PlannerAgent:
+    pool: LLMPool
+    registry: ToolRegistry
+    graph: ExplorationGraph
+    max_rounds: int = 10
+    max_concurrent_workers: int = 3
+    worker_max_turns: int = 20
+    worker_timeout: float = 600.0
+    hooks: HookRegistry | None = None
+    permission_ctx: PermissionContext | None = None
+    preferred_profile: str | None = None
+    system_prompt: str = ""
+    max_turns: int = 20
+    timeout_seconds: float = 0
+    wrapup_prompt: str = ""
+    wrapup_max_turns: int = 10
+    deadline_unix: float = 0
+    worker_bundle: Any = None
+
+    async def run(self) -> list[IntentResult]:
+        all_results: list[IntentResult] = []
+
+        for round_num in range(self.max_rounds):
+            if str(self.graph.exploration_id).isdigit():
+                from deadfall.agent.graph_compactor import on_planner_round
+
+                await on_planner_round(int(self.graph.exploration_id), self.pool)
+            pending = self.graph.pending_intents()
+            if not pending:
+                if self.graph.goals:
+                    bootstrap = await self._replan()
+                    if bootstrap:
+                        self.graph.intents.extend(bootstrap)
+                        log.info("bootstrapped %d intents from goals", len(bootstrap))
+                    pending = self.graph.pending_intents()
+                if not pending:
+                    log.info("no pending intents, planner done after %d rounds", round_num)
+                    break
+
+            batch = pending[: self.max_concurrent_workers]
+            log.info("round %d: dispatching %d intents", round_num, len(batch))
+
+            system_prompt = await self._build_worker_prompt()
+            persistent = self.graph.exploration_id.isdigit()
+            if persistent:
+                from deadfall.agent.coldgraph import save_graph
+
+                await save_graph(self.graph)
+
+            import asyncio
+
+            tasks = []
+            bundle = self.worker_bundle
+            for intent in batch:
+                intent["state"] = "running"
+                worker = WorkerAgent(
+                    pool=self.pool,
+                    registry=bundle.registry if bundle else self.registry,
+                    exploration_id=self.graph.exploration_id,
+                    max_turns=bundle.max_turns if bundle else self.worker_max_turns,
+                    timeout_seconds=min(self.worker_timeout, bundle.timeout_seconds)
+                    if bundle and bundle.timeout_seconds > 0
+                    else self.worker_timeout,
+                    hooks=bundle.hooks if bundle else self.hooks,
+                    permission_ctx=bundle.permission_ctx if bundle else self.permission_ctx,
+                    preferred_profile=bundle.preferred_profile if bundle else self.preferred_profile,
+                    wrapup_prompt=bundle.wrapup_prompt if bundle else "",
+                    wrapup_max_turns=bundle.wrapup_max_turns if bundle else 10,
+                    deadline_unix=bundle.deadline_unix if bundle else 0,
+                )
+                tasks.append(worker.execute_intent(hydrate(intent), system_prompt))
+
+            if persistent:
+                await save_graph(self.graph)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            for intent, result in zip(batch, results):
+                if persistent:
+                    from deadfall.db.connection import pool
+
+                    persisted = await pool().fetchrow(
+                        "SELECT state,blocked_reason FROM exploration_nodes WHERE id=$1", int(intent["id"])
+                    )
+                    if not persisted or persisted["state"] == "stopped":
+                        intent["state"] = "stopped"
+                        if persisted:
+                            intent["blocked_reason"] = persisted["blocked_reason"]
+                        continue
+                if isinstance(result, asyncio.CancelledError) or (
+                    isinstance(result, IntentResult) and result.stop_reason == "cancelled"
+                ):
+                    intent["state"] = "stopped"
+                    continue
+                if isinstance(result, BaseException):
+                    log.error("worker failed for intent %s: %s", intent["id"], result)
+                    intent["state"] = "blocked"
+                    intent["blocked_reason"] = str(result)
+                    continue
+                if result.timed_out or result.stop_reason == "max_turns":
+                    intent["state"] = "exhausted"
+                else:
+                    self.graph.mark_intent_done(intent["id"])
+                # Domain tools have already persisted their output with lineage.
+                # Transient graphs still need the in-memory extraction.
+                if not persistent:
+                    for fact in result.facts:
+                        self.graph.add_fact(fact)
+                    for asset in result.assets:
+                        self.graph.add_asset(asset)
+                all_results.append(result)
+
+            if persistent:
+                await save_graph(self.graph)
+            new_intents = await self._replan()
+            if new_intents:
+                self.graph.intents.extend(new_intents)
+                log.info("replanned: added %d new intents", len(new_intents))
+                if persistent:
+                    await save_graph(self.graph)
+
+        return all_results
+
+    async def _build_worker_prompt(self) -> str:
+        variables = {
+            "exploration_summary": self.graph.summary(),
+            "goals": "\n".join(node_text(g) for g in self.graph.goals),
+            "known_facts": "\n".join(node_text(f) for f in self.graph.facts[-20:]),
+            "known_assets": "\n".join(f"{a.get('kind', '?')}: {a.get('value', '?')}" for a in self.graph.assets[-20:]),
+        }
+        prompt = self.worker_bundle.system_prompt if self.worker_bundle else self.system_prompt
+        if prompt:
+            return prompt + "\n\n" + "\n".join(f"{k}:\n{v}" for k, v in variables.items())
+        try:
+            return await build_system_prompt("worker_system", variables)
+        except (KeyError, RuntimeError):
+            return (
+                "You are a security testing worker agent. "
+                "Execute the given intent using the available tools. "
+                "Record findings with insert_finding and assets with insert_asset."
+            )
+
+    async def _bootstrap_intents(self) -> list[dict[str, Any]]:
+        session = AgentSession(
+            pool=self.pool,
+            registry=ToolRegistry(),
+            system_prompt=self.system_prompt
+            + "\n\n"
+            + (
+                "You are a planner. Given the exploration goals, generate initial intents "
+                "as a JSON array of objects with 'description', 'goal', 'scope', 'state':'open'. "
+                "Each intent should be a concrete, actionable step toward a goal."
+            ),
+            max_turns=1,
+            preferred_profile=self.preferred_profile,
+        )
+
+        import json
+
+        goals_text = "\n".join(node_text(g) for g in self.graph.goals)
+        response = await session.run(f"Goals:\n{goals_text}")
+
+        try:
+            start = response.index("[")
+            end = response.rindex("]") + 1
+            return _parse_intents(json.loads(response[start:end]))
+        except (ValueError, json.JSONDecodeError):
+            return []
+
+    async def _replan(self) -> list[dict[str, Any]]:
+        if self.graph.exploration_id.isdigit():
+            from deadfall.agent.coldgraph import load_graph
+
+            loaded = await load_graph(int(self.graph.exploration_id))
+            self.graph.__dict__.update(loaded.__dict__)
+        session = AgentSession(
+            pool=self.pool,
+            registry=self.registry,
+            system_prompt=self.system_prompt
+            + "\n\n"
+            + (
+                "You are a planner. Given the exploration state, suggest new intents "
+                "as a JSON array of objects with 'description', 'goal', 'scope', 'state':'open'. "
+                "Return an empty array if no new intents are needed."
+            ),
+            max_turns=self.max_turns,
+            run_timeout_seconds=self.timeout_seconds,
+            wrapup_prompt=self.wrapup_prompt,
+            wrapup_max_turns=self.wrapup_max_turns,
+            deadline_unix=self.deadline_unix,
+            hooks=self.hooks,
+            permission_ctx=self.permission_ctx,
+            preferred_profile=self.preferred_profile,
+        )
+
+        import json
+
+        from deadfall.agent.graph_compactor import planning_view
+
+        response = await session.run(
+            "Current authoritative graph (supersedes the initial prompt):\n"
+            + json.dumps(await planning_view(self.graph), default=str)
+        )
+        if self.graph.exploration_id.isdigit():
+            loaded = await load_graph(int(self.graph.exploration_id))
+            self.graph.__dict__.update(loaded.__dict__)
+
+        try:
+            start = response.index("[")
+            end = response.rindex("]") + 1
+            return _parse_intents(json.loads(response[start:end]))
+        except (ValueError, json.JSONDecodeError):
+            return []
+
+
+def _parse_intents(value: Any) -> list[dict[str, Any]]:
+    import uuid
+
+    if not isinstance(value, list):
+        return []
+    return [
+        {**item, "id": f"new-{uuid.uuid4().hex}", "state": "open"}
+        for item in value
+        if isinstance(item, dict) and node_text(item)
+    ]

@@ -1,0 +1,156 @@
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from deadfall.agent.session import AgentSession
+from deadfall.llmpool.pool import LLMPool
+from deadfall.agent.tools import ToolRegistry
+from deadfall.agent.hooks import HookRegistry
+from deadfall.agent.permission import PermissionContext
+
+log = logging.getLogger("deadfall.agent.worker")
+
+
+@dataclass
+class IntentResult:
+    intent_id: str
+    facts: list[dict[str, Any]] = field(default_factory=list)
+    assets: list[dict[str, Any]] = field(default_factory=list)
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    final_text: str = ""
+    turns_used: int = 0
+    timed_out: bool = False
+    stop_reason: str = ""
+
+
+@dataclass
+class WorkerAgent:
+    pool: LLMPool
+    registry: ToolRegistry
+    exploration_id: str
+    max_turns: int = 20
+    timeout_seconds: float = 600.0
+    hooks: HookRegistry | None = None
+    permission_ctx: PermissionContext | None = None
+    preferred_profile: str | None = None
+    wrapup_prompt: str = ""
+    wrapup_max_turns: int = 10
+    deadline_unix: float = 0
+
+    async def execute_intent(
+        self,
+        intent: dict[str, Any],
+        system_prompt: str,
+        context_messages: list[dict[str, Any]] | None = None,
+    ) -> IntentResult:
+        result = IntentResult(intent_id=intent["id"])
+        start = time.monotonic()
+
+        session = AgentSession(
+            pool=self.pool,
+            registry=self.registry,
+            system_prompt=system_prompt,
+            messages=list(context_messages or []),
+            max_turns=self.max_turns,
+            hooks=self.hooks,
+            permission_ctx=self.permission_ctx,
+            preferred_profile=self.preferred_profile,
+            run_timeout_seconds=self.timeout_seconds,
+            wrapup_prompt=self.wrapup_prompt,
+            wrapup_max_turns=self.wrapup_max_turns,
+            deadline_unix=self.deadline_unix,
+        )
+
+        user_msg = (
+            f"Execute this intent: {intent.get('description', intent['id'])}\n"
+            f"Goal: {intent.get('goal', 'unspecified')}\n"
+            f"Scope: {intent.get('scope', 'unspecified')}"
+        )
+
+        elapsed = time.monotonic() - start
+        remaining = self.timeout_seconds - elapsed
+        if remaining <= 0:
+            result.timed_out = True
+            return result
+
+        import asyncio
+
+        from deadfall.agent.worker_control import register, unregister
+
+        register(intent["id"], session)
+        for message in intent.get("messages", []):
+            session.pending_messages.append(message)
+        try:
+            from deadfall.agent.run_context import scope
+
+            with scope(intent_id=int(intent["id"]) if str(intent["id"]).isdigit() else None, agent_key="worker"):
+                final_text = await session.run(user_msg)
+            result.final_text = final_text
+            result.stop_reason = session.stop_reason
+            result.timed_out = session.stop_reason == "timeout"
+            result.turns_used = len([m for m in session.messages if m.get("role") == "assistant"])
+        except asyncio.TimeoutError:
+            result.timed_out = True
+            log.warning("worker timed out on intent %s", intent["id"])
+        finally:
+            if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
+                import json
+                from deadfall.db.records import insert
+
+                await insert(
+                    "activity",
+                    {
+                        "exploration_id": int(self.exploration_id),
+                        "node_id": int(intent["id"]),
+                        "worker": "worker",
+                        "kind": "transcript",
+                        "detail": json.dumps(session.messages, default=str),
+                    },
+                )
+                if result.final_text:
+                    await insert(
+                        "activity",
+                        {
+                            "exploration_id": int(self.exploration_id),
+                            "node_id": int(intent["id"]),
+                            "worker": "worker",
+                            "kind": "result",
+                            "summary": result.final_text.split("\n")[0][:200],
+                            "detail": result.final_text,
+                            "is_error": result.timed_out,
+                        },
+                    )
+            unregister(intent["id"])
+
+        result.facts = _extract_from_messages(session.messages, "record_fact")
+        result.assets = _extract_from_messages(session.messages, "insert_asset")
+        result.findings = _extract_from_messages(session.messages, "insert_finding")
+
+        return result
+
+
+def _extract_from_messages(messages: list[dict[str, Any]], tool_name: str) -> list[dict[str, Any]]:
+    successful = {
+        block.get("tool_use_id")
+        for msg in messages
+        if isinstance(msg.get("content"), list)
+        for block in msg["content"]
+        if isinstance(block, dict) and block.get("type") == "tool_result" and not block.get("is_error")
+    }
+    results = []
+    for msg in messages:
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") == tool_name
+                and block.get("id") in successful
+            ):
+                results.append(block.get("input", {}))
+    return results

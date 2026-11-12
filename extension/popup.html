@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <style>
+    body { width: 320px; font-family: system-ui, sans-serif; padding: 12px; margin: 0; }
+    h2 { font-size: 14px; margin: 0 0 10px; }
+    label { display: block; font-size: 12px; margin-bottom: 4px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin-bottom: 8px; }
+    button { padding: 8px 12px; cursor: pointer; margin-right: 4px; }
+    #status { font-size: 12px; margin-top: 8px; color: #555; }
+    .connected { color: #2a7; }
+    .error { color: #c33; }
+  </style>
+</head>
+<body>
+  <h2>DEADFALL Session Capture</h2>
+  <label for="server">DEADFALL Server URL</label>
+  <input id="server" type="url" placeholder="http://127.0.0.1:8787">
+  <label for="taskId">Task ID</label>
+  <input id="taskId" type="number" placeholder="1">
+  <button id="connect">Connect</button>
+  <button id="capture" disabled>Capture Session</button>
+  <div id="status"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

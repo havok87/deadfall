@@ -1,0 +1,49 @@
+# Dockerfile.tools — DEADFALL image + the optional offensive-recon toolchain.
+#
+# This is a thin layer on top of the lean image so the two stay in lockstep:
+# it is exactly `deadfall-python:local` plus the tools from scripts/install-tools.sh.
+#
+# Build order (lean first, then tools):
+#   docker build -t deadfall-python:local .
+#   docker build -t deadfall-python:tools -f Dockerfile.tools .
+# or via compose:
+#   docker compose build                                  # lean (deadfall-python:local)
+#   docker compose -f docker-compose.yml -f docker-compose.tools.yml build
+#
+# Pin a tool at build time:  --build-arg NUCLEI_VERSION=3.3.7  (any <NAME>_VERSION).
+
+ARG BASE_IMAGE=deadfall-python:local
+FROM ${BASE_IMAGE}
+
+# Switch to root to install system packages and drop binaries on PATH.
+USER root
+
+# Optional per-tool version pins (default "latest"; integrity is always
+# checksum-verified by the script). Add more ARGs here as needed.
+ARG NUCLEI_VERSION=latest
+ARG HTTPX_VERSION=latest
+ARG SUBFINDER_VERSION=latest
+ARG NAABU_VERSION=latest
+ARG DNSX_VERSION=latest
+ARG KATANA_VERSION=latest
+ARG FFUF_VERSION=latest
+ARG SQLMAP_VERSION=latest
+ARG ASTGREP_VERSION=latest
+
+ENV NUCLEI_VERSION=${NUCLEI_VERSION} \
+    HTTPX_VERSION=${HTTPX_VERSION} \
+    SUBFINDER_VERSION=${SUBFINDER_VERSION} \
+    NAABU_VERSION=${NAABU_VERSION} \
+    DNSX_VERSION=${DNSX_VERSION} \
+    KATANA_VERSION=${KATANA_VERSION} \
+    FFUF_VERSION=${FFUF_VERSION} \
+    SQLMAP_VERSION=${SQLMAP_VERSION} \
+    ASTGREP_VERSION=${ASTGREP_VERSION}
+
+COPY scripts/install-tools.sh /tmp/install-tools.sh
+RUN bash /tmp/install-tools.sh --container \
+    && rm -f /tmp/install-tools.sh \
+    && rm -rf /var/lib/apt/lists/*
+
+# Back to the unprivileged runtime user; ENTRYPOINT/EXPOSE inherited from base.
+USER deadfall

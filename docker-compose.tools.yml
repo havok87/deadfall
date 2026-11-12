@@ -1,0 +1,25 @@
+# docker-compose.tools.yml — overlay that swaps the lean DEADFALL image for the
+# tool-laden one (deadfall-python:tools built from Dockerfile.tools).
+#
+# Usage (lean base must exist first, since Dockerfile.tools builds FROM it):
+#   docker compose build                                              # lean  -> deadfall-python:local
+#   docker compose -f docker-compose.yml -f docker-compose.tools.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.tools.yml up -d --wait
+#
+# The default `docker compose ...` (without -f) keeps using the lean image.
+#
+# Raw-socket scanners (masscan, naabu SYN mode) need CAP_NET_RAW at runtime.
+# Uncomment cap_add below to enable them; otherwise use connect scans
+# (e.g. `naabu -s c`). Leaving it commented keeps the hardened default.
+
+services:
+  deadfall:
+    image: deadfall-python:tools
+    build:
+      context: .
+      dockerfile: Dockerfile.tools
+      args:
+        BASE_IMAGE: deadfall-python:local
+    # cap_add:
+    #   - NET_RAW
+    #   - NET_ADMIN

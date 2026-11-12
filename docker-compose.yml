@@ -1,0 +1,52 @@
+services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: deadfall
+      POSTGRES_USER: deadfall
+      POSTGRES_PASSWORD: deadfall
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deadfall -d deadfall"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  deadfall:
+    image: deadfall-python:local
+    build: .
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 60s
+    ports:
+      - "${DEADFALL_BIND_ADDRESS:-127.0.0.1}:${DEADFALL_PORT:-9999}:8787"
+    environment:
+      DEADFALL_PG_DSN: "postgres://deadfall:deadfall@postgres:5432/deadfall?sslmode=disable"
+      DEADFALL_SKILL_DIR: /app/skills
+    command: ["--data", "/app/data"]
+    volumes:
+      - deadfall_data:/app/data
+      - deadfall_skills:/app/skills
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import json, urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=5))['ok']"
+      interval: 10s
+      timeout: 6s
+      retries: 12
+      start_period: 20s
+
+volumes:
+  pgdata:
+  deadfall_data:
+  deadfall_skills:

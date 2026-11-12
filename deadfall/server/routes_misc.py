@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from datetime import datetime, timezone
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import PlainTextResponse, StreamingResponse
+
+from deadfall.db.connection import pool
+from deadfall.db.settings import get_setting, AGENT_TRAFFIC_BINDING_DEFAULT
+from deadfall.server.auth import require_auth
+
+router = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
+public_router = APIRouter(prefix="/api")
+DEFAULTS = {
+    "traffic_capture": True,
+    "agent_traffic_binding": AGENT_TRAFFIC_BINDING_DEFAULT,
+    "llm_record": False,
+    "web_search_enabled": False,
+    "web_search_backend": "ddgs",
+    "web_search_proxy": "",
+    "global_proxy": "",
+    "pacing_mode": "off",
+    "pacing_base_ms": 0,
+    "pacing_jitter_ms": 0,
+    "pacing_increment_ms": 0,
+    "pacing_max_ms": 0,
+    "python_interpreter": "",
+    "workers": 3,
+    "task_concurrency_enabled": False,
+    "task_concurrency_limit": 5,
+    "llm_pool_enabled": False,
+    "llm_pool_bind_fallback": False,
+    "constraints_inject_planner": True,
+    "constraints_inject_worker": True,
+    "notify_enabled": True,
+    "notify_public_base_url": "",
+    "notify_digest_interval_min": 5,
+}
+KEYS = {key: key for key in DEFAULTS}
+KEYS.update(
+    {
+        "notify_enabled": "notify.enabled",
+        "notify_public_base_url": "notify.public_base_url",
+        "notify_digest_interval_min": "notify.digest_interval_min",
+    }
+)
+
+
+@public_router.get("/health")
+async def health(request: Request):
+    try:
+        await require_auth(request)
+    except HTTPException:
+        return {"ok": True}
+    from deadfall import __version__
+
+    return {"ok": True, "service": "deadfall", "version": __version__}
+
+
+@router.get("/stats")
+async def stats(request: Request, task: str = ""):
+    tasks = await pool().fetch("SELECT status,count(*) AS count FROM tasks WHERE deleted_at IS NULL GROUP BY status")
+    findings = await pool().fetch("SELECT severity,count(*) AS count FROM findings GROUP BY severity")
+    from deadfall.server.task_dto import task_dto
+
+    active = await pool().fetchrow(
+        "SELECT * FROM tasks WHERE deleted_at IS NULL AND ($1::bigint IS NULL OR id=$1) ORDER BY id DESC LIMIT 1",
+        int(task) if task else None,
+    )
+    return {
+        "tasks": {r["status"]: r["count"] for r in tasks},
+        "findings": {r["severity"]: r["count"] for r in findings},
+        "assets": await pool().fetchval("SELECT count(*) FROM assets"),
+        "engine_mode": "exploring"
+        if request.app.state.engine.running_count
+        else "paused"
+        if active and active["paused"]
+        else "idle",
+        "llm_configured": bool(request.app.state.llm_pool._profiles),
+        "roe_enabled": True,
+        "findings_confirmed": await pool().fetchval(
+            "SELECT count(*) FROM findings WHERE status IN ('confirmed','resolved','fixed')"
+        ),
+        "active_task": await task_dto(active) if active else None,
+    }
+
+
+def log_dto(r):
+    return {
+        "seq": r["id"],
+        "db_id": r["id"],
+        "ts": r["created_at"],
+        "level": r["level"],
+        "tag": r["tag"],
+        "text": r["text"],
+    }
+
+
+@router.get("/logs")
+async def logs(since: int = 0, limit: int = Query(500, ge=1, le=500)):
+    rows = await pool().fetch("SELECT * FROM server_logs WHERE id>$1 ORDER BY id LIMIT $2", since, limit)
+    return {"items": [log_dto(r) for r in rows], "cursor": rows[-1]["id"] if rows else since}
+
+
+@router.get("/logs/history")
+async def log_history(before: int = 0, limit: int = Query(200, ge=1, le=500)):
+    rows = await pool().fetch(
+        "SELECT * FROM server_logs WHERE ($1::bigint=0 OR id<$1) ORDER BY id DESC LIMIT $2", before, limit
+    )
+    return {"items": [log_dto(r) for r in reversed(rows)], "has_more": len(rows) == limit}
+
+
+@router.get("/logs/stream")
+async def log_stream(request: Request, since: int = 0):
+    async def stream():
+        cursor = since
+        while not await request.is_disconnected():
+            data = await logs(cursor, 500)
+            for line in data["items"]:
+                yield f"id: {line['seq']}\ndata: {json.dumps(jsonable_encoder(line))}\n\n"
+            cursor = data["cursor"]
+            yield ": keepalive\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+
+
+@router.get("/settings")
+async def settings():
+    result = {key: await get_setting(KEYS[key], default) for key, default in DEFAULTS.items()}
+    result["brave_key_set"] = bool(await get_setting("brave_search_api_key", ""))
+    result["tavily_key_set"] = bool(await get_setting("tavily_search_api_key", ""))
+    return result
+
+
+@router.put("/settings")
+async def put_settings(body: dict, request: Request):
+    updates = {
+        k: v
+        for k, v in body.items()
+        if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}
+    }
+    for key, value in updates.items():
+        if key in DEFAULTS and isinstance(DEFAULTS[key], bool) and not isinstance(value, bool):
+            raise HTTPException(400, f"{key} must be boolean")
+        if key in ("workers", "task_concurrency_limit", "notify_digest_interval_min") and (
+            not isinstance(value, int) or isinstance(value, bool) or value < 1 or value > 1440
+        ):
+            raise HTTPException(400, f"invalid {key}")
+        if (
+            key in ("global_proxy", "web_search_proxy", "notify_public_base_url")
+            and value
+            and not str(value).startswith(("http://", "https://", "socks5://", "socks5h://"))
+        ):
+            raise HTTPException(400, f"invalid {key} URL")
+        if key == "web_search_backend" and value not in ("ddgs", "deepseek", "brave", "brave-free", "tavily"):
+            raise HTTPException(400, "unsupported search backend")
+    async with pool().acquire() as conn, conn.transaction():
+        for key, value in updates.items():
+            await conn.execute(
+                "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                KEYS.get(key, key),
+                json.dumps(value),
+            )
+    await request.app.state.llm_pool.reload_from_db()
+    await request.app.state.engine.reload_limits()
+    request.app.state.proxy.capture_enabled = await get_setting("traffic_capture", True)
+    return await settings()
+
+
+@router.patch("/settings")
+async def patch_settings(body: dict, request: Request):
+    if body.get("key") not in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}:
+        raise HTTPException(400, "unknown setting")
+    return await put_settings({body["key"]: body.get("value")}, request)
+
+
+@router.post("/settings/web-search/test")
+async def test_search(body: dict):
+    from deadfall.agent.web_search import search
+
+    backend = body.get("web_search_backend") or body.get("backend") or await get_setting("web_search_backend", "ddgs")
+    params = {
+        **body,
+        "query": body.get("query") or ("DeepSeek company official website" if backend == "deepseek" else "test"),
+        "backend": backend, "count": 3,
+        # The editor explicitly tests its current (possibly cleared) proxy.
+        "proxy": body.get("web_search_proxy", body.get("proxy", "")),
+    }
+    try:
+        async with asyncio.timeout(120 if backend == "deepseek" else 30):
+            result = await search(params)
+        count = len(result["results"])
+        return {
+            **result, "ok": count > 0, "count": count,
+            **({"error": "search returned 0 results (possibly rate-limited or the proxy is unreachable)"} if not count else {}),
+        }
+    except (ValueError, httpx.HTTPError, TimeoutError) as exc:
+        return {"ok": False, "backend": backend, "error": str(exc) or "search timed out"}
+
+
+@router.get("/skill-gaps")
+async def skill_gaps(limit: int = Query(50, ge=1, le=500)):
+    rows = await pool().fetch(
+        """SELECT su.skill,coalesce(su.agent_key,'') AS agent_key,coalesce(t.category_id,0) AS category_id,
+        count(*) FILTER(WHERE NOT su.found) AS misses,count(*) FILTER(WHERE su.found) AS hits,extract(epoch FROM max(su.ts))::bigint AS last_seen
+        FROM skill_usage su LEFT JOIN tasks t ON t.id=su.task_id GROUP BY 1,2,3 HAVING count(*) FILTER(WHERE NOT su.found)>0 ORDER BY misses DESC,6 DESC,1 LIMIT $1""",
+        limit,
+    )
+    return {"gaps": [dict(r) for r in rows], "count": len(rows)}
+
+
+@router.get("/tasks/{ident}/outcome")
+async def task_outcome(ident: int):
+    from deadfall.db.task_outcome import outcome
+
+    data = await outcome(ident)
+    if data is None:
+        raise HTTPException(404, "task not found")
+    return data
+
+
+@router.get("/tasks/{ident}/lessons")
+async def lessons(ident: int):
+    from deadfall.db.lessons import for_task, render
+
+    try:
+        rows = await for_task(ident)
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+    mode = os.getenv("DEADFALL_RSI_LESSONS", "off").lower()
+    return {
+        "mode": mode if mode in ("shadow", "inject") else "off",
+        "lessons": rows,
+        "block": render(rows),
+        "count": len(rows),
+    }
+
+
+@router.post("/tasks/{ident}/lessons/extract")
+async def extract_lessons(ident: int):
+    from deadfall.db.lessons import extract
+
+    try:
+        return {"extracted": await extract(ident)}
+    except ValueError as exc:
+        raise HTTPException(404, str(exc))
+
+
+@router.get("/tokens/daily")
+async def daily(days: int = Query(30, ge=1, le=3660)):
+    from deadfall.llmrec.recorder import daily_token_usage
+
+    return await daily_token_usage(days)
+
+
+@router.get("/tokens/conversations")
+async def conversation_tokens():
+    return [
+        dict(r)
+        for r in await pool().fetch("""SELECT c.id,c.title,c.llm_profile_id,c.created_at,
+        sum(a.input_tokens) AS input_tokens,sum(a.output_tokens) AS output_tokens,sum(a.cache_read_tokens) AS cache_read_tokens,sum(a.cache_write_tokens) AS cache_write_tokens
+        FROM conversations c JOIN conversation_activities a ON a.conversation_id=c.id WHERE a.kind='result' GROUP BY c.id ORDER BY c.id""")
+    ]
+
+
+@router.get("/tokens/usage")
+async def usage(days: int = Query(365, ge=1, le=3660)):
+    from datetime import timedelta
+    from deadfall.db.usage_views import archived_buckets, merge, TOKEN_FIELDS
+
+    fields = "count(*) AS calls,count(DISTINCT task_id) AS tasks,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens,coalesce(sum(cache_read),0) AS cache_read_tokens,coalesce(sum(cache_write),0) AS cache_write_tokens"
+    profiles = await pool().fetch(f"SELECT profile_name,{fields} FROM llm_usage GROUP BY 1 ORDER BY 1")
+    daily = await pool().fetch(
+        f"SELECT profile_name,to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,{fields} FROM llm_usage WHERE ts>now()-$1::int*interval '1 day' GROUP BY 1,2 ORDER BY 2",
+        days,
+    )
+    profiles = merge(
+        profiles, await archived_buckets("token_profiles"), ("profile_name",), (*TOKEN_FIELDS, "calls", "tasks")
+    )
+    daily = merge(
+        daily, await archived_buckets("token_daily"), ("profile_name", "date"), (*TOKEN_FIELDS, "calls", "tasks")
+    )
+    price_rows = await pool().fetch(
+        "SELECT name,price_input_per_m,price_output_per_m,price_cache_read_per_m,price_cache_write_per_m FROM llm_profiles"
+    )
+    prices = {
+        r["name"]: [
+            float(r[k] or 0)
+            for k in ("price_input_per_m", "price_output_per_m", "price_cache_read_per_m", "price_cache_write_per_m")
+        ]
+        for r in price_rows
+    }
+    for row in profiles:
+        price = prices.get(row["profile_name"], [])
+        if any(price):
+            tokens = [
+                max(0, row["input_tokens"] - row["cache_read_tokens"]),
+                row["output_tokens"],
+                row["cache_read_tokens"],
+                row["cache_write_tokens"],
+            ]
+            row["cost_eur"] = sum(p * n for p, n in zip(price, tokens)) / 1_000_000
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).date().isoformat()
+    return {
+        "by_profile": sorted(profiles, key=lambda r: (-(r["input_tokens"] + r["output_tokens"]), r["profile_name"])),
+        "daily": sorted([r for r in daily if r["date"] >= cutoff], key=lambda r: (r["date"], r["profile_name"])),
+    }
+
+
+def command_filter(task, q):
+    try:
+        ident = int(task) if task else None
+    except ValueError:
+        ident = None
+    return (
+        "u.kind='tool_use' AND ($1::bigint IS NULL OR u.exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1)) AND ($2='' OR u.tool ILIKE '%'||$2||'%' OR u.detail ILIKE '%'||$2||'%')",
+        [ident, q],
+    )
+
+
+@router.get("/commands")
+async def commands(task: str = "", q: str = "", page: int = Query(0, ge=0), size: int = Query(50, ge=1, le=500)):
+    where, args = command_filter(task, q)
+    count = await pool().fetchval(f"SELECT count(*) FROM activity u WHERE {where}", *args)
+    rows = await pool().fetch(
+        f"""SELECT u.id,u.exploration_id,coalesce(u.worker,'') AS worker,coalesce(u.tool,'') AS tool,
+        coalesce(u.detail,'') AS command,coalesce(r.detail,'') AS output,coalesce(r.is_error,false) AS is_error,u.created_at
+        FROM activity u LEFT JOIN LATERAL(SELECT detail,is_error FROM activity WHERE exploration_id=u.exploration_id AND tool_use_id=u.tool_use_id AND kind='tool_result' ORDER BY id DESC LIMIT 1) r ON true
+        WHERE {where} ORDER BY u.id DESC LIMIT $3 OFFSET $4""",
+        *args,
+        size,
+        page * size,
+    )
+    return {"commands": [dict(r) for r in rows], "total": count}
+
+
+@router.get("/commands/stats")
+async def command_stats(task: str = "", q: str = ""):
+    where, args = command_filter(task, q)
+    rows = await pool().fetch(
+        f"""SELECT coalesce(nullif(u.tool,''),'-') AS tool,count(*) AS total,count(*) FILTER(WHERE coalesce(r.is_error,false)) AS errors
+        FROM activity u LEFT JOIN LATERAL(SELECT is_error FROM activity WHERE exploration_id=u.exploration_id AND tool_use_id=u.tool_use_id AND kind='tool_result' ORDER BY id DESC LIMIT 1) r ON true
+        WHERE {where} GROUP BY 1 ORDER BY total DESC,tool""",
+        *args,
+    )
+    return {"stats": [dict(r) for r in rows]}
+
+
+@router.get("/llm/records")
+async def llm_records(
+    model: str = "", session: str = "", task: str = "", page: int = Query(0, ge=0), size: int = Query(50, ge=1, le=500)
+):
+    where = "($1='' OR model=$1) AND ($2='' OR session_id=$2) AND ($3='' OR task_id=$3)"
+    total = await pool().fetchval(f"SELECT count(*) FROM llm_records WHERE {where}", model, session, task)
+    rows = await pool().fetch(
+        f"SELECT id,ts,model,profile_name,session_id,task_id,worker,latency_ms,input_tokens,output_tokens,cache_read,cache_write,status,error FROM llm_records WHERE {where} ORDER BY id DESC LIMIT $4 OFFSET $5",
+        model,
+        session,
+        task,
+        size,
+        page * size,
+    )
+    return {"records": [dict(r) for r in rows], "total": total}
+
+
+@router.delete("/llm/records")
+async def delete_llm_records(task: str = Query(min_length=1)):
+    result = await pool().execute("DELETE FROM llm_records WHERE task_id=$1", task)
+    return {"deleted": int(result.split()[-1])}
+
+
+@router.get("/llm/records/tasks")
+async def llm_tasks():
+    return {
+        "tasks": [
+            dict(r)
+            for r in await pool().fetch(
+                "SELECT task_id,count(*) AS count FROM llm_records WHERE coalesce(task_id,'')<>'' GROUP BY task_id ORDER BY max(id) DESC"
+            )
+        ]
+    }
+
+
+@router.get("/llm/records/by-model")
+async def llm_models(task: str = Query(min_length=1)):
+    return {
+        "models": [
+            dict(r)
+            for r in await pool().fetch(
+                "SELECT model,profile_name,count(*) AS calls,sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,sum(cache_read) AS cache_read_tokens,sum(cache_write) AS cache_write_tokens FROM llm_usage WHERE task_id=$1 GROUP BY 1,2",
+                task,
+            )
+        ]
+    }
+
+
+@router.get("/llm/records/{ident}")
+async def llm_record(ident: int):
+    row = await pool().fetchrow("SELECT * FROM llm_records WHERE id=$1", ident)
+    if not row:
+        raise HTTPException(404, "record not found")
+    return dict(row)
+
+
+@router.get("/audit")
+async def audit(task: int | None = None):
+    from dataclasses import asdict
+    from deadfall.intercept.engine import get_interceptor
+
+    interceptor = get_interceptor()
+    entries = []
+    for task_id, entry in interceptor.audit_entries:
+        if task is None or task == task_id:
+            entries.append({**asdict(entry), "ts": datetime.fromtimestamp(entry.ts, timezone.utc).isoformat()})
+    totals = {"blocked": 0, "error": 0, "ok": 0}
+    for task_id, counts in interceptor.attributions.items():
+        if task is None or task == task_id:
+            for key in totals:
+                totals[key] += counts[key]
+    return {"entries": entries, "attributions": totals}
+
+
+@router.post("/gc")
+async def gc():
+    # The upstream asset store exposes the same no-op GC contract.
+    return {"removed": 0}
+
+
+@router.get("/report", response_class=PlainTextResponse)
+async def report(task: int | None = None):
+    if task is None:
+        task = await pool().fetchval("SELECT id FROM tasks WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 1")
+    from deadfall.report.generator import generate_task_report
+
+    try:
+        data = await generate_task_report(task)
+    except ValueError:
+        raise HTTPException(404, "task not found")
+    title = data["task"]["description"] or "Security report"
+    parts = [f"# {title}", f"Generated: {datetime.now(timezone.utc).isoformat()}", f"Findings: {data['finding_count']}"]
+    for finding in data["findings"]:
+        parts.extend(
+            [f"## {finding['name']} ({finding['severity']})", finding["summary"] or "", finding["report"] or ""]
+        )
+    return PlainTextResponse("\n\n".join(parts), media_type="text/markdown")

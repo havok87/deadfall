@@ -1,0 +1,641 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import Response, StreamingResponse
+
+from deadfall.db.connection import pool
+from deadfall.db.records import decoded, get, insert, update
+from deadfall.db.settings import get_setting, set_setting
+from deadfall.server.auth import require_auth
+
+router = APIRouter(prefix="/api/exploration", tags=["exploration"], dependencies=[Depends(require_auth)])
+
+
+async def resolve_task(task="", *, optional=False):
+    ident = task or await get_setting("active_task")
+    if ident:
+        row = await get("tasks", int(ident))
+    else:
+        row = decoded(
+            await pool().fetchrow(
+                "SELECT * FROM tasks WHERE deleted_at IS NULL AND archived_at IS NULL ORDER BY id DESC LIMIT 1"
+            )
+        )
+    if not row and not optional:
+        raise HTTPException(404, "task not found")
+    return row
+
+
+def node_dto(row):
+    node = decoded(row)
+    return {
+        **node,
+        "id": str(node["id"]),
+        "type": node["kind"],
+        "ts": node["created_at"].isoformat(),
+        "payload": json.dumps(node["payload"]),
+        "summary": node["payload"].get("text", node["payload"].get("summary", "")),
+    }
+
+
+def activity_dto(row):
+    return {**decoded(row), "seq": row["id"], "ts": row["created_at"].isoformat()}
+
+
+@router.get("/frontier")
+async def frontier(task: str = ""):
+    t = await resolve_task(task)
+    rows = await pool().fetch(
+        "SELECT * FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running','paused') ORDER BY priority DESC,id",
+        t["exploration_id"],
+    )
+    return [node_dto(r) for r in rows]
+
+
+@router.get("/intents")
+async def intents(task: str = "", state: str = "", page: str = "", before: int = 0, limit: int = 300):
+    t = await resolve_task(task)
+    rows = await pool().fetch(
+        "SELECT * FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND ($2='' OR state=$2) AND ($3::bigint=0 OR id<$3) ORDER BY id DESC LIMIT $4",
+        t["exploration_id"],
+        state,
+        before,
+        min(1000, max(1, limit)) + 1,
+    )
+    items = [node_dto(r) for r in rows[:limit]]
+    return {"items": items, "has_more": len(rows) > limit} if page else items
+
+
+@router.get("/graph")
+async def graph(task: str = ""):
+    from deadfall.db.exploration_sources import direct_sources
+
+    t = await resolve_task(task)
+    rows = await pool().fetch(
+        "SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id", t["exploration_id"]
+    )
+    edges = await pool().fetch(
+        "SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel", t["exploration_id"]
+    )
+    result = {
+        "nodes": [node_dto(r) for r in rows],
+        "edges": [{"src": str(r["src_id"]), "dst": str(r["dst_id"]), "rel": r["rel"]} for r in edges],
+    }
+    for source in await direct_sources(t["exploration_id"]):
+        inherited = await pool().fetch(
+            "SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id",
+            source["exploration_id"],
+        )
+        source_edges = await pool().fetch(
+            "SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel",
+            source["exploration_id"],
+        )
+        result["nodes"].extend(
+            {**node_dto(row), "inherited": True, "source_task_id": str(source["task_id"])}
+            for row in inherited
+        )
+        result["edges"].extend(
+            {"src": str(row["src_id"]), "dst": str(row["dst_id"]), "rel": row["rel"],
+             "inherited": True, "source_task_id": str(source["task_id"])}
+            for row in source_edges
+        )
+    return result
+
+
+@router.get("/nodes")
+async def nodes(
+    task: str = "",
+    ids: str = "",
+    kind: str = "",
+    state: str = "",
+    q: str = "",
+    page: int = 1,
+    size: int = 100,
+    limit: int | None = None,
+    order: str = "desc",
+):
+    t = await resolve_task(task)
+    requested = [int(i) for i in ids.split(",") if i]
+    size = min(2000, max(1, limit or size))
+    page = max(1, page)
+    where = "exploration_id=$1 AND ($2='' OR kind=ANY(string_to_array($2,','))) AND (cardinality($3::bigint[])=0 OR id=ANY($3)) AND ($4='' OR state=ANY(string_to_array($4,','))) AND ($5='' OR payload::text ILIKE '%'||$5||'%')"
+    args = (t["exploration_id"], kind, requested, state, q)
+    total = await pool().fetchval(f"SELECT count(*) FROM exploration_nodes WHERE {where}", *args)
+    direction = "ASC" if order == "asc" else "DESC"
+    rows = await pool().fetch(
+        f"SELECT * FROM exploration_nodes WHERE {where} ORDER BY id {direction} LIMIT $6 OFFSET $7",
+        *args,
+        size,
+        (page - 1) * size,
+    )
+    row_ids = [r["id"] for r in rows]
+    edges = await pool().fetch(
+        "SELECT * FROM exploration_edges WHERE exploration_id=$1 AND (src_id=ANY($2::bigint[]) OR dst_id=ANY($2))",
+        t["exploration_id"],
+        row_ids,
+    )
+    related = list({i for edge in edges for i in (edge["src_id"], edge["dst_id"])})
+    refs = await pool().fetch("SELECT * FROM exploration_nodes WHERE id=ANY($1::bigint[])", related)
+    anchors = await pool().fetch(
+        "SELECT x.node_id,a.id,a.type,coalesce(a.url,a.domain,a.ip,a.app_name,'') AS label FROM exploration_anchors x JOIN assets a ON a.id=x.asset_id WHERE x.node_id=ANY($1::bigint[])",
+        list(set(row_ids + related)),
+    )
+    assets = {}
+    for anchor in anchors:
+        assets.setdefault(str(anchor["node_id"]), []).append(
+            {"id": anchor["id"], "type": anchor["type"], "label": anchor["label"]}
+        )
+    return {
+        "items": [node_dto(r) for r in rows],
+        "total": total,
+        "page": page,
+        "size": size,
+        "edges": [{"src": str(e["src_id"]), "dst": str(e["dst_id"]), "rel": e["rel"]} for e in edges],
+        "refs": {str(r["id"]): node_dto(r) for r in refs},
+        "assets": assets,
+    }
+
+
+@router.get("/activity")
+async def activity(
+    task: str = "", since: int = 0, before: int = 0, worker: str = "", node: int = 0, limit: int = 100, intent: int = 0
+):
+    t = await resolve_task(task, optional=True)
+    if not t:
+        return {"items": [], "cursor": 0, "hasMore": False}
+    limit = min(1000, max(1, limit))
+    rows = await pool().fetch(
+        "SELECT * FROM activity WHERE exploration_id=$1 AND id>$2 AND ($3::bigint=0 OR id<$3) AND ($4='' OR worker=$4) AND ($5::bigint=0 OR node_id=$5) ORDER BY id LIMIT $6",
+        t["exploration_id"],
+        since,
+        before,
+        worker,
+        intent or node,
+        limit + 1,
+    )
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    return {"items": [activity_dto(r) for r in rows], "cursor": rows[-1]["id"] if rows else since, "hasMore": has_more}
+
+
+@router.get("/activity/history")
+async def activity_history(task: str = "", session: str = "main", before: int = 0, limit: int = 200):
+    t = await resolve_task(task)
+    limit = min(1000, max(1, limit))
+    node_id = 0
+    seg = None
+    if session.startswith("intent:"):
+        node_id = int(session.split(":", 1)[1])
+        worker = ""
+    elif session == "plan":
+        worker = "planner"
+    elif session == "main" or session.startswith("main:"):
+        worker = "mainagent"
+        if ":" in session:
+            seg = int(session.split(":")[1])
+    else:
+        raise HTTPException(400, "invalid session")
+    async with pool().acquire() as conn, conn.transaction(isolation="repeatable_read", readonly=True):
+        snapshot = await conn.fetchval(
+            "SELECT coalesce(max(id),0) FROM activity WHERE exploration_id=$1", t["exploration_id"]
+        )
+        rows = await conn.fetch(
+            """SELECT * FROM activity WHERE exploration_id=$1 AND id<=$2
+            AND ($3::bigint=0 OR id<$3) AND ($4='' OR worker=$4)
+            AND ($5::bigint=0 OR node_id=$5) AND ($6::int IS NULL OR coalesce(main_seg,0)=$6)
+            ORDER BY id DESC LIMIT $7""",
+            t["exploration_id"],
+            snapshot,
+            before,
+            worker,
+            node_id,
+            seg,
+            limit + 1,
+        )
+    has_more = len(rows) > limit
+    rows = list(reversed(rows[:limit]))
+    return {
+        "items": [activity_dto(r) for r in rows],
+        "snapshot_cursor": snapshot,
+        "earliest_cursor": rows[0]["id"] if rows else 0,
+        "has_more": has_more,
+    }
+
+
+@router.get("/activity/stream")
+async def stream_activity(request: Request, task: str = "", since: int = 0):
+    t = await resolve_task(task)
+
+    async def generate():
+        cursor = since
+        while not await request.is_disconnected():
+            rows = await pool().fetch(
+                "SELECT * FROM activity WHERE exploration_id=$1 AND id>$2 ORDER BY id LIMIT 200",
+                t["exploration_id"],
+                cursor,
+            )
+            for row in rows:
+                cursor = row["id"]
+                yield "data: " + json.dumps(activity_dto(row), default=str) + "\n\n"
+            if not rows:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(1)
+
+    return StreamingResponse(generate(), media_type="text/event-stream")
+
+
+@router.get("/activity/{seq}")
+async def activity_detail(seq: int, task: str = ""):
+    t = await resolve_task(task)
+    row = await pool().fetchrow("SELECT * FROM activity WHERE id=$1 AND exploration_id=$2", seq, t["exploration_id"])
+    if not row:
+        raise HTTPException(404, "activity not found")
+    return {"detail": row["detail"], **activity_dto(row)}
+
+
+@router.get("/main-sessions")
+async def main_sessions(task: str = ""):
+    t = await resolve_task(task)
+    rows = await pool().fetch(
+        "SELECT coalesce(main_seg,0) AS segment,min(created_at) AS started_at,max(created_at) AS last_at,count(*) AS count FROM activity WHERE exploration_id=$1 AND worker='mainagent' GROUP BY coalesce(main_seg,0) ORDER BY segment DESC",
+        t["exploration_id"],
+    )
+    current = int(await get_setting(f"main.segment.{t['id']}", 0))
+    sessions = [{"seq": r["segment"], "created_at": r["started_at"]} for r in rows]
+    if not any(s["seq"] == 0 for s in sessions):
+        sessions.append({"seq": 0, "created_at": t["created_at"]})
+    return {"sessions": sessions, "current": current}
+
+
+@router.post("/main-session/new")
+async def new_session(body: dict | None = None, task: str = ""):
+    body = body or {}
+    t = await resolve_task(task or str(body.get("task") or body.get("task_id") or ""))
+    key = f"main.segment.{t['id']}"
+    segment = int(await get_setting(key) or 0) + 1
+    await set_setting(key, segment)
+    row = await insert(
+        "activity",
+        {
+            "exploration_id": t["exploration_id"],
+            "worker": "mainagent",
+            "kind": "session_reset",
+            "main_seg": segment,
+            "summary": "New main session",
+        },
+    )
+    return {"seq": segment, "current": segment, "created_at": row["created_at"], "segment": segment}
+
+
+@router.get("/tokens")
+async def tokens(task: str = ""):
+    t = await resolve_task(task, optional=True)
+    if not t:
+        return {
+            "workers": [], "sessions": [],
+            "total": dict.fromkeys(("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"), 0),
+        }
+    rows = await pool().fetch(
+        "SELECT worker,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens,coalesce(sum(cache_read),0) AS cache_read_tokens,coalesce(sum(cache_write),0) AS cache_write_tokens FROM llm_usage WHERE exploration_id=$1 GROUP BY worker",
+        t["exploration_id"],
+    )
+    sessions = await pool().fetch(
+        """SELECT CASE WHEN node_id IS NOT NULL THEN 'intent:'||node_id::text
+        WHEN worker='planner' THEN 'plan' ELSE 'main:'||coalesce(main_seg,0)::text END AS session,
+        sum(input_tokens) AS input_tokens,sum(output_tokens) AS output_tokens,
+        sum(cache_read_tokens) AS cache_read_tokens,sum(cache_write_tokens) AS cache_write_tokens
+        FROM activity WHERE exploration_id=$1 AND kind='result' GROUP BY 1 ORDER BY 1""",
+        t["exploration_id"],
+    )
+    return {
+        "workers": [dict(r) for r in rows],
+        "sessions": [dict(r) for r in sessions],
+        "total": {
+            k: sum(r[k] for r in rows)
+            for k in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")
+        },
+    }
+
+
+from deadfall.server.finding_views import (
+    rows as finding_rows,
+    dto as finding_dto,
+    filters as finding_filters,
+    page as finding_page,
+)
+
+
+@router.get("/findings")
+async def findings(request: Request):
+    page, size = finding_page(request)
+    rows, total = await finding_rows(**finding_filters(request), limit=size, offset=(page - 1) * size)
+    items = [await finding_dto(row) for row in rows]
+    if "page" not in request.query_params and "limit" not in request.query_params:
+        return items
+    return {"items": items, "total": total, "page": page, "page_size": size}
+
+
+@router.get("/findings/groups")
+async def groups(request: Request):
+    page, size = finding_page(request)
+    rows, total = await finding_rows(**finding_filters(request), limit=100000)
+    grouped = {}
+    for row in rows:
+        group = grouped.setdefault(
+            row["task_id"],
+            {
+                "task_id": str(row["task_id"]) if row["task_id"] else None,
+                "task_name": row["task_name"],
+                "task_description": row["task_description"],
+                "task_status": row["task_status"] or "",
+                "count": 0,
+                **{s: 0 for s in ("critical", "high", "medium", "low")},
+                "last_found_at": row["created_at"].isoformat(),
+            },
+        )
+        group["count"] += 1
+        if row["severity"] in ("critical", "high", "medium", "low"):
+            group[row["severity"]] += 1
+    return {
+        "items": list(grouped.values())[(page - 1) * size : page * size],
+        "total": len(grouped),
+        "finding_total": total,
+        "page": page,
+        "page_size": size,
+    }
+
+
+@router.get("/findings/asset-tree")
+async def asset_tree(request: Request):
+    from deadfall.server.finding_views import tree
+
+    filters = finding_filters(request)
+    filters.pop("asset_scope")
+    rows, _ = await finding_rows(**filters, limit=100000)
+    return await tree(rows)
+
+
+@router.get("/findings/stats")
+async def finding_stats():
+    rows = await pool().fetch("SELECT severity,status,vulnclass,count(*) AS count FROM findings GROUP BY 1,2,3")
+    tasks = await pool().fetch(
+        "SELECT f.task_id AS id,coalesce(t.name,'') AS name,coalesce(t.description,'') AS description,count(*) AS count FROM findings f LEFT JOIN tasks t ON t.id=f.task_id GROUP BY 1,2,3"
+    )
+    return {
+        "total": sum(r["count"] for r in rows),
+        "pending": sum(r["count"] for r in rows if r["status"] == "pending"),
+        **{s: sum(r["count"] for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low")},
+        "vulnclasses": sorted({r["vulnclass"] for r in rows if r["vulnclass"]}),
+        "tasks": [dict(r) for r in tasks],
+    }
+
+
+@router.get("/findings/export")
+async def export_findings(request: Request, format: str = "json", scope: str = "filtered", ids: str = ""):
+    import csv, io, zipfile
+
+    rows, _ = await finding_rows(**(finding_filters(request) if scope != "all" else {}), limit=100000)
+    if scope == "selected":
+        rows = [r for r in rows if str(r["id"]) in ids.split(",")]
+    if format == "json":
+        return Response(
+            json.dumps([await finding_dto(r, True) for r in rows], default=str),
+            media_type="application/json",
+            headers={"Content-Disposition": 'attachment; filename="findings.json"'},
+        )
+
+    def markdown(r):
+        return (
+            "# " + (r["name"] or r["vulnclass"]) + "\n\n" + r["summary"] + "\n\n" + r["evidence"] + "\n\n" + r["report"]
+        )
+
+    if format in ("md", "markdown", "md-single"):
+        return Response(
+            "\n\n".join(markdown(r) for r in rows),
+            media_type="text/markdown",
+            headers={"Content-Disposition": 'attachment; filename="findings.md"'},
+        )
+    if format == "md-zip":
+        out = io.BytesIO()
+        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+            for r in rows:
+                archive.writestr(str(r["id"]) + ".md", markdown(r))
+        return Response(
+            out.getvalue(),
+            media_type="application/zip",
+            headers={"Content-Disposition": 'attachment; filename="findings.zip"'},
+        )
+    if format == "csv":
+        out = io.StringIO()
+        fields = ["id", "name", "vulnclass", "severity", "status", "summary", "evidence", "report"]
+        writer = csv.DictWriter(out, fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+        return Response(
+            out.getvalue(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="findings.csv"'},
+        )
+    raise HTTPException(400, "unsupported export format")
+
+
+@router.get("/findings/retests/active")
+async def active_retests():
+    return {
+        "retests": [
+            decoded(r)
+            for r in await pool().fetch(
+                "SELECT * FROM finding_retests WHERE status IN ('pending','running') ORDER BY id"
+            )
+        ]
+    }
+
+
+async def finding(ident: int):
+    row = await get("findings", ident)
+    if not row:
+        raise HTTPException(404, "finding not found")
+    return row
+
+
+@router.get("/findings/{ident}")
+async def finding_detail(ident: int):
+    return await finding_dto(await finding(ident), True)
+
+
+@router.patch("/findings/{ident}")
+async def patch_finding(ident: int, body: dict):
+    row = await finding(ident)
+    allowed = {"name", "summary", "evidence", "severity", "status", "report", "vulnclass", "asset_ids"}
+    if set(body) - allowed:
+        raise HTTPException(400, "unsupported finding fields")
+    if "severity" in body and body["severity"] not in ("critical", "high", "medium", "low", ""):
+        raise HTTPException(400, "invalid severity")
+    if "status" in body and body["status"] not in (
+        "pending",
+        "in_progress",
+        "confirmed",
+        "resolved",
+        "fixed",
+        "false_positive",
+        "ignored",
+        "duplicate",
+        "risk_accepted",
+    ):
+        raise HTTPException(400, "invalid status")
+    async with pool().acquire() as conn, conn.transaction():
+        row = decoded(await conn.fetchrow("SELECT * FROM findings WHERE id=$1 FOR UPDATE", ident))
+        if not row:
+            raise HTTPException(404, "finding not found")
+        if "asset_ids" in body:
+            body["asset_ids"] = list(dict.fromkeys(int(i) for i in body["asset_ids"]))
+            if len(body["asset_ids"]) != await conn.fetchval(
+                "SELECT count(*) FROM assets WHERE id=ANY($1::bigint[])", body["asset_ids"]
+            ):
+                raise HTTPException(400, "asset not found")
+        if "evidence" in body and body["evidence"] != row["evidence"]:
+            body["evidence_version"] = row["evidence_version"] + 1
+        if "report" in body:
+            body["report_evidence_version"] = body.get("evidence_version", row["evidence_version"])
+        updated = await update("findings", ident, body, connection=conn)
+        if row["node_id"]:
+            await conn.execute(
+                "UPDATE exploration_nodes SET payload=payload||$2::jsonb WHERE id=$1", row["node_id"], json.dumps(body)
+            )
+            if "asset_ids" in body:
+                await conn.execute("DELETE FROM exploration_anchors WHERE node_id=$1", row["node_id"])
+                for asset_id in body["asset_ids"]:
+                    await conn.execute(
+                        "INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2)", row["node_id"], asset_id
+                    )
+        if body.get("status", row["status"]) != row["status"]:
+            await insert(
+                "notification_events",
+                {
+                    "kind": "finding_status_changed",
+                    "finding_id": ident,
+                    "snapshot": {**updated, "previous_status": row["status"]},
+                },
+                connection=conn,
+            )
+    return await finding_dto(updated, True)
+
+
+@router.delete("/findings/{ident}")
+async def delete_finding(ident: int):
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT node_id FROM findings WHERE id=$1 FOR UPDATE", ident)
+        if not row:
+            raise HTTPException(404, "finding not found")
+        await conn.execute("DELETE FROM findings WHERE id=$1", ident)
+        if row["node_id"]:
+            await conn.execute("DELETE FROM exploration_nodes WHERE id=$1", row["node_id"])
+    return {"deleted": ident}
+
+
+@router.get("/findings/{ident}/lineage")
+async def lineage(ident: int):
+    row = await finding(ident)
+    if not row["node_id"]:
+        return {"nodes": [], "edges": []}
+    nodes = await pool().fetch(
+        "WITH RECURSIVE ancestors(id) AS (SELECT $1::bigint UNION SELECT e.src_id FROM exploration_edges e JOIN ancestors a ON e.dst_id=a.id) SELECT n.* FROM exploration_nodes n JOIN ancestors a ON a.id=n.id ORDER BY n.id",
+        row["node_id"],
+    )
+    ids = [n["id"] for n in nodes]
+    edges = await pool().fetch(
+        "SELECT * FROM exploration_edges WHERE src_id=ANY($1::bigint[]) AND dst_id=ANY($1::bigint[])", ids
+    )
+    return {"nodes": [node_dto(n) for n in nodes], "edges": [dict(e) for e in edges]}
+
+
+@router.post("/findings/{ident}/deepen")
+async def deepen(ident: int, body: dict):
+    row = await finding(ident)
+    if not row["task_id"]:
+        raise HTTPException(400, "finding has no task")
+    task = await get("tasks", row["task_id"])
+    async with pool().acquire() as conn, conn.transaction():
+        intent = await insert(
+            "exploration_nodes",
+            {
+                "exploration_id": task["exploration_id"],
+                "kind": "intent",
+                "state": "open",
+                "origin": "human",
+                "payload": {
+                    "text": body.get("message")
+                    or body.get("instruction")
+                    or f"Investigate the impact of finding {ident}: {row['name']}",
+                    "finding_id": ident,
+                },
+                "priority": 1,
+            },
+            connection=conn,
+        )
+        if row["node_id"]:
+            await conn.execute(
+                "INSERT INTO exploration_edges(exploration_id,src_id,dst_id,rel) VALUES($1,$2,$3,'spawns')",
+                task["exploration_id"],
+                row["node_id"],
+                intent["id"],
+            )
+        for asset_id in row["asset_ids"]:
+            await conn.execute(
+                "INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                intent["id"],
+                int(asset_id),
+            )
+    from deadfall.server.routes_task_workflows import revive
+
+    await revive(row["task_id"])
+    return {"intent_id": str(intent["id"]), "task_id": str(row["task_id"]), "state": "open", "queued": True}
+
+
+@router.get("/findings/{ident}/retests")
+async def retests(ident: int):
+    await finding(ident)
+    return {
+        "retests": [
+            decoded(r)
+            for r in await pool().fetch("SELECT * FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC", ident)
+        ]
+    }
+
+
+@router.post("/findings/{ident}/retests")
+async def start_retest(ident: int, body: dict):
+    row = await finding(ident)
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.fetchval("SELECT id FROM findings WHERE id=$1 FOR UPDATE", ident)
+        if await conn.fetchval(
+            "SELECT id FROM finding_retests WHERE finding_id=$1 AND status IN ('pending','running')", ident
+        ):
+            raise HTTPException(409, "a retest is already running")
+        conv = await insert(
+            "conversations",
+            {"agent_key": "retester", "title": f"Retest: {row['name'] or row['vulnclass']}"},
+            connection=conn,
+        )
+        retest = await insert(
+            "finding_retests",
+            {
+                "finding_id": ident,
+                "conversation_id": conv["id"],
+                "snapshot": row,
+                "notes": body.get("notes", ""),
+                "status": "running",
+                "started_at": datetime.now(timezone.utc),
+            },
+            connection=conn,
+        )
+    from deadfall.server.conversation_runtime import get_runtime
+
+    await get_runtime().start(
+        conv["id"], "Retest the finding bound to this conversation. " + body.get("notes", ""), task_id=row["task_id"]
+    )
+    return {"retest": retest, "created": True}

@@ -1,0 +1,297 @@
+from __future__ import annotations
+
+import time
+
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request
+
+from deadfall.db.connection import pool
+from deadfall.db.records import columns, decoded, get, insert, update, delete
+from deadfall.db.settings import get_setting, set_setting
+from deadfall.llmpool.pool import LLMProfile, LLMPool, ProviderKind
+from deadfall.llmpool.provider import ollama_base_url
+from deadfall.server.auth import require_auth
+
+router = APIRouter(prefix="/api/llm", tags=["llm"], dependencies=[Depends(require_auth)])
+DEFAULT_RETRY = {
+    name: {"attempts": attempts, "interval_ms": 0}
+    for name, attempts in [("connect", 3), ("empty", 3), ("stream", 3), ("breaker", 5), ("intent", 3)]
+}
+
+
+def profile_dto(row):
+    result = decoded(row)
+    key = result.pop("api_key", "") or ""
+    result["id"] = str(result["id"])
+    result["api_key_hint"] = result.get("api_key_hint") or ("***" + key[-4:] if key else "")
+    result["retry"] = {
+        group: {field: result.pop(f"retry_{group}_{field}") for field in ("attempts", "interval_ms")}
+        for group in ("connect", "empty", "stream")
+    }
+    return result
+
+
+def endpoint(format, url):
+    if format == "ollama":
+        return format, ollama_base_url(url)
+    url = (
+        (
+            url
+            or {
+                "openai": "https://api.openai.com/v1",
+                "openai-responses": "https://api.openai.com/v1",
+                "anthropic": "https://api.anthropic.com",
+            }.get(format, "")
+        )
+        .strip()
+        .rstrip("/")
+    )
+    for suffix in ("/chat/completions", "/responses", "/v1/messages"):
+        if url.endswith(suffix):
+            url = url[: -len(suffix)]
+    return ("openai" if format == "openai-responses" else format, url)
+
+
+async def resolve_form(body):
+    result = dict(body)
+    profile_id = result.pop("profile_id", None)
+    saved = (
+        await get("llm_profiles", int(profile_id))
+        if profile_id
+        else decoded(await pool().fetchrow("SELECT * FROM llm_profiles WHERE is_default"))
+    )
+    result["format"] = result.pop("provider", result.get("format") or (saved or {}).get("format", "openai"))
+    if saved:
+        for key in ("base_url", "model", "streaming", "proxy", "max_tokens_field", "reasoning_effort", "thinking_type"):
+            if key not in result:
+                result[key] = saved[key]
+        if not result.get("api_key") and endpoint(result["format"], result.get("base_url")) == endpoint(
+            saved["format"], saved["base_url"]
+        ):
+            result["api_key"] = saved["api_key"]
+    if result["format"] != "ollama" and not result.get("api_key"):
+        raise ValueError("no API Key provided; saved keys are only sent to their saved endpoint")
+    return result
+
+
+@router.get("")
+async def get_llm():
+    row = await pool().fetchrow("SELECT * FROM llm_profiles WHERE is_default")
+    if not row:
+        return {"configured": False, "key_set": False, "provider": "", "model": "", "base_url": ""}
+    result = profile_dto(row)
+    result.update(configured=True, key_set=bool(row["api_key"]), provider=row["format"])
+    return result
+
+
+async def save(body, request):
+    data = dict(body)
+    ident = int(data.pop("id", 0) or 0)
+    current = await get("llm_profiles", ident) if ident else None
+    if ident and current is None:
+        raise HTTPException(404, "profile not found")
+    if "provider" in data:
+        data["format"] = data.pop("provider")
+    retry = data.pop("retry", {})
+    for group, rule in retry.items():
+        if group not in ("connect", "empty", "stream"):
+            raise HTTPException(400, "invalid retry group")
+        for field in ("attempts", "interval_ms"):
+            if field in rule:
+                data[f"retry_{group}_{field}"] = int(rule[field])
+    data.pop("api_key_hint", None)
+    for key in ("created_at", "updated_at"):
+        data.pop(key, None)
+    if set(data) - (await columns("llm_profiles")).keys():
+        raise HTTPException(400, "unsupported profile fields")
+    if current and not data.get("api_key"):
+        data.pop("api_key", None)
+    combined = {**(current or {}), **data}
+    if (
+        combined.get("format") not in {p.value for p in ProviderKind}
+        or not combined.get("model")
+        or not combined.get("name")
+    ):
+        raise HTTPException(400, "name, model and supported format required")
+    data["max_tokens"] = max(0, int(combined.get("max_tokens", 0)))
+    if combined["format"] != "openai" or combined.get("max_tokens_field") != "max_completion_tokens":
+        data["max_tokens_field"] = ""
+    data.setdefault("streaming", True)
+    if data.get("api_key"):
+        data["api_key_hint"] = "***" + data["api_key"][-4:]
+    async with pool().acquire() as conn, conn.transaction():
+        if data.get("is_default"):
+            await conn.execute("UPDATE llm_profiles SET is_default=false WHERE is_default")
+        row = (
+            await update("llm_profiles", ident, data, connection=conn)
+            if ident
+            else await insert("llm_profiles", data, connection=conn)
+        )
+    await request.app.state.llm_pool.reload_from_db()
+    return {"id": row["id"]}
+
+
+@router.post("")
+async def set_llm(body: dict, request: Request):
+    active = await pool().fetchrow("SELECT * FROM llm_profiles WHERE is_default")
+    data = {
+        **body,
+        "id": active["id"] if active else 0,
+        "name": active["name"] if active else "Default",
+        "is_default": True,
+    }
+    await save(data, request)
+    return await get_llm()
+
+
+@router.get("/profiles")
+async def list_profiles():
+    return {"profiles": [profile_dto(r) for r in await pool().fetch("SELECT * FROM llm_profiles ORDER BY id")]}
+
+
+@router.post("/profiles")
+async def save_profile(body: dict, request: Request):
+    return await save(body, request)
+
+
+@router.post("/profiles/active")
+async def activate_profile(body: dict, request: Request):
+    ident = int(body.get("id", 0))
+    if not await get("llm_profiles", ident):
+        raise HTTPException(404, "profile not found")
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("UPDATE llm_profiles SET is_default=false WHERE is_default")
+        await conn.execute("UPDATE llm_profiles SET is_default=true WHERE id=$1", ident)
+    await request.app.state.llm_pool.reload_from_db()
+    return {"ok": True}
+
+
+@router.get("/profiles/{profile_id}")
+async def get_profile(profile_id: int):
+    row = await get("llm_profiles", profile_id)
+    if not row:
+        raise HTTPException(404, "profile not found")
+    return profile_dto(row)
+
+
+@router.patch("/profiles/{profile_id}")
+async def update_profile(profile_id: int, body: dict, request: Request):
+    await save({**body, "id": profile_id}, request)
+    return await get_profile(profile_id)
+
+
+@router.delete("/profiles/{profile_id}")
+async def delete_profile(profile_id: int, request: Request):
+    if not await delete("llm_profiles", profile_id):
+        raise HTTPException(404, "profile not found")
+    await request.app.state.llm_pool.reload_from_db()
+    return {"ok": True}
+
+
+@router.get("/retry-policy")
+async def retry_policy():
+    return await get_setting("llm.retry_policy") or DEFAULT_RETRY
+
+
+@router.post("/retry-policy")
+async def save_retry(body: dict, request: Request):
+    result = await retry_policy()
+    for group, rule in body.items():
+        if group not in DEFAULT_RETRY or not isinstance(rule, dict):
+            raise HTTPException(400, "invalid retry policy")
+        result[group] = {
+            "attempts": max(-1, min(100, int(rule.get("attempts", 0)))),
+            "interval_ms": max(0, int(rule.get("interval_ms", 0))),
+        }
+    await set_setting("llm.retry_policy", result)
+    await request.app.state.llm_pool.reload_from_db()
+    return result
+
+
+@router.get("/pool")
+async def pool_status(request: Request):
+    return {
+        "profiles": [
+            {
+                "profile_id": str(p.id),
+                "name": p.name,
+                "model": p.model,
+                "format": p.kind.value,
+                "active": p.is_default,
+                "excluded": p.pool_exclude,
+                "priority": p.priority,
+                "state": p.breaker.state.value,
+                "fails": p.breaker._consecutive_failures,
+                "cooldown_secs": max(0, int(p.breaker._open_until - time.monotonic())),
+            }
+            for p in request.app.state.llm_pool._profiles
+        ]
+    }
+
+
+@router.post("/pool/reset")
+async def reset_pool(body: dict, request: Request):
+    ident = int(body.get("id", 0))
+    for profile in request.app.state.llm_pool._profiles:
+        if not ident or profile.id == ident:
+            profile.breaker.reset()
+    await pool().execute("DELETE FROM llm_profile_health WHERE $1::bigint=0 OR profile_id=$1", ident)
+    return await pool_status(request)
+
+
+@router.post("/models")
+async def models(body: dict):
+    try:
+        form = await resolve_form(body)
+        fmt, base = endpoint(form["format"], form.get("base_url"))
+        headers = {"Authorization": "Bearer " + form["api_key"]} if form.get("api_key") else {}
+        candidates = [base + "/models"]
+        if fmt == "anthropic":
+            headers = {"x-api-key": form["api_key"], "anthropic-version": "2023-06-01"}
+            candidates = [base.rstrip("/") + ("/models" if base.endswith("/v1") else "/v1/models")]
+        async with httpx.AsyncClient(proxy=form.get("proxy") or None, timeout=30) as client:
+            response = await client.get(candidates[0], headers=headers)
+            response.raise_for_status()
+            names = [r["id"] for r in response.json().get("data", []) if r.get("id")]
+        return {"ok": True, "models": names}
+    except (ValueError, httpx.HTTPError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@router.post("/test")
+async def test_llm(body: dict):
+    test_pool = LLMPool()
+    started = time.monotonic()
+    try:
+        form = await resolve_form(body)
+        test_pool.add(
+            LLMProfile(
+                name="test",
+                kind=ProviderKind(form["format"]),
+                model=form["model"],
+                api_key=form.get("api_key", ""),
+                base_url=endpoint(form["format"], form.get("base_url"))[1],
+                proxy=form.get("proxy", ""),
+                streaming=form.get("streaming", True),
+                max_tokens_field=form.get("max_tokens_field", ""),
+                reasoning_effort=form.get("reasoning_effort", ""),
+                thinking_type=form.get("thinking_type", ""),
+            )
+        )
+        text = "".join(
+            [
+                c.delta_text
+                async for c in test_pool.complete([{"role": "user", "content": "Reply with OK."}], max_tokens=64)
+            ]
+        )
+        return {
+            "ok": bool(text.strip()),
+            "response": text,
+            "reply": text,
+            "model": form["model"],
+            "latency_ms": round((time.monotonic() - started) * 1000),
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    finally:
+        await test_pool.close()

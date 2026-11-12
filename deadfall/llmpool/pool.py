@@ -1,0 +1,428 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, AsyncIterator
+
+from deadfall.llmpool.health import CircuitBreaker
+from deadfall.llmpool.provider import AnthropicProvider, Chunk, LLMProvider, OpenAIProvider, ResponsesProvider, ollama_base_url
+from deadfall.llmpool.retry import RetryPolicy, EmptyResponseError, retry_category, quota_exhausted
+
+log = logging.getLogger("deadfall.llmpool.pool")
+
+
+class ProviderKind(Enum):
+    ANTHROPIC = "anthropic"
+    OPENAI = "openai"
+    RESPONSES = "openai-responses"
+    OLLAMA = "ollama"
+
+
+@dataclass
+class RateLimit:
+    per_second: float = 0
+    per_minute: float = 0
+    _tokens: float = field(default=0.0, init=False, repr=False)
+    _last: float = field(default=0.0, init=False, repr=False)
+
+    async def acquire(self) -> None:
+        if self.per_second <= 0 and self.per_minute <= 0:
+            return
+        now = time.monotonic()
+        if self._last == 0.0:
+            self._last = now
+            self._tokens = 1.0
+            return
+        elapsed = now - self._last
+        self._last = now
+        rate = self.per_second if self.per_second > 0 else self.per_minute / 60.0
+        self._tokens = min(self._tokens + elapsed * rate, rate)
+        if self._tokens < 1.0:
+            wait = (1.0 - self._tokens) / rate
+            await asyncio.sleep(wait)
+            self._tokens = 0.0
+        else:
+            self._tokens -= 1.0
+
+
+@dataclass
+class LLMProfile:
+    name: str
+    kind: ProviderKind
+    model: str
+    api_key: str = ""
+    base_url: str = ""
+    priority: int = 0
+    rate_limit: RateLimit = field(default_factory=RateLimit)
+    retry_policy: RetryPolicy = field(default_factory=RetryPolicy)
+    breaker: CircuitBreaker = field(default_factory=CircuitBreaker)
+    max_tokens: int = 4096
+    temperature: float = 0.0
+    id: int | None = None
+    is_default: bool = False
+    pool_exclude: bool = False
+    proxy: str = ""
+    streaming: bool = True
+    max_tokens_field: str = ""
+    reasoning_effort: str = ""
+    thinking_type: str = ""
+    session_header_key: str = ""
+    context_window_k: int = 0
+
+    @property
+    def context_window(self):
+        return min(1000, max(32, self.context_window_k or 200)) * 1000
+
+
+class LLMPool:
+    def __init__(self) -> None:
+        self._profiles: list[LLMProfile] = []
+        self._providers: dict[str, LLMProvider] = {}
+        self._retired_providers: list[LLMProvider] = []
+        self._rotation: dict[int, int] = {}
+        self._failure_streaks: dict[tuple[int, int], int] = {}
+
+    def add(self, profile: LLMProfile) -> None:
+        self._profiles.append(profile)
+        self._profiles.sort(key=lambda p: (not p.is_default, -p.priority))
+
+    async def reload_from_db(self) -> None:
+        from deadfall.db.connection import pool
+
+        rows = await pool().fetch("SELECT * FROM llm_profiles ORDER BY is_default DESC, priority DESC, id")
+        from deadfall.db.settings import get_setting
+
+        global_retry = await get_setting("llm.retry_policy") or {}
+        global_proxy = await get_setting("global_proxy", "")
+        profiles = []
+        for row in rows:
+            policy = RetryPolicy()
+            for group in ("connect", "empty", "stream"):
+                attempts = row[f"retry_{group}_attempts"] or global_retry.get(group, {}).get("attempts", 0)
+                interval = row[f"retry_{group}_interval_ms"] or global_retry.get(group, {}).get("interval_ms", 0)
+                if attempts:
+                    setattr(policy, f"retry_{group}", max(1, attempts))
+                if interval:
+                    setattr(policy, f"interval_{group}", interval / 1000)
+            profiles.append(
+                LLMProfile(
+                    id=row["id"],
+                    name=row["name"],
+                    kind=ProviderKind(row["format"]),
+                    model=row["model"],
+                    api_key=row["api_key"] or "",
+                    base_url=row["base_url"] or "",
+                    priority=row["priority"],
+                    is_default=row["is_default"],
+                    pool_exclude=row["pool_exclude"],
+                    rate_limit=RateLimit(row["rate_per_second"], row["rate_per_minute"]),
+                    retry_policy=policy,
+                    max_tokens=row["max_tokens"],
+                    context_window_k=row["context_window_k"],
+                    **{
+                        k: (row[k] or global_proxy) if k == "proxy" else row[k]
+                        for k in (
+                            "proxy",
+                            "streaming",
+                            "max_tokens_field",
+                            "reasoning_effort",
+                            "thinking_type",
+                            "session_header_key",
+                        )
+                    },
+                )
+            )
+        # Retain providers until shutdown so in-flight requests survive a config refresh.
+        for profile in profiles:
+            previous = next((p for p in self._profiles if p.id == profile.id), None)
+            if previous and (
+                previous.kind,
+                previous.model,
+                previous.api_key,
+                previous.base_url,
+                previous.proxy,
+                previous.streaming,
+                previous.max_tokens_field,
+                previous.reasoning_effort,
+                previous.thinking_type,
+                previous.session_header_key,
+            ) == (
+                profile.kind,
+                profile.model,
+                profile.api_key,
+                profile.base_url,
+                profile.proxy,
+                profile.streaming,
+                profile.max_tokens_field,
+                profile.reasoning_effort,
+                profile.thinking_type,
+                profile.session_header_key,
+            ):
+                profile.breaker = previous.breaker
+                previous.rate_limit.per_second = profile.rate_limit.per_second
+                previous.rate_limit.per_minute = profile.rate_limit.per_minute
+                profile.rate_limit = previous.rate_limit
+            elif previous:
+                provider = self._providers.pop(previous.name, None)
+                if provider:
+                    self._retired_providers.append(provider)
+        active_names = {p.name for p in profiles}
+        for name in list(self._providers):
+            if name not in active_names:
+                self._retired_providers.append(self._providers.pop(name))
+        self._profiles = profiles
+
+    def _get_provider(self, profile: LLMProfile) -> LLMProvider:
+        if profile.name in self._providers:
+            return self._providers[profile.name]
+        options = {
+            k: getattr(profile, k)
+            for k in (
+                "proxy",
+                "streaming",
+                "max_tokens_field",
+                "reasoning_effort",
+                "thinking_type",
+                "session_header_key",
+            )
+        }
+        if profile.kind == ProviderKind.ANTHROPIC:
+            provider: LLMProvider = AnthropicProvider(
+                api_key=profile.api_key,
+                base_url=profile.base_url or None,
+                **options,
+            )
+        else:
+            cls = ResponsesProvider if profile.kind == ProviderKind.RESPONSES else OpenAIProvider
+            provider = cls(
+                api_key=profile.api_key or "ollama",
+                base_url=(
+                    ollama_base_url(profile.base_url)
+                    if profile.kind == ProviderKind.OLLAMA
+                    else profile.base_url or None
+                ),
+                **options,
+            )
+        self._providers[profile.name] = provider
+        return provider
+
+    def _select(self, preferred: str | None = None) -> LLMProfile:
+        if preferred:
+            for p in self._profiles:
+                if preferred in (p.name, str(p.id)) and p.breaker.available:
+                    return p
+        for p in self._profiles:
+            if p.breaker.available and not p.pool_exclude:
+                return p
+        raise RuntimeError("no available LLM profile configured")
+
+    async def candidates(self, preferred=None, *, task_id=None, rotate=True):
+        from deadfall.agent.run_context import current
+
+        ctx = current.get()
+        task_id = task_id or (ctx.task_id if ctx else None)
+        available = [p for p in self._profiles if p.breaker.available]
+        global_chain = [p for p in available if not p.pool_exclude]
+        bound = next((p for p in available if preferred in (p.name, str(p.id))), None) if preferred else None
+        chain = ([bound] if bound else []) + [p for p in global_chain if p is not bound]
+        if ctx is not None or task_id:
+            from deadfall.db.connection import pool
+            from deadfall.db.settings import get_setting
+
+            fallback = await get_setting("llm_pool_enabled", False)
+            bind_fallback = await get_setting("llm_pool_bind_fallback", False)
+            task_chain = []
+            if task_id:
+                rows = await pool().fetch(
+                    "SELECT profile_id,status FROM task_llm_profiles WHERE task_id=$1 ORDER BY position", task_id
+                )
+                active = await pool().fetchval("SELECT active_llm_profile_id FROM tasks WHERE id=$1", task_id)
+                if rows and active is None and not preferred:
+                    raise RuntimeError("all selected task LLM profiles are quota exhausted")
+                for row in rows:
+                    if row["status"] == "ready":
+                        task_chain.extend(p for p in available if p.id == row["profile_id"])
+                if rows and not preferred and not task_chain:
+                    raise RuntimeError("all selected task LLM profiles are quota exhausted or unavailable")
+                if task_chain and not preferred:
+                    round_robin = await pool().fetchval("SELECT llm_rotate FROM tasks WHERE id=$1", task_id)
+                    if not round_robin and active:
+                        task_chain.sort(key=lambda p: p.id != active)
+                    if round_robin and rotate:
+                        index = self._rotation.get(task_id, 0) % len(task_chain)
+                        self._rotation[task_id] = index + 1
+                        task_chain = task_chain[index:] + task_chain[:index]
+            if preferred:
+                chain = ([bound] if bound else []) + (
+                    [p for p in global_chain if p is not bound] if fallback and bind_fallback else []
+                )
+            elif task_chain:
+                chain = task_chain
+            elif not fallback:
+                chain = chain[:1]
+        if not chain:
+            raise RuntimeError("no available LLM profile configured for this task or agent")
+        return chain
+
+    async def _exhaust_task_profile(self, task_id, profile_id, revision, error):
+        """Serialize failover and reject failures from an edited chain generation."""
+        from deadfall.db.connection import pool
+
+        async with pool().acquire() as conn, conn.transaction():
+            task = await conn.fetchrow(
+                "SELECT active_llm_profile_id,llm_chain_revision FROM tasks WHERE id=$1 FOR UPDATE", task_id
+            )
+            if not task or task["llm_chain_revision"] != revision:
+                return
+            entry = await conn.fetchrow(
+                "SELECT position FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2", task_id, profile_id
+            )
+            if not entry or task["active_llm_profile_id"] is None:
+                return
+            await conn.execute(
+                "UPDATE task_llm_profiles SET status='quota_exhausted',last_error=$3,exhausted_at=now() "
+                "WHERE task_id=$1 AND profile_id=$2",
+                task_id,
+                profile_id,
+                str(error)[:1000],
+            )
+            if task["active_llm_profile_id"] != profile_id:
+                return
+            next_id = await conn.fetchval(
+                "SELECT profile_id FROM task_llm_profiles WHERE task_id=$1 AND position>$2 AND status='ready' "
+                "ORDER BY position LIMIT 1",
+                task_id,
+                entry["position"],
+            )
+            await conn.execute(
+                "UPDATE tasks SET active_llm_profile_id=$2,llm_profile_id=$2,llm_chain_revision=llm_chain_revision+1 "
+                "WHERE id=$1",
+                task_id,
+                next_id,
+            )
+
+    async def complete(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        system: str = "",
+        tools: list[dict[str, Any]] | None = None,
+        preferred: str | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        strict_preferred: bool = False,
+    ) -> AsyncIterator[Chunk]:
+        from deadfall.agent.run_context import current
+
+        ctx = current.get()
+        if strict_preferred:
+            chain = [p for p in self._profiles if preferred in (p.name, str(p.id))]
+            if not chain:
+                raise RuntimeError("the selected LLM profile is unavailable")
+        else:
+            chain = await self.candidates(preferred)
+        profile_index = 0
+        while profile_index < len(chain):
+            profile = chain[profile_index]
+            revision = None
+            if ctx and ctx.task_id and not preferred:
+                from deadfall.db.connection import pool
+
+                revision = await pool().fetchval(
+                    "SELECT t.llm_chain_revision FROM tasks t JOIN task_llm_profiles p ON p.task_id=t.id "
+                    "WHERE t.id=$1 AND p.profile_id=$2",
+                    ctx.task_id,
+                    profile.id,
+                )
+            provider = self._get_provider(profile)
+            counts: dict[str, int] = {}
+            while True:
+                await profile.rate_limit.acquire()
+                emitted = False
+                chunks = []
+                started = time.monotonic()
+                failure = None
+                from deadfall.llmrec.wire import capture_wire
+                from deadfall.sidequestion.snapshots import checkpoint
+                from deadfall.db.settings import get_setting
+
+                wire_scope = capture_wire(enabled=ctx is not None and await get_setting("llm_record", False))
+                wire = wire_scope.__enter__()
+                await checkpoint(profile, messages, system, tools, max_tokens)
+                try:
+                    async for chunk in provider.complete(
+                        messages,
+                        model=profile.model,
+                        system=system,
+                        tools=tools,
+                        max_tokens=profile.max_tokens if max_tokens is None else max_tokens,
+                        temperature=temperature if temperature is not None else profile.temperature,
+                    ):
+                        chunks.append(chunk)
+                        emitted = emitted or bool(
+                            chunk.delta_text or chunk.thinking or chunk.tool_name or chunk.tool_input_json
+                        )
+                        yield chunk
+                    if not emitted:
+                        raise EmptyResponseError("provider returned no response")
+                    profile.breaker.record_success()
+                    if revision is not None:
+                        self._failure_streaks.pop((ctx.task_id, profile.id), None)
+                    await checkpoint(profile, messages, system, tools, max_tokens, chunks=chunks)
+                    return
+                except Exception as exc:
+                    failure = exc
+                    if revision is not None and quota_exhausted(exc):
+                        await self._exhaust_task_profile(ctx.task_id, profile.id, revision, exc)
+                    # Once output is delivered, replay would duplicate text/tool calls.
+                    category = retry_category(exc)
+                    if not emitted and category:
+                        counts[category] = counts.get(category, 0) + 1
+                        if counts[category] < max(1, getattr(profile.retry_policy, f"retry_{category}")):
+                            await asyncio.sleep(getattr(profile.retry_policy, f"interval_{category}"))
+                            continue
+                    if revision is not None and not emitted and not quota_exhausted(exc):
+                        key = (ctx.task_id, profile.id)
+                        streak = self._failure_streaks.get(key, 0) + 1
+                        self._failure_streaks[key] = streak
+                        if streak < 3:
+                            raise
+                        self._failure_streaks.pop(key, None)
+                        await self._exhaust_task_profile(
+                            ctx.task_id,
+                            profile.id,
+                            revision,
+                            RuntimeError(f"profile #{profile.id} failed 3 consecutive calls (last: {exc})"),
+                        )
+                    profile.breaker.record_failure()
+                    if emitted or (revision is None and profile_index == len(chain) - 1):
+                        raise
+                    break
+                except BaseException as exc:
+                    failure = exc
+                    raise
+                finally:
+                    try:
+                        if ctx is not None:
+                            from deadfall.llmrec.capture import meter
+
+                            await meter(profile, messages, system, tools, chunks, started, failure, wire=wire)
+                    finally:
+                        wire_scope.__exit__(None, None, None)
+            if revision is not None:
+                # A user may replace/reset the chain while an old provider is in
+                # flight. Re-resolve rather than trying the obsolete local tail.
+                chain = await self.candidates(preferred, rotate=False)
+                profile_index = 0
+            else:
+                profile_index += 1
+
+    async def close(self) -> None:
+        for provider in [*self._providers.values(), *self._retired_providers]:
+            if hasattr(provider, "close"):
+                await provider.close()
+        self._providers.clear()
+        self._retired_providers.clear()

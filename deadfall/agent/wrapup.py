@@ -1,0 +1,53 @@
+from __future__ import annotations
+
+import json
+
+from deadfall.agent.goals import evaluate_goals
+from deadfall.agent.session import AgentSession
+from deadfall.agent.taskclock import TaskClock
+from deadfall.db.connection import pool as db_pool
+
+
+async def run_wrapup(
+    session: AgentSession,
+    clock: TaskClock,
+    exploration_id: int,
+) -> str:
+    db = db_pool()
+
+    goal_statuses = await evaluate_goals(exploration_id)
+    goals_summary = "\n".join(f"- {'[MET]' if g.met else '[OPEN]'} {g.text}" for g in goal_statuses)
+
+    finding_count = await db.fetchval(
+        "SELECT count(*) FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'finding'",
+        exploration_id,
+    )
+    fact_count = await db.fetchval(
+        "SELECT count(*) FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'fact'",
+        exploration_id,
+    )
+
+    prompt = (
+        f"{clock.wrapup_message()}\n\n"
+        f"Goals:\n{goals_summary}\n\n"
+        f"Stats: {finding_count} findings, {fact_count} facts recorded."
+    )
+
+    clock._wrapup_started = True
+    original_max = session.max_turns
+    session.max_turns = clock.wrapup_max_turns
+
+    try:
+        summary = await session.run(prompt)
+    finally:
+        session.max_turns = original_max
+
+    await db.execute(
+        "INSERT INTO exploration_nodes "
+        "(exploration_id, kind, state, payload, created_at, updated_at) "
+        "VALUES ($1, 'digest', 'active', $2::jsonb, now(), now())",
+        exploration_id,
+        json.dumps({"text": summary}),
+    )
+
+    return summary

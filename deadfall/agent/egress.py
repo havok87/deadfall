@@ -1,0 +1,54 @@
+"""Execution egress shared by built-in, custom, and interactive tools."""
+
+from pathlib import Path
+import ssl
+
+from deadfall.db.settings import get_setting
+
+_recording_proxy = ""
+_ca_cert = ""
+
+
+def configure(recording_proxy: str = "", ca_cert: str = "") -> None:
+    global _recording_proxy, _ca_cert
+    _recording_proxy = recording_proxy
+    _ca_cert = ca_cert
+
+
+async def execution_proxy(task_id=None, work_dir=None) -> str:
+    try:
+        capture = await get_setting("traffic_capture", True)
+        upstream = await get_setting("global_proxy", "")
+    except RuntimeError:  # Standalone tools can run without an application DB.
+        capture, upstream = False, ""
+    proxy = _recording_proxy if capture and _recording_proxy else upstream
+    return (proxy if "://" in proxy else "http://" + proxy) if proxy else ""
+
+
+async def bash_proxy_env(task_id=None, work_dir=None) -> dict[str, str]:
+    proxy = await execution_proxy(task_id, work_dir)
+    if not proxy:
+        return {}
+    result = {name: proxy for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                                      "http_proxy", "https_proxy", "all_proxy")}
+    result["NODE_USE_ENV_PROXY"] = "1"
+    if _uses_recording(proxy) and _ca_cert and Path(_ca_cert).is_file():
+        result.update({name: _ca_cert for name in (
+            "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
+        )})
+    return result
+
+
+def _uses_recording(proxy):
+    address = _recording_proxy
+    if address and "://" not in address:
+        address = "http://" + address
+    return bool(address and address == proxy)
+
+
+async def execution_ssl_context(task_id=None, work_dir=None, *, proxy=None) -> ssl.SSLContext:
+    selected = await execution_proxy(task_id, work_dir) if proxy is None else proxy
+    context = ssl.create_default_context()
+    if _uses_recording(selected) and _ca_cert and Path(_ca_cert).is_file():
+        context.load_verify_locations(_ca_cert)
+    return context
