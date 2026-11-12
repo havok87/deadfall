@@ -46,6 +46,13 @@ def _uses_recording(proxy):
     return bool(address and address == proxy)
 
 
+async def execution_headers(task_id=None, work_dir=None, *, proxy=None) -> dict[str, str]:
+    if task_id is None:
+        return {}
+    selected = await execution_proxy(task_id, work_dir) if proxy is None else proxy
+    return {"X-Deadfall-Task": str(task_id)} if _uses_recording(selected) else {}
+
+
 async def execution_ssl_context(task_id=None, work_dir=None, *, proxy=None) -> ssl.SSLContext:
     selected = await execution_proxy(task_id, work_dir) if proxy is None else proxy
     context = ssl.create_default_context()

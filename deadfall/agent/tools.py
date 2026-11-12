@@ -122,13 +122,15 @@ async def _write_file(params: dict[str, Any]) -> str:
 
 async def _http_request(params: dict[str, Any]) -> str:
     from deadfall.agent.run_context import current
-    from deadfall.agent.egress import execution_proxy
+    from deadfall.agent.egress import execution_proxy, execution_headers
 
     ctx = current.get()
-    proxy = await execution_proxy(ctx.task_id if ctx else None, ctx.work_dir if ctx else None)
+    task_id = ctx.task_id if ctx else None
+    work_dir = ctx.work_dir if ctx else None
+    proxy = await execution_proxy(task_id, work_dir)
     method = params.get("method", "GET").upper()
     url = params["url"]
-    headers = params.get("headers", {})
+    headers = {**params.get("headers", {}), **await execution_headers(task_id, work_dir, proxy=proxy)}
     body = params.get("body")
     timeout = params.get("timeout", 30)
     async with httpx.AsyncClient(verify=False, follow_redirects=True, proxy=proxy or None) as client:

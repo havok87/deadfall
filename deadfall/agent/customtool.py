@@ -40,9 +40,14 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
         proxy = recording_proxy if spec.get("use_recording_proxy") else (spec.get("proxy") or recording_proxy)
         if proxy and "://" not in proxy:
             proxy = "http://" + proxy
-        from deadfall.agent.egress import execution_ssl_context
+        from deadfall.agent.egress import execution_ssl_context, execution_headers
+        from deadfall.agent.run_context import current
 
-        verify = await execution_ssl_context(proxy=proxy)
+        ctx = current.get()
+        task_id = ctx.task_id if ctx else None
+        verify = await execution_ssl_context(task_id, work_dir, proxy=proxy)
+        headers = {k: render(v, params) for k, v in spec.get("headers", {}).items()}
+        headers.update(await execution_headers(task_id, work_dir, proxy=proxy))
         async with httpx.AsyncClient(
             proxy=proxy or None, timeout=timeout, follow_redirects=True, verify=verify
         ) as client:
@@ -50,7 +55,7 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
                 resp = await client.request(
                     (spec.get("method") or "GET").upper(),
                     url,
-                    headers={k: render(v, params) for k, v in spec.get("headers", {}).items()},
+                    headers=headers,
                     content=render(spec.get("body", ""), params),
                 )
                 return {

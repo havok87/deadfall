@@ -22,6 +22,7 @@ class TrafficEntry:
     req_body: bytes
     resp_body: bytes
     captured_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    task_id: int | None = None
 
 
 class TrafficRecorder:
@@ -102,6 +103,13 @@ class TrafficRecorder:
             import httpx
             from mitmproxy.http import Response
 
+            raw_task = flow.request.headers.pop("X-Deadfall-Task", None)
+            if raw_task is not None:
+                try:
+                    flow.metadata["deadfall_task"] = int(raw_task)
+                except (TypeError, ValueError):
+                    pass
+
             policy = parse_policy({
                 "mode": await get_setting("pacing_mode", "off"),
                 "base_ms": await get_setting("pacing_base_ms", 0),
@@ -148,6 +156,7 @@ class TrafficRecorder:
                 resp_header=str(flow.response.headers),
                 req_body=flow.request.raw_content or b"",
                 resp_body=flow.response.raw_content or b"",
+                task_id=flow.metadata.get("deadfall_task"),
             )
             if self._recorder._store is not None:
                 job = asyncio.get_running_loop().create_task(self._recorder._store.record(entry))

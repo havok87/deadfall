@@ -2,10 +2,78 @@ from __future__ import annotations
 
 import json
 import logging
+import time
+from urllib.parse import urlsplit, urlunsplit
 
 from deadfall.db.connection import pool
 
 log = logging.getLogger("deadfall.agent.finding_recorder")
+
+_AUTO_BIND_SKEW_SECONDS = 300
+_AUTO_BIND_LIMIT = 2
+
+
+def _normalize_url(raw):
+    try:
+        parts = urlsplit((raw or "").strip())
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if port is not None and ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        port = None
+    netloc = (parts.hostname or "").lower() + (f":{port}" if port is not None else "")
+    return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
+
+
+async def _auto_bind_task_traffic(finding_id, task_id, created_at, asset_ids):
+    """Attach the finding's own task traffic that hit one of its asset URLs. Best effort."""
+    if not asset_ids:
+        return
+    from deadfall.server.routes_traffic import _get_store
+    from deadfall.evidence.collector import capture_traffic_snapshot, bind_traffic_to_finding
+
+    rows = await pool().fetch(
+        "SELECT url FROM assets WHERE id = ANY($1::bigint[]) AND url IS NOT NULL",
+        [int(a) for a in asset_ids],
+    )
+    candidates = {_normalize_url(row["url"]) for row in rows}
+    candidates.discard(None)
+    if not candidates:
+        return
+
+    store = _get_store()
+    lower = created_at.timestamp() - _AUTO_BIND_SKEW_SECONDS
+    upper = time.time()
+    bound = 0
+    for exchange in await store.search(task_id=int(task_id), limit=200):
+        if bound >= _AUTO_BIND_LIMIT:
+            break
+        captured = exchange.get("captured_at")
+        if captured is None or not (lower <= captured <= upper):
+            continue
+        if _normalize_url(exchange["url"]) not in candidates:
+            continue
+        ident = exchange["id"]
+        row = await store.get(ident)
+        req = await store.body(ident, "req")
+        resp = await store.body(ident, "resp")
+        if row is None or req is None or resp is None:
+            continue
+        snapshot = await capture_traffic_snapshot(
+            ident,
+            row["url"],
+            row["method"],
+            row["status"],
+            row["content_type"],
+            row["req_head"],
+            row["resp_head"],
+            req,
+            resp,
+            int(row["captured_at"]),
+        )
+        await bind_traffic_to_finding(finding_id, snapshot, role="supporting")
+        bound += 1
 
 
 async def record_finding(
@@ -121,4 +189,12 @@ async def record_finding(
             json.dumps(snapshot, default=str),
         )
     log.info("recorded finding %d for task %d", finding["id"], task_id)
+    if not refs:
+        try:
+            from deadfall.db.settings import get_setting, AGENT_TRAFFIC_BINDING_DEFAULT
+
+            if await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
+                await _auto_bind_task_traffic(finding["id"], task_id, task["created_at"], list(asset_ids or []))
+        except Exception:
+            log.exception("auto-bind traffic failed for finding %d", finding["id"])
     return finding["id"]

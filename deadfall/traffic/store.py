@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS exchanges (
     resp_body_ref TEXT NOT NULL DEFAULT '',
     req_len INTEGER NOT NULL DEFAULT 0,
     resp_len INTEGER NOT NULL DEFAULT 0,
-    captured_at REAL NOT NULL
+    captured_at REAL NOT NULL,
+    task_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_exch_host ON exchanges(host);
 CREATE INDEX IF NOT EXISTS idx_exch_time ON exchanges(captured_at DESC);
@@ -53,6 +54,10 @@ class TrafficStore:
         self._db = await aiosqlite.connect(str(self._db_path))
         await self._db.execute("PRAGMA journal_mode=WAL")
         await self._db.executescript(_SCHEMA)
+        async with self._db.execute("PRAGMA table_info(exchanges)") as cursor:
+            columns = {row[1] for row in await cursor.fetchall()}
+        if "task_id" not in columns:
+            await self._db.execute("ALTER TABLE exchanges ADD COLUMN task_id INTEGER")
         async with self._db.execute("PRAGMA user_version") as cursor:
             version = (await cursor.fetchone())[0]
         if version < 2:
@@ -115,8 +120,8 @@ class TrafficStore:
                 await self._db.execute(
                     "INSERT INTO exchanges "
                     "(id, host, url, method, status, content_type, req_head, resp_head, "
-                    "req_body_ref, resp_body_ref, req_len, resp_len, captured_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "req_body_ref, resp_body_ref, req_len, resp_len, captured_at, task_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         entry.id,
                         entry.host,
@@ -131,6 +136,7 @@ class TrafficStore:
                         len(entry.req_body),
                         len(entry.resp_body),
                         ts,
+                        entry.task_id,
                     ),
                 )
 
@@ -155,6 +161,7 @@ class TrafficStore:
         status: int | None = None,
         path: str = "",
         body_text: str = "",
+        task_id: int | None = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict]:
@@ -185,6 +192,9 @@ class TrafficStore:
         if path:
             conditions.append("url LIKE ?")
             params.append(f"%{path}%")
+        if task_id is not None:
+            conditions.append("task_id = ?")
+            params.append(task_id)
         if body_text:
             placeholders = ",".join("?" for _ in fts_ids)
             conditions.append(f"id IN ({placeholders})")
@@ -193,7 +203,7 @@ class TrafficStore:
         where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
         sql = (
             f"SELECT id, host, url, method, status, content_type, "
-            f"req_len, resp_len, captured_at "
+            f"req_len, resp_len, captured_at, task_id "
             f"FROM exchanges {where} ORDER BY captured_at DESC LIMIT ? OFFSET ?"
         )
         params.extend([limit, offset])
@@ -212,6 +222,7 @@ class TrafficStore:
                         "req_len": row[6],
                         "resp_len": row[7],
                         "captured_at": row[8],
+                        "task_id": row[9],
                     }
                 )
         return results
@@ -312,6 +323,7 @@ class TrafficStore:
         path="",
         q="",
         body="",
+        task_id=None,
         resp_min=None,
         resp_max=None,
         sort="captured_at",
@@ -326,6 +338,7 @@ class TrafficStore:
             ("method", method.upper(), "="),
             ("status", status, "="),
             ("url", path, "LIKE"),
+            ("task_id", task_id, "="),
             ("resp_len", resp_min, ">="),
             ("resp_len", resp_max, "<="),
         ]:
@@ -356,7 +369,7 @@ class TrafficStore:
         async with self._db.execute(f"SELECT count(*) FROM exchanges WHERE {where}", args) as cursor:
             total = (await cursor.fetchone())[0]
         async with self._db.execute(
-            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at FROM exchanges WHERE {where} ORDER BY {column} {direction},id LIMIT ? OFFSET ?",
+            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at,task_id FROM exchanges WHERE {where} ORDER BY {column} {direction},id LIMIT ? OFFSET ?",
             [*args, size, (page - 1) * size],
         ) as cursor:
             columns = [d[0] for d in cursor.description]
