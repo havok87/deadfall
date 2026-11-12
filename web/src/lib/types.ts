@@ -1259,17 +1259,26 @@ export interface MissingSkill {
 // key + handler live in Go; only these fields are page-editable. system tools lock
 // the key and the parameter *structure* (name/type/required) — the per-param
 // description/default and the agent binding are what move.
+// The subset of JSON-Schema the tool editor reads and writes. Extra keys on the
+// real payload are allowed (structural typing); these are the ones the UI touches.
+export interface JSONSchema {
+  type?: string;
+  description?: string;
+  default?: unknown;
+  required?: string[];
+  properties?: Record<string, JSONSchema>;
+  items?: JSONSchema;
+}
+
 export interface Tool {
   key: string;
   system: boolean;
   description: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  schema: Record<string, any>; // full JSON-Schema (object with properties)
+  schema: JSONSchema; // full JSON-Schema (object with properties)
   agents: string[]; // bound agent keys
   enabled: boolean;
   kind?: "builtin" | "shell" | "command" | "script" | "http"; // custom tool kind
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  exec?: Record<string, any>; // custom tool execution spec (kind!=builtin)
+  exec?: Record<string, unknown>; // custom tool execution spec (kind!=builtin)
   deferred?: boolean; // schema deferred (SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
 }
@@ -1367,8 +1376,7 @@ export interface InterceptPending {
   task_id?: string;
   agent_name: string;
   tool_name: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  tool_input: Record<string, any>;
+  tool_input: Record<string, unknown>;
   status: "pending" | "allowed" | "denied" | "timeout";
   reason: string; // the rule's message or the model's verdict reason (model verdicts carry a [model] prefix)
   decided_at?: string;
