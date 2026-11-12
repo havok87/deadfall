@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from urllib.parse import urlsplit, urlunsplit
 
@@ -11,6 +12,7 @@ log = logging.getLogger("deadfall.agent.finding_recorder")
 
 _AUTO_BIND_SKEW_SECONDS = 300
 _AUTO_BIND_LIMIT = 2
+_URL_RE = re.compile(r"https?://[^\s'\"<>)\]}]+")
 
 
 def _normalize_url(raw):
@@ -26,18 +28,31 @@ def _normalize_url(raw):
     return urlunsplit((scheme, netloc, parts.path or "/", parts.query, ""))
 
 
-async def _auto_bind_task_traffic(finding_id, task_id, created_at, asset_ids):
-    """Attach the finding's own task traffic that hit one of its asset URLs. Best effort."""
-    if not asset_ids:
-        return
+def _extract_urls(text):
+    # Pull candidate URLs out of free-text evidence, trimming trailing punctuation.
+    return [m.rstrip(".,;:'\")]}") for m in _URL_RE.findall(text or "")]
+
+
+async def _auto_bind_task_traffic(finding_id, task_id, created_at, asset_ids, evidence="", summary=""):
+    """Attach the finding's own task traffic matching a URL it names. Best effort.
+
+    Candidates come from the finding's linked asset URLs and from URLs parsed out
+    of its evidence/summary. Matching is scoped to this finding's task_id, so a URL
+    (even an attacker-reflected one in evidence) can only ever resolve to this
+    task's own traffic, and the binding is role=supporting, never proof.
+    """
     from deadfall.server.routes_traffic import _get_store
     from deadfall.evidence.collector import capture_traffic_snapshot, bind_traffic_to_finding
 
-    rows = await pool().fetch(
-        "SELECT url FROM assets WHERE id = ANY($1::bigint[]) AND url IS NOT NULL",
-        [int(a) for a in asset_ids],
-    )
-    candidates = {_normalize_url(row["url"]) for row in rows}
+    candidates = set()
+    if asset_ids:
+        rows = await pool().fetch(
+            "SELECT url FROM assets WHERE id = ANY($1::bigint[]) AND url IS NOT NULL",
+            [int(a) for a in asset_ids],
+        )
+        candidates.update(_normalize_url(row["url"]) for row in rows)
+    for raw in _extract_urls(evidence) + _extract_urls(summary):
+        candidates.add(_normalize_url(raw))
     candidates.discard(None)
     if not candidates:
         return
@@ -194,7 +209,9 @@ async def record_finding(
             from deadfall.db.settings import get_setting, AGENT_TRAFFIC_BINDING_DEFAULT
 
             if await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
-                await _auto_bind_task_traffic(finding["id"], task_id, task["created_at"], list(asset_ids or []))
+                await _auto_bind_task_traffic(
+                    finding["id"], task_id, task["created_at"], list(asset_ids or []), evidence, summary
+                )
         except Exception:
             log.exception("auto-bind traffic failed for finding %d", finding["id"])
     return finding["id"]
