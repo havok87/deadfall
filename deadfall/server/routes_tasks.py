@@ -244,9 +244,22 @@ async def update_task(
     args.append(task_id)
     sets.append("updated_at = now()")
     sql = f"UPDATE tasks SET {', '.join(sets)} WHERE id = ${len(args)} AND deleted_at IS NULL RETURNING *"
-    row = await pool().fetchrow(sql, *args)
-    if not row:
-        raise HTTPException(404, "task not found")
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow(sql, *args)
+        if not row:
+            raise HTTPException(404, "task not found")
+        # tasks.goal is the operator's authoritative engagement instruction. The
+        # worker reads it from the exploration's root goal node (the user-origin
+        # 'goal' node, one per exploration), so an edit must mirror into both the
+        # explorations row and that node or the running agent keeps the stale goal.
+        if body.goal is not None:
+            await conn.execute("UPDATE explorations SET goal=$1 WHERE id=$2", body.goal, row["exploration_id"])
+            await conn.execute(
+                "UPDATE exploration_nodes SET payload = jsonb_set(payload,'{text}', to_jsonb($1::text)), "
+                "updated_at=now() WHERE exploration_id=$2 AND kind='goal' AND origin='user'",
+                body.goal,
+                row["exploration_id"],
+            )
     return await task_dto(row)
 
 
