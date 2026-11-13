@@ -254,12 +254,24 @@ async def update_task(
         # explorations row and that node or the running agent keeps the stale goal.
         if body.goal is not None:
             await conn.execute("UPDATE explorations SET goal=$1 WHERE id=$2", body.goal, row["exploration_id"])
-            await conn.execute(
+            # A real text change is a new requirement, so any prior completion and its
+            # proof no longer apply: reset the goal node to open and drop the stale
+            # 'proves' edges, or evaluate_goals keeps reporting the old proof as met.
+            changed = await conn.fetch(
                 "UPDATE exploration_nodes SET payload = jsonb_set(payload,'{text}', to_jsonb($1::text)), "
-                "updated_at=now() WHERE exploration_id=$2 AND kind='goal' AND origin='user'",
+                "state = CASE WHEN payload->>'text' IS DISTINCT FROM $1 THEN 'open' ELSE state END, "
+                "updated_at=now() WHERE exploration_id=$2 AND kind='goal' AND origin='user' "
+                "AND payload->>'text' IS DISTINCT FROM $1 RETURNING id",
                 body.goal,
                 row["exploration_id"],
             )
+            if changed:
+                await conn.execute(
+                    "DELETE FROM exploration_edges WHERE exploration_id=$1 AND rel='proves' "
+                    "AND dst_id = ANY($2::bigint[])",
+                    row["exploration_id"],
+                    [r["id"] for r in changed],
+                )
     return await task_dto(row)
 
 
