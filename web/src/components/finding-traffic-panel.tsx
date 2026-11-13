@@ -24,7 +24,10 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
+import { useRouter } from "next/navigation";
+
 import { api } from "@/lib/api";
+import { stashRepeaterPrefill } from "@/lib/repeater";
 import type { FindingTraffic, FindingTrafficBinding, TrafficEvidenceRole } from "@/lib/types";
 
 const ROLES: Record<TrafficEvidenceRole, string> = {
@@ -54,6 +57,12 @@ export function FindingTrafficPanel({
   const [note, setNote] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [reload, setReload] = React.useState(0);
+  const router = useRouter();
+
+  function sendToRepeater(b: FindingTrafficBinding) {
+    stashRepeaterPrefill({ method: b.snapshot.method, url: b.snapshot.url, headers: [], body: "" });
+    router.push("/function/repeater");
+  }
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry token intentionally refreshes this request.
   React.useEffect(() => {
     let active = true;
@@ -158,6 +167,9 @@ export function FindingTrafficPanel({
                   <div className="flex flex-wrap gap-1">
                     <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
                       View message
+                    </Button>
+                    <Button variant="outline" size="sm" onClick={() => sendToRepeater(b)}>
+                      Send to Repeater
                     </Button>
                     {!readOnly ? (
                       <>

@@ -149,6 +149,15 @@ async def capture_traffic_snapshot(
         }
     )
     ident = snapshot_id(values)
+    # Persist the bodies to the evidence blob store, keyed by the same hashes the
+    # row records, so "View message" can resolve them (the explicit-refs path in
+    # prepare_traffic_evidence does the same; omitting it here left dangling hashes).
+    from deadfall.server.routes_traffic import _get_store
+    from deadfall.evidence.store import EvidenceStore
+
+    evidence = EvidenceStore(_get_store()._data_dir)
+    await evidence.store_blob(req_body)
+    await evidence.store_blob(resp_body)
     p = pool()
     await p.execute(
         "INSERT INTO traffic_evidence_snapshots "
