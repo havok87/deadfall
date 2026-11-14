@@ -260,6 +260,17 @@ class OpenAIProvider(LLMProvider):
             kwargs["max_completion_tokens"] = kwargs.pop("max_tokens")
         if self.options.get("reasoning_effort"):
             kwargs["reasoning_effort"] = self.options["reasoning_effort"]
+        # Self-hosted OpenAI-compatible servers (TensorFold/vLLM/SGLang serving
+        # Qwen, GLM, DeepSeek, etc.) default thinking ON and ignore
+        # reasoning_effort="". The only reliable off switch is the chat-template
+        # flag, merged to the top-level body by the SDK's extra_body.
+        # thinking_type="disabled" means "force off".
+        if self.options.get("thinking_type") == "disabled":
+            extra_body = dict(kwargs.get("extra_body") or {})
+            ctk = dict(extra_body.get("chat_template_kwargs") or {})
+            ctk.setdefault("enable_thinking", False)
+            extra_body["chat_template_kwargs"] = ctk
+            kwargs["extra_body"] = extra_body
         if tools:
             kwargs["tools"] = [
                 {
