@@ -18,6 +18,12 @@ class Skill:
     content: str = ""
     frontmatter: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def mcp_names(self) -> list[str]:
+        """A single YAML server name and a list declare the same dependency."""
+        names = self.frontmatter.get("mcps") or []
+        return [names] if isinstance(names, str) else names
+
 
 def load_skills(skill_dir: str | Path) -> dict[str, Skill]:
     d = Path(skill_dir)

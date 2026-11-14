@@ -1224,6 +1224,43 @@ export interface MCPTool {
 // ---- Skills ----
 // Fields align with the agentskills.io open specification.
 // description covers both "what the skill does" and "when to use it".
+export type SkillPolicyMode = "off" | "shadow" | "enforce";
+export interface IntentSkillSelection {
+  required_skills: string[];
+  skill_rationale: string;
+  no_skill_reason: string;
+}
+export interface SkillLoadEvent {
+  skill: string;
+  source: "runtime" | "model";
+  status: string;
+  sha256: string;
+  error?: string;
+  at: string;
+  activity_id: number;
+}
+export interface IntentSkillStatus extends IntentSkillSelection {
+  id: string;
+  summary: string;
+  state: string;
+  selection_error: string;
+  last_run: (IntentSkillSelection & {
+    mode: SkillPolicyMode;
+    status: string;
+    error: string;
+    at: string;
+    loaded: SkillLoadEvent[];
+  }) | null;
+  loads: SkillLoadEvent[];
+}
+export interface TaskSkillReport {
+  mode: SkillPolicyMode;
+  override: SkillPolicyMode | null;
+  default_mode: SkillPolicyMode;
+  catalog: { name: string; description: string }[];
+  intents: IntentSkillStatus[];
+}
+
 export interface SkillItem {
   name: string; // unique key = directory name
   description?: string; // required per spec; covers what + when to use

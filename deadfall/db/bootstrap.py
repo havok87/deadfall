@@ -26,7 +26,7 @@ async def ensure_defaults() -> None:
         await db.execute("SELECT pg_advisory_xact_lock(hashtextextended('deadfall-builtin-seeds',0))")
         upgrade_schemas = not await db.fetchval(
             "SELECT 1 FROM settings WHERE key='repair.review3.tool_schema.v1'"
-        )
+        ) or not await db.fetchval("SELECT 1 FROM settings WHERE key='repair.intent_skill_schema.v1'")
         seeds = json.loads((Path(__file__).parents[1] / "resources/prompts.json").read_text())
         prompts = {**seeds, "main": seeds["mainagent"]}
         from deadfall.agent.defaults import AGENTS, VARIABLES
@@ -114,6 +114,10 @@ async def ensure_defaults() -> None:
                     )
         if upgrade_schemas:
             await db.execute(
-                "INSERT INTO settings(key,value) VALUES('repair.review3.tool_schema.v1','true') "
+                "INSERT INTO settings(key,value) VALUES('repair.review3.tool_schema.v1','true'),"
+                "('repair.intent_skill_schema.v1','true') "
                 "ON CONFLICT(key) DO NOTHING"
             )
+        from deadfall.db.skill_migration import migrate
+
+        await migrate(db)

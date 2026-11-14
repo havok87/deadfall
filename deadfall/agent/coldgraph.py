@@ -70,6 +70,21 @@ async def load_graph(exploration_id: int) -> ExplorationGraph:
     return graph
 
 
+async def claim_intent(exploration_id: int, intent_id: int) -> dict | None:
+    """Claim open work and return its current selection in the same SQL operation.
+
+    Skill edits lock this row and reject running work: edits committed first are
+    included here, and edits arriving after the claim cannot change this session.
+    """
+    row = await pool().fetchrow(
+        "UPDATE exploration_nodes SET state='running',blocked_reason=NULL,updated_at=now() "
+        "WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='open' RETURNING *",
+        intent_id,
+        exploration_id,
+    )
+    return hydrate(dict(row)) if row else None
+
+
 async def save_graph(graph: ExplorationGraph) -> None:
     p = pool()
     eid = int(graph.exploration_id)
@@ -91,12 +106,23 @@ async def save_graph(graph: ExplorationGraph) -> None:
                 state = node.get("state") or ("open" if kind == "intent" else "confirmed")
                 if kind == "intent" and state == "pending":
                     state = "open"
-                data = json.dumps(persisted_payload(node))
+                data = persisted_payload(node)
+                if kind == "intent":
+                    from deadfall.agent.skill_policy import selection
+
+                    data = {**selection(data), **data}
+                data = json.dumps(data)
                 saved_id = None
                 if existing:
                     saved_id = await conn.fetchval(
-                        "UPDATE exploration_nodes SET state=CASE WHEN state IN ('paused','deleted','stopped') THEN state ELSE $1 END, payload=$2::jsonb || CASE WHEN payload ? 'messages' THEN jsonb_build_object('messages',payload->'messages') ELSE '{}'::jsonb END, "
-                        "blocked_reason=$3, updated_at=now() "
+                        "UPDATE exploration_nodes SET state=CASE WHEN state IN ('paused','deleted','stopped') "
+                        "OR (state='running' AND $1='open') "
+                        "OR coalesce((payload->>'skill_revision')::bigint,0)<>$7 THEN state ELSE $1 END, "
+                        "payload=$2::jsonb || (payload - ARRAY(SELECT jsonb_object_keys(payload) "
+                        "EXCEPT SELECT unnest(ARRAY['messages','required_skills','skill_rationale',"
+                        "'no_skill_reason','skill_revision']::text[]))), "
+                        "blocked_reason=CASE WHEN coalesce((payload->>'skill_revision')::bigint,0)<>$7 "
+                        "THEN blocked_reason ELSE $3 END, updated_at=now() "
                         "WHERE id=$4 AND exploration_id=$5 AND kind=$6 RETURNING id",
                         state,
                         data,
@@ -104,6 +130,7 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         int(node_id),
                         eid,
                         kind,
+                        int(node.get("skill_revision", 0)),
                     )
                     if saved_id is None:
                         # A concurrent hard deletion is authoritative. Numeric

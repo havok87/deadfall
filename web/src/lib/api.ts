@@ -80,6 +80,9 @@ import type {
   Severity,
   SkillCall,
   SkillItem,
+  SkillPolicyMode,
+  IntentSkillSelection,
+  TaskSkillReport,
   SSProject,
   SSTask,
   Stats,
@@ -1150,6 +1153,11 @@ export const api = {
 
   // ---- skills (file system) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),
+  taskSkills: (taskId: string) => get<TaskSkillReport>(`/tasks/${taskId}/skills`),
+  setTaskSkillPolicy: (taskId: string, mode: SkillPolicyMode | "inherit") =>
+    put<{ mode: SkillPolicyMode }>(`/tasks/${taskId}/skill-policy`, { mode }),
+  setIntentSkills: (taskId: string, intentId: string, selection: IntentSkillSelection) =>
+    put<{ state: string }>(`/tasks/${taskId}/intents/${intentId}/skills`, selection),
   createSkill: (s: {
     name: string;
     description: string;

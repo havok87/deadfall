@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Apply the recommended agent configuration to a running DEADFALL instance.
 
-This is the "C10" configuration, the best performer in the tools/skills/prompt
-eval (audit/local-qwen-eval-report.md): improved goal + planner/worker
-orchestration-discipline prompts + offensive tools enabled, with skills OFF.
+Applies orchestration discipline and offensive tools while preserving skill
+visibility and the installation's staged skill-policy rollout.
 
 Idempotent and API-driven, so it is safe to re-run. Intended as the post-deploy
 step for the tools image (see docker-compose.tools.yml).
@@ -20,11 +19,7 @@ import urllib.error
 BASE = sys.argv[1].rstrip("/")
 TOKEN = open(sys.argv[2]).read().strip()
 
-# The pentest flow runs goals -> planner -> worker; skill visibility is set on
-# every agent key so the "skills off" lever holds whichever agent runs.
 PROMPT_AGENTS = ("planner", "worker")
-ALL_AGENTS = ("goals", "planner", "mainagent", "worker", "auto", "pentest",
-              "reporter", "retester", "assistant", "main")
 
 IMPROVED_GOAL = (
     "Authorized security assessment of TARGET (replace TARGET with the in-scope URL). "
@@ -61,7 +56,7 @@ WORKER_ADD = (
     "4. Prefer one proven, recorded finding over extensive unrecorded scanning."
 )
 ADDENDA = {"planner": PLANNER_ADD, "worker": WORKER_ADD}
-TEMPLATE_NKEY = "recommended-c10"
+TEMPLATE_NKEY = "recommended-skills-v1"
 
 
 def call(method, path, body=None):
@@ -86,35 +81,35 @@ def main():
         call("PUT", f"/api/tools/custom/{t['key']}", {"enabled": True})
     print(f"tools: enabled {len(custom)} custom tools")
 
-    # 2. Skills OFF: a non-matching sentinel disables skill visibility on every
-    #    agent (an empty list would mean "all visible").
-    for agent in ALL_AGENTS:
-        call("PUT", f"/api/agents/{agent}/visibility", {"mcp": [], "skill": ["__disabled__"]})
-    print(f"skills: disabled on {len(ALL_AGENTS)} agents")
+    # 2. The runtime migration installs skill contracts and defaults to Observe.
+    # Preserve operator visibility, including deliberately restricted allowlists.
+    print("skills: existing visibility and rollout mode preserved")
 
-    # 3. Orchestration prompts: reset to default, then append the discipline block.
+    # 3. Append discipline without erasing operator instructions or skill contracts.
     for agent in PROMPT_AGENTS:
-        call("POST", f"/api/agents/{agent}/prompt/reset")
-        _, v = call("GET", f"/api/agents/{agent}/prompts")
-        base = v["versions"][0]["template_text"] if v.get("versions") else ""
-        call("PUT", f"/api/agents/{agent}/prompt",
-             {"template": base + ADDENDA[agent], "note": "recommended C10 orchestration"})
+        status, current = call("GET", f"/api/agents/{agent}")
+        if status != 200 or not isinstance(current, dict):
+            raise RuntimeError(f"Cannot read active prompt for {agent}: HTTP {status}")
+        base = current["prompt"]
+        if ADDENDA[agent].strip() not in base:
+            call("PUT", f"/api/agents/{agent}/prompt",
+                 {"template": base + ADDENDA[agent], "note": "recommended orchestration with skill prerequisites"})
     print(f"prompts: orchestration steering applied to {', '.join(PROMPT_AGENTS)}")
 
     # 4. Improved-goal template (skip if it already exists).
     _, existing = call("GET", "/api/task-templates")
     names = {t.get("nkey") for t in existing.get("templates", [])}
     if TEMPLATE_NKEY in names:
-        print("template: 'Recommended (C10)' already present, skipped")
+        print("template: 'Recommended (skills)' already present, skipped")
     else:
         st, _ = call("POST", "/api/task-templates", {
-            "name": "Recommended (C10)", "nkey": TEMPLATE_NKEY,
-            "description": "Best eval config: improved goal + orchestration prompts + tools, skills off.",
+            "name": "Recommended (skills)", "nkey": TEMPLATE_NKEY,
+            "description": "Focused goal, orchestration discipline, and per-intent skill prerequisites.",
             "goal": IMPROVED_GOAL, "intercept_rules": [],
         })
-        print(f"template: created 'Recommended (C10)' (http {st})")
+        print(f"template: created 'Recommended (skills)' (http {st})")
 
-    print("done — recommended C10 configuration applied")
+    print("done — recommended configuration applied; use each task's Skills tab for staged enforcement")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -76,6 +77,7 @@ class PlannerAgent:
     wrapup_max_turns: int = 10
     deadline_unix: float = 0
     worker_bundle: Any = None
+    prompt_loader: Callable[[], Awaitable[str]] | None = None
 
     async def run(self) -> list[IntentResult]:
         all_results: list[IntentResult] = []
@@ -100,7 +102,6 @@ class PlannerAgent:
             batch = pending[: self.max_concurrent_workers]
             log.info("round %d: dispatching %d intents", round_num, len(batch))
 
-            system_prompt = await self._build_worker_prompt()
             persistent = self.graph.exploration_id.isdigit()
             if persistent:
                 from deadfall.agent.coldgraph import save_graph
@@ -109,10 +110,26 @@ class PlannerAgent:
 
             import asyncio
 
+            async def execute_worker(worker, intent):
+                # Resolve instructions when this worker starts, after graph persistence.
+                prompt = await self._build_worker_prompt()
+                if persistent:
+                    from deadfall.agent.coldgraph import claim_intent
+
+                    claimed = await claim_intent(int(self.graph.exploration_id), int(intent["id"]))
+                    if claimed is None:
+                        return None
+                    # The claim returns the persisted revision, including edits made
+                    # after graph loading or while the prompt was being rendered.
+                    intent.clear()
+                    intent.update(claimed)
+                else:
+                    intent["state"] = "running"
+                return await worker.execute_intent(hydrate(intent), prompt)
+
             tasks = []
             bundle = self.worker_bundle
             for intent in batch:
-                intent["state"] = "running"
                 worker = WorkerAgent(
                     pool=self.pool,
                     registry=bundle.registry if bundle else self.registry,
@@ -127,14 +144,18 @@ class PlannerAgent:
                     wrapup_prompt=bundle.wrapup_prompt if bundle else "",
                     wrapup_max_turns=bundle.wrapup_max_turns if bundle else 10,
                     deadline_unix=bundle.deadline_unix if bundle else 0,
+                    skill_runtime=bundle.skill_runtime if bundle else None,
                 )
-                tasks.append(worker.execute_intent(hydrate(intent), system_prompt))
+                tasks.append(execute_worker(worker, intent))
 
-            if persistent:
-                await save_graph(self.graph)
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
             for intent, result in zip(batch, results):
+                if result is None:
+                    # Another dispatcher or operator owns the current state. Do not
+                    # write this snapshot back; _replan reloads it for context.
+                    self.graph.intents.remove(intent)
+                    continue
                 if persistent:
                     from deadfall.db.connection import pool
 
@@ -156,7 +177,10 @@ class PlannerAgent:
                     intent["state"] = "blocked"
                     intent["blocked_reason"] = str(result)
                     continue
-                if result.timed_out or result.stop_reason == "max_turns":
+                if result.stop_reason == "skill_blocked":
+                    intent["state"] = "blocked"
+                    intent["blocked_reason"] = result.final_text
+                elif result.timed_out or result.stop_reason == "max_turns":
                     intent["state"] = "exhausted"
                 else:
                     self.graph.mark_intent_done(intent["id"])
@@ -187,7 +211,14 @@ class PlannerAgent:
             "known_facts": "\n".join(node_text(f) for f in self.graph.facts[-20:]),
             "known_assets": "\n".join(f"{a.get('kind', '?')}: {a.get('value', '?')}" for a in self.graph.assets[-20:]),
         }
-        prompt = self.worker_bundle.system_prompt if self.worker_bundle else self.system_prompt
+        if self.worker_bundle:
+            prompt = await self.worker_bundle.prompt_for_run()
+            if self.worker_bundle.prompt_loader:
+                # The refreshed bundle already supplies current goals. Appending the
+                # planner's earlier graph snapshot would reintroduce stale instructions.
+                variables.pop("goals")
+        else:
+            prompt = self.system_prompt
         if prompt:
             return prompt + "\n\n" + "\n".join(f"{k}:\n{v}" for k, v in variables.items())
         try:
@@ -203,7 +234,7 @@ class PlannerAgent:
         session = AgentSession(
             pool=self.pool,
             registry=ToolRegistry(),
-            system_prompt=self.system_prompt
+            system_prompt=(await self.prompt_loader() if self.prompt_loader else self.system_prompt)
             + "\n\n"
             + (
                 "You are a planner. Given the exploration goals, generate initial intents "
@@ -232,16 +263,19 @@ class PlannerAgent:
 
             loaded = await load_graph(int(self.graph.exploration_id))
             self.graph.__dict__.update(loaded.__dict__)
+        from deadfall.agent.skill_instructions import planner_catalog
+
+        skill_prompt = planner_catalog(getattr(self.worker_bundle.catalog, "skills", {})) if self.worker_bundle else ""
         session = AgentSession(
             pool=self.pool,
             registry=self.registry,
-            system_prompt=self.system_prompt
+            system_prompt=(await self.prompt_loader() if self.prompt_loader else self.system_prompt)
             + "\n\n"
             + (
                 "You are a planner. Given the exploration state, suggest new intents "
                 "as a JSON array of objects with 'description', 'goal', 'scope', 'state':'open'. "
                 "Return an empty array if no new intents are needed."
-            ),
+            ) + "\n\n" + skill_prompt,
             max_turns=self.max_turns,
             run_timeout_seconds=self.timeout_seconds,
             wrapup_prompt=self.wrapup_prompt,

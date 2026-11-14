@@ -12,13 +12,13 @@
 # Uncomment cap_add below to enable them; otherwise use connect scans
 # (e.g. `naabu -s c`). Leaving it commented keeps the hardened default.
 #
-# Recommended agent configuration (the "C10" winner of the tools/skills/prompt
-# eval in audit/local-qwen-eval-report.md): improved goal + planner/worker
-# orchestration prompts + offensive tools enabled, with skills OFF. Apply it to
+# Recommended agent configuration: focused goal + planner/worker
+# orchestration prompts + offensive tools enabled. Apply it to
 # the running instance once after `up` (idempotent, re-runnable):
 #   scripts/apply_recommended_config.py http://127.0.0.1:<port> <token_file>
-# It enables the custom tools, disables skill visibility, steers the planner and
-# worker prompts, and adds a "Recommended (C10)" task template with the improved goal.
+# It enables custom tools, preserves skill visibility and rollout settings, and
+# adds a "Recommended (skills)" task template. Skill enforcement defaults to
+# observation; opt individual tasks in using their Skills tab before widening.
 
 services:
   deadfall:

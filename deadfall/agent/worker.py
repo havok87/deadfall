@@ -5,11 +5,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from deadfall.agent.session import AgentSession
-from deadfall.llmpool.pool import LLMPool
-from deadfall.agent.tools import ToolRegistry
 from deadfall.agent.hooks import HookRegistry
 from deadfall.agent.permission import PermissionContext
+from deadfall.agent.session import AgentSession
+from deadfall.agent.skill_policy import SkillRuntime, SkillSelectionError
+from deadfall.agent.tools import ToolRegistry
+from deadfall.llmpool.pool import LLMPool
 
 log = logging.getLogger("deadfall.agent.worker")
 
@@ -39,6 +40,7 @@ class WorkerAgent:
     wrapup_prompt: str = ""
     wrapup_max_turns: int = 10
     deadline_unix: float = 0
+    skill_runtime: SkillRuntime | None = None
 
     async def execute_intent(
         self,
@@ -69,6 +71,12 @@ class WorkerAgent:
             f"Goal: {intent.get('goal', 'unspecified')}\n"
             f"Scope: {intent.get('scope', 'unspecified')}"
         )
+        if self.skill_runtime:
+            import json
+
+            from deadfall.agent.skill_policy import selection
+
+            user_msg += "\nSkill selection: " + json.dumps(selection(intent))
 
         elapsed = time.monotonic() - start
         remaining = self.timeout_seconds - elapsed
@@ -86,7 +94,23 @@ class WorkerAgent:
         try:
             from deadfall.agent.run_context import scope
 
-            with scope(intent_id=int(intent["id"]) if str(intent["id"]).isdigit() else None, agent_key="worker"):
+            context = {
+                "intent_id": int(intent["id"]) if str(intent["id"]).isdigit() else None,
+                "agent_key": "worker",
+                "session_id": f"intent:{intent['id']}",
+            }
+            if self.skill_runtime:
+                context.update(task_id=self.skill_runtime.task_id, exploration_id=self.skill_runtime.exploration_id)
+            with scope(**context):
+                if self.skill_runtime:
+                    try:
+                        instructions = await self.skill_runtime.prepare(intent)
+                    except SkillSelectionError as exc:
+                        result.stop_reason = "skill_blocked"
+                        result.final_text = f"Skill prerequisites blocked: {exc}"
+                        return result
+                    if instructions:
+                        session.system_prompt += "\n\n" + instructions
                 final_text = await session.run(user_msg)
             result.final_text = final_text
             result.stop_reason = session.stop_reason
@@ -98,6 +122,7 @@ class WorkerAgent:
         finally:
             if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
                 import json
+
                 from deadfall.db.records import insert
 
                 await insert(

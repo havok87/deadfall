@@ -240,12 +240,17 @@ class TaskEngine:
                         wrapup_prompt=bundle.wrapup_prompt,
                         wrapup_max_turns=bundle.wrapup_max_turns,
                         deadline_unix=bundle.deadline_unix,
+                        skill_runtime=bundle.skill_runtime,
                     )
                     result = await asyncio.wait_for(
-                        worker.execute_intent(intent, bundle.system_prompt, json.loads(history) if history else None),
+                        worker.execute_intent(
+                            intent, await bundle.prompt_for_run(), json.loads(history) if history else None
+                        ),
                         timeout=remaining,
                     )
-                    if result.timed_out or result.stop_reason == "max_turns":
+                    if result.stop_reason == "skill_blocked":
+                        state, error = "blocked", result.final_text
+                    elif result.timed_out or result.stop_reason == "max_turns":
                         state = "exhausted"
             except asyncio.CancelledError:
                 state = "paused"
@@ -415,7 +420,7 @@ class TaskEngine:
                     session = AgentSession(
                         pool=self._pool,
                         registry=bundle.registry,
-                        system_prompt=bundle.system_prompt,
+                        system_prompt=await bundle.prompt_for_run(),
                         max_turns=clock.wrapup_max_turns,
                         hooks=bundle.hooks,
                         permission_ctx=bundle.permission_ctx,
@@ -443,6 +448,7 @@ class TaskEngine:
                     wrapup_max_turns=bundle.wrapup_max_turns,
                     deadline_unix=bundle.deadline_unix,
                     worker_bundle=worker_bundle,
+                    prompt_loader=bundle.prompt_for_run,
                     max_rounds=1,
                     max_concurrent_workers=int(await get_setting("workers", 3)),
                     worker_timeout=clock.remaining_seconds(),

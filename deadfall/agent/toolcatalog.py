@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from typing import Any
@@ -17,6 +18,31 @@ class ToolCatalog:
         self._mcp_servers: list[MCPServer] = []
         self._shells = None
         self.prompt_additions = ""
+        self.skills = {}
+        self._skill_invoker = None
+        self._skill_deferred = None
+        self._skill_server_tools = {}
+
+    def reset_skill_session(self):
+        if self._skill_deferred is not None:
+            self._skill_deferred.reset_session()
+
+    async def load_skill(self, name: str, *, source="runtime"):
+        if self._skill_invoker is None:
+            raise ValueError("No skill loader is available for this worker")
+        return await self._skill_invoker(name, source=source)
+
+    def check_skill(self, name: str):
+        """Validate delivery prerequisites without recording a load or unlocking tools."""
+        skill = self.skills.get(name)
+        if skill is None:
+            raise ValueError(f"skill {name!r} is not visible")
+        if not skill.content.strip():
+            raise ValueError(f"skill {name!r} has no instructions")
+        missing = [server for server in skill.mcp_names if not self._skill_server_tools.get(server)]
+        if missing:
+            raise ValueError(f"skill {name!r} requires unavailable MCP tools: {', '.join(missing)}")
+        return skill
 
     async def build_registry(
         self,
@@ -32,8 +58,8 @@ class ToolCatalog:
         skill_names: list[str],
         visibility: dict[str, Any],
     ) -> ToolRegistry:
-        from deadfall.agent.domain_tools import DEFAULT_BINDINGS
         from deadfall.agent.deferred import DeferredTools
+        from deadfall.agent.domain_tools import DEFAULT_BINDINGS
 
         reg = self._builtin_tools(exploration_id, company_id, task_id)
         rows = await pool().fetch("SELECT * FROM tools WHERE system")
@@ -63,7 +89,8 @@ class ToolCatalog:
             for name, skill in skills.items()
             if not skill_names or name in skill_names or skill.path.parent.name in skill_names
         }
-        gated = {srv for skill in visible_skills.values() for srv in skill.frontmatter.get("mcps", [])}
+        self.skills = visible_skills
+        gated = {srv for skill in visible_skills.values() for srv in skill.mcp_names}
         existing_servers = {row["id"] for row in mcp_server_rows}
         if gated:
             extra = await pool().fetch("SELECT * FROM mcp_servers WHERE enabled AND name=ANY($1::text[])", list(gated))
@@ -80,7 +107,7 @@ class ToolCatalog:
         from deadfall.agent.orchestration_tools import register as host_tools
 
         await host_tools(reg, agent_key)
-        from deadfall.db.settings import get_setting, AGENT_TRAFFIC_BINDING_DEFAULT
+        from deadfall.db.settings import AGENT_TRAFFIC_BINDING_DEFAULT, get_setting
 
         if not await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
             reg._tools.pop("bind_finding_traffic", None)
@@ -206,8 +233,8 @@ class ToolCatalog:
 
             async def invoke(params, *, kind=kind, spec=exec_config):
                 from deadfall.agent.customtool import execute
-                from deadfall.agent.run_context import current
                 from deadfall.agent.egress import execution_proxy
+                from deadfall.agent.run_context import current
 
                 ctx = current.get()
                 proxy = await execution_proxy(ctx.task_id if ctx else None, ctx.work_dir if ctx else None)
@@ -282,8 +309,12 @@ class ToolCatalog:
         deferred,
         server_tools,
     ) -> None:
-        async def invoke_skill(name, args=""):
-            from deadfall.agent.run_context import current
+        self.skills = skills
+        self._skill_deferred = deferred
+        self._skill_server_tools = server_tools
+
+        async def invoke_skill(name, args="", source="model"):
+            from deadfall.agent.run_context import activity, current
 
             skill = skills.get(name)
             ctx = current.get()
@@ -299,9 +330,16 @@ class ToolCatalog:
                 )
             except Exception:
                 log.warning("failed to record skill usage", exc_info=True)
-            if skill is None:
-                raise ValueError(f"skill {name!r} is not visible")
-            unlocked = deferred.unlock_skill(name)
+            metadata = {"skill": name, "source": source, "status": "failed", "sha256": ""}
+            try:
+                skill = self.check_skill(name)
+                unlocked = deferred.unlock_skill(name)
+                metadata.update(status="loaded", sha256=hashlib.sha256(skill.content.encode()).hexdigest())
+            except ValueError as exc:
+                await activity("skill_load", summary=f"Skill load failed: {name}", detail=str(exc),
+                               metadata={**metadata, "error": str(exc)}, is_error=True)
+                raise
+            await activity("skill_load", summary=f"Skill loaded: {name}", metadata=metadata)
             return (
                 skill.content
                 + "\n\nSkill directory: "
@@ -311,15 +349,18 @@ class ToolCatalog:
                     if unlocked
                     else ""
                 )
-            )
+            ), metadata
+
+        self._skill_invoker = invoke_skill
 
         for name, skill in skills.items():
             deferred.skills[name] = [
-                tool for server in skill.frontmatter.get("mcps", []) for tool in server_tools.get(server, [])
+                tool for server in skill.mcp_names for tool in server_tools.get(server, [])
             ]
 
             async def _skill_ref(params: dict[str, Any], *, skill_name=name) -> str:
-                return await invoke_skill(skill_name, params.get("query", ""))
+                text, _ = await invoke_skill(skill_name, params.get("query", ""))
+                return text
 
             reg.register(
                 Tool(
@@ -337,7 +378,8 @@ class ToolCatalog:
         if skills:
 
             async def invoke(params):
-                return await invoke_skill(params.get("name") or params.get("skill"), params.get("args", ""))
+                text, _ = await invoke_skill(params.get("name") or params.get("skill"), params.get("args", ""))
+                return text
 
             reg.register(
                 Tool(

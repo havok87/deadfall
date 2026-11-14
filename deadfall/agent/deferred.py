@@ -101,13 +101,18 @@ class DeferredTools:
         self._sessions: dict[tuple, set[str]] = {}
         self.skills: dict[str, list[str]] = {}
 
-    @property
-    def unlocked(self):
+    def _session_key(self):
         from deadfall.agent.run_context import current
 
         ctx = current.get()
-        key = (ctx.task_id, ctx.conversation_id, ctx.intent_id, ctx.session_id) if ctx else (None,)
-        return self._sessions.setdefault(key, set(self.global_names))
+        return (ctx.task_id, ctx.conversation_id, ctx.intent_id, ctx.session_id) if ctx else (None,)
+
+    @property
+    def unlocked(self):
+        return self._sessions.setdefault(self._session_key(), set(self.global_names))
+
+    def reset_session(self):
+        self._sessions.pop(self._session_key(), None)
 
     def add(self, tool: Tool, *, unlocked: bool):
         self.tools[tool.name] = tool

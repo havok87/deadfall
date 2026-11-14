@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -10,6 +11,7 @@ from deadfall.agent.prompt import render, runtime_variables
 from deadfall.agent.defaults import WRAPUP, GENERIC_WRAPUP, TASK_TIMEOUT_WRAPUP, WRAPUP_TURNS
 from deadfall.agent.toolcatalog import ToolCatalog
 from deadfall.agent.tools import ToolRegistry
+from deadfall.agent.skill_policy import SkillRuntime
 from deadfall.db.task_context import (
     get_agent_config,
     get_agent_prompt,
@@ -38,32 +40,28 @@ class AgentBundle:
     task_timeout_wrapup_max_turns: int = WRAPUP_TURNS
     deadline_unix: float = 0
     catalog: ToolCatalog = field(repr=False, default_factory=ToolCatalog)
+    prompt_loader: Callable[[], Awaitable[str]] | None = field(default=None, repr=False)
+    skill_runtime: SkillRuntime | None = None
+
+    async def prompt_for_run(self) -> str:
+        """Snapshot current instructions without mutating an existing session."""
+        return await self.prompt_loader() if self.prompt_loader else self.system_prompt
 
 
-async def assemble_agent(
+async def _render_task_prompt(
     *,
+    template_text: str,
     task_id: int,
     exploration_id: int,
     agent_key: str,
-    pool: Any = None,
-    skill_dir: str = "",
-    data_dir: str = "",
-    proxy_addr: str = "",
-) -> AgentBundle:
+    data_dir: str,
+    proxy_addr: str,
+) -> str:
     db = __import__("deadfall.db.connection", fromlist=["pool"]).pool()
-
-    agent = await get_agent_config(agent_key)
-    if agent is None or not agent.get("enabled", True):
-        raise ValueError(f"agent not found: {agent_key}")
-
-    agent_id: int = agent["id"]
-
-    template_text = await get_agent_prompt(agent_id, agent.get("current_prompt_id"))
     task_row = await db.fetchrow(
         "SELECT * FROM tasks WHERE id = $1",
         task_id,
     )
-    company_id: int | None = task_row["company_id"] if task_row else None
 
     from deadfall.db.settings import get_setting
 
@@ -74,29 +72,6 @@ async def assemble_agent(
     scope = await get_task_scope_summary(task_id)
     credentials = await get_task_credentials(task_id)
     exploration_state = await get_exploration_state(exploration_id)
-    visibility = await get_agent_visibility(agent_id)
-
-    from deadfall.skills.loader import load_skills
-
-    _skill_allow = visibility.get("skills", [])
-    visible_skills = {
-        name: skill
-        for name, skill in (load_skills(skill_dir) if skill_dir else {}).items()
-        if not _skill_allow or name in _skill_allow or skill.path.parent.name in _skill_allow
-    }
-    gated_servers = sorted(
-        {server for skill in visible_skills.values() for server in skill.frontmatter.get("mcps", [])}
-    )
-    mcp_rows = await db.fetch(
-        "SELECT m.* FROM mcp_servers m WHERE m.enabled AND (m.name=ANY($2::text[]) OR EXISTS(SELECT 1 FROM agent_visibility v WHERE v.agent_id=$1 AND v.resource_kind='mcp' AND v.resource_id=m.id AND v.enabled)) ORDER BY m.id",
-        agent_id,
-        gated_servers,
-    )
-    custom_tool_rows = await db.fetch(
-        "SELECT * FROM tools WHERE enabled AND NOT system AND agents ? $1 ORDER BY key",
-        agent_key,
-    )
-
     variables = await runtime_variables(data_dir=data_dir, task=dict(task_row) if task_row else None, proxy_addr=proxy_addr)
     variables["exploration_id"] = str(exploration_id)
     variables["task_id"] = str(task_id)
@@ -144,7 +119,51 @@ async def assemble_agent(
 
     if sections:
         system_prompt = system_prompt + "\n\n" + "\n\n".join(sections)
+    return system_prompt
 
+
+async def assemble_agent(
+    *,
+    task_id: int,
+    exploration_id: int,
+    agent_key: str,
+    pool: Any = None,
+    skill_dir: str = "",
+    data_dir: str = "",
+    proxy_addr: str = "",
+) -> AgentBundle:
+    db = __import__("deadfall.db.connection", fromlist=["pool"]).pool()
+
+    agent = await get_agent_config(agent_key)
+    if agent is None or not agent.get("enabled", True):
+        raise ValueError(f"agent not found: {agent_key}")
+
+    agent_id: int = agent["id"]
+    template_text = await get_agent_prompt(agent_id, agent.get("current_prompt_id"))
+    task_row = await db.fetchrow("SELECT * FROM tasks WHERE id = $1", task_id)
+    company_id: int | None = task_row["company_id"] if task_row else None
+    visibility = await get_agent_visibility(agent_id)
+
+    from deadfall.skills.loader import load_skills
+
+    _skill_allow = visibility.get("skills", [])
+    visible_skills = {
+        name: skill
+        for name, skill in (load_skills(skill_dir) if skill_dir else {}).items()
+        if not _skill_allow or name in _skill_allow or skill.path.parent.name in _skill_allow
+    }
+    gated_servers = sorted({server for skill in visible_skills.values() for server in skill.mcp_names})
+    mcp_rows = await db.fetch(
+        "SELECT m.* FROM mcp_servers m WHERE m.enabled AND (m.name=ANY($2::text[]) OR EXISTS(SELECT 1 FROM agent_visibility v WHERE v.agent_id=$1 AND v.resource_kind='mcp' AND v.resource_id=m.id AND v.enabled)) ORDER BY m.id",
+        agent_id,
+        gated_servers,
+    )
+    custom_tool_rows = await db.fetch(
+        "SELECT * FROM tools WHERE enabled AND NOT system AND agents ? $1 ORDER BY key",
+        agent_key,
+    )
+
+    prompt_additions = ""
     if agent_key in ("planner", "worker") and task_id:
         import os
         from deadfall.db.lessons import for_task, render as render_lessons
@@ -153,7 +172,7 @@ async def assemble_agent(
         if mode in ("shadow", "inject"):
             lessons = await for_task(task_id, limit=8)
             if mode == "inject":
-                system_prompt += "\n\n" + render_lessons(lessons)
+                prompt_additions += "\n\n" + render_lessons(lessons)
             for lesson in lessons:
                 await db.execute(
                     "INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -175,7 +194,23 @@ async def assemble_agent(
         skill_names=visibility.get("skills", []),
         visibility=visibility,
     )
-    system_prompt += catalog.prompt_additions
+    prompt_additions += catalog.prompt_additions
+
+    async def load_prompt() -> str:
+        return await _render_task_prompt(
+            template_text=template_text,
+            task_id=task_id,
+            exploration_id=exploration_id,
+            agent_key=agent_key,
+            data_dir=data_dir,
+            proxy_addr=proxy_addr,
+        ) + prompt_additions
+
+    try:
+        system_prompt = await load_prompt()
+    except BaseException:
+        await catalog.disconnect_mcp()
+        raise
 
     hooks = HookRegistry()
 
@@ -207,4 +242,6 @@ async def assemble_agent(
         task_timeout_wrapup_max_turns=agent.get("task_timeout_wrapup_max_turns") or agent.get("wrapup_max_turns") or WRAPUP_TURNS,
         deadline_unix=task_row["deadline_at"].timestamp() if task_row and task_row["deadline_at"] else 0,
         catalog=catalog,
+        prompt_loader=load_prompt,
+        skill_runtime=SkillRuntime(task_id, exploration_id, catalog) if agent_key == "worker" else None,
     )

@@ -36,6 +36,7 @@ _BY_AGENT = {
     | {
         "list_goals",
         "add_intent",
+        "set_intent_skills",
         "prove_goal",
         "kill_work",
         "steer_work",
@@ -50,6 +51,7 @@ _BY_AGENT = {
     | {
         "add_hint",
         "add_intent",
+        "set_intent_skills",
         "steer_work",
         "set_goals",
         "set_constraints",
@@ -156,6 +158,12 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         state = {"fact": "confirmed", "intent": "open", "goal": "open", "hint": "active"}[kind]
         payload = {k: v for k, v in item.items() if k not in ("asset_ids", "parent_ids", "intent_id", "priority")}
         payload["text" if kind in ("goal", "hint") else "summary"] = summary
+        if kind == "intent":
+            from deadfall.agent.skill_policy import mode_for_task, selection, validate_selection
+
+            payload.update(selection(item))
+            if await mode_for_task(tid) == "enforce":
+                validate_selection(payload)
         anchors = [int(a) for a in item.get("asset_ids", [])]
         if kind == "intent" and anchors:
             from deadfall.db.asset_intercept_match import gate_inputs
@@ -701,11 +709,28 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         {**node_props, "facts": ITEMS},
         facts,
     )
+    from deadfall.agent.skill_policy import SELECTION_FIELDS
+
+    intent_props = {"summary": STR, "asset_ids": IDS, "parent_ids": IDS, "priority": ID, **SELECTION_FIELDS}
     add(
         "add_intent",
-        "Add concrete exploration directions derived from existing facts/findings; preserve asset and parent lineage.",
-        {"summary": STR, "intents": ITEMS, "asset_ids": IDS, "parent_ids": IDS, "priority": ID},
+        "Add concrete exploration directions with required_skills and skill_rationale, or an explicit no_skill_reason.",
+        {**intent_props, "intents": {"type": "array", "items": schema(intent_props)}},
         intents,
+    )
+
+    async def set_skills(params):
+        from deadfall.db.intent_skills import set_selection
+
+        _, eid = await context()
+        return await set_selection(eid, int(params["intent_id"]), params)
+
+    add(
+        "set_intent_skills",
+        "Set or repair an intent's skill prerequisites. Reopens skill-blocked intents; rejects running workers.",
+        {"intent_id": ID, **SELECTION_FIELDS},
+        set_skills,
+        ("intent_id", "required_skills"),
     )
     add("set_goals", "Add verifiable final goals to this task.", {"text": STR, "vulnclass": STR, "goals": ITEMS}, goals)
     add(

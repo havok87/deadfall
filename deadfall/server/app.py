@@ -187,6 +187,7 @@ def create_app(
     from deadfall.server.routes_notifications import router as notifications_router
     from deadfall.server.routes_skills import router as skills_router
     from deadfall.server.routes_tasks import router as tasks_router
+    from deadfall.server.routes_task_skills import router as task_skills_router
     from deadfall.server.routes_task_workflows import router as task_workflows_router
     from deadfall.server.routes_tools import router as tools_router
     from deadfall.server.routes_traffic import router as traffic_router
@@ -198,6 +199,7 @@ def create_app(
     app.include_router(finding_traffic_router)
     app.include_router(task_workflows_router)
     app.include_router(tasks_router, prefix="/api")
+    app.include_router(task_skills_router)
     app.include_router(assets_router, prefix="/api")
     app.include_router(companies_router)
     app.include_router(explorations_router)

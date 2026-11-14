@@ -37,6 +37,7 @@ DEFAULTS = {
     "llm_pool_bind_fallback": False,
     "constraints_inject_planner": True,
     "constraints_inject_worker": True,
+    "skill_policy_mode": "shadow",
     "notify_enabled": True,
     "notify_public_base_url": "",
     "notify_digest_interval_min": 5,
@@ -146,6 +147,8 @@ async def put_settings(body: dict, request: Request):
         if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}
     }
     for key, value in updates.items():
+        if key == "skill_policy_mode" and value not in ("off", "shadow", "enforce"):
+            raise HTTPException(400, "skill_policy_mode must be off, shadow, or enforce")
         if key in DEFAULTS and isinstance(DEFAULTS[key], bool) and not isinstance(value, bool):
             raise HTTPException(400, f"{key} must be boolean")
         if key in ("workers", "task_concurrency_limit", "notify_digest_interval_min") and (
