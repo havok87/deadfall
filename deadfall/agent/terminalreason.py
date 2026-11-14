@@ -13,6 +13,7 @@ class TerminalReason(StrEnum):
     ERROR = "error"
     WRAPUP_COMPLETE = "wrapup_complete"
     NO_WORK = "no_work"
+    BUDGET = "budget"
 
 
 def classify(

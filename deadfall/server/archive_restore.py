@@ -128,6 +128,14 @@ async def sanitize_row(conn, table, original, warnings):
     if table == "findings":
         row["evidence_version"] = row.get("evidence_version") or 0
         row["report_evidence_version"] = row.get("report_evidence_version") or 0
+        from deadfall.server.finding_verification import STATUSES, validate
+
+        row["verification_status"] = row.get("verification_status") or "unverified"
+        row["verification_note"] = row.get("verification_note") or ""
+        row["poe_level"] = row.get("poe_level") or 0
+        if row["verification_status"] not in STATUSES:
+            raise ValueError("invalid archived verification status")
+        validate(row["poe_level"])
     return row
 
 

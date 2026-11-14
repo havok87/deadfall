@@ -1,11 +1,15 @@
 from __future__ import annotations
+import asyncio
 import hashlib
 import json
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 from deadfall.db.connection import pool
 from deadfall.db.records import insert, decoded
+
+metered_attempts: ContextVar[list[int] | None] = ContextVar("metered_attempts", default=None)
 
 
 @dataclass
@@ -76,6 +80,12 @@ async def meter(profile, messages, system, tools, chunks, started, error, *, wir
         return
     input_tokens = sum(c.input_tokens for c in chunks)
     output_tokens = sum(c.output_tokens for c in chunks)
+    budget = ctx.budget_meter or ctx.budget_ledger
+    if budget:
+        budget.record(input_tokens + output_tokens)
+        attempts = metered_attempts.get()
+        if attempts is not None:
+            attempts[0] += 1
     cache_read = sum(getattr(c, "cache_read_tokens", 0) for c in chunks)
     cache_write = sum(getattr(c, "cache_write_tokens", 0) for c in chunks)
     data = {
@@ -115,3 +125,9 @@ async def meter(profile, messages, system, tools, chunks, started, error, *, wir
             raw_response=wire.raw_response if wire else "",
         )
         await insert("llm_records", data)
+    if error and not isinstance(error, asyncio.CancelledError) and budget and budget.exhausted and not ctx.budget_wrapup:
+        # A failed attempt is a metered turn too. Raising from this boundary
+        # prevents the existing retry loop from consuming another budgeted call.
+        from deadfall.agent.budget import BudgetReached
+
+        raise BudgetReached("model budget reached after failed attempt")

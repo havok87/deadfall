@@ -410,7 +410,9 @@ async def export_findings(request: Request, format: str = "json", scope: str = "
 
     def markdown(r):
         return (
-            "# " + (r["name"] or r["vulnclass"]) + "\n\n" + r["summary"] + "\n\n" + r["evidence"] + "\n\n" + r["report"]
+            "# " + (r["name"] or r["vulnclass"]) + "\n\n"
+            + f"Verification: {r['verification_status']} (POE L{r['poe_level']}). {r['verification_note']}\n\n"
+            + r["summary"] + "\n\n" + r["evidence"] + "\n\n" + r["report"]
         )
 
     if format in ("md", "markdown", "md-single"):
@@ -431,7 +433,8 @@ async def export_findings(request: Request, format: str = "json", scope: str = "
         )
     if format == "csv":
         out = io.StringIO()
-        fields = ["id", "name", "vulnclass", "severity", "status", "summary", "evidence", "report"]
+        fields = ["id", "name", "vulnclass", "severity", "status", "verification_status", "poe_level",
+                  "verification_note", "summary", "evidence", "report"]
         writer = csv.DictWriter(out, fields, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
@@ -501,6 +504,7 @@ async def patch_finding(ident: int, body: dict):
             body["evidence_version"] = row["evidence_version"] + 1
         if "report" in body:
             body["report_evidence_version"] = body.get("evidence_version", row["evidence_version"])
+            body.update(verification_status="unverified", verification_note="report edited; verification must be repeated", poe_level=0)
         updated = await update("findings", ident, body, connection=conn)
         if row["node_id"]:
             await conn.execute(

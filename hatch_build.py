@@ -11,6 +11,9 @@ class CustomBuildHook(BuildHookInterface):
             return
         root = Path(self.root)
         build_data["force_include"][str(root / "skills")] = "deadfall/bundled/skills"
+        resources = root / "scripts" / "poc"
+        if resources.is_dir():
+            build_data["force_include"][str(resources)] = "deadfall/bundled/scripts/poc"
         frontend = root / "web" / "out"
         if frontend.is_dir():
             build_data["force_include"][str(frontend)] = "deadfall/bundled/web"

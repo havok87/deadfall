@@ -41,6 +41,7 @@ class WorkerAgent:
     wrapup_max_turns: int = 10
     deadline_unix: float = 0
     skill_runtime: SkillRuntime | None = None
+    budget_meter: Any = None
 
     async def execute_intent(
         self,
@@ -82,6 +83,8 @@ class WorkerAgent:
         remaining = self.timeout_seconds - elapsed
         if remaining <= 0:
             result.timed_out = True
+            if self.budget_meter:
+                self.budget_meter.finish()
             return result
 
         import asyncio
@@ -98,6 +101,7 @@ class WorkerAgent:
                 "intent_id": int(intent["id"]) if str(intent["id"]).isdigit() else None,
                 "agent_key": "worker",
                 "session_id": f"intent:{intent['id']}",
+                "budget_meter": self.budget_meter,
             }
             if self.skill_runtime:
                 context.update(task_id=self.skill_runtime.task_id, exploration_id=self.skill_runtime.exploration_id)
@@ -111,6 +115,9 @@ class WorkerAgent:
                         return result
                     if instructions:
                         session.system_prompt += "\n\n" + instructions
+                from deadfall.agent.untrusted import system_tail
+
+                session.system_prompt = system_tail(session.system_prompt, "worker")
                 final_text = await session.run(user_msg)
             result.final_text = final_text
             result.stop_reason = session.stop_reason
@@ -120,6 +127,8 @@ class WorkerAgent:
             result.timed_out = True
             log.warning("worker timed out on intent %s", intent["id"])
         finally:
+            if self.budget_meter:
+                self.budget_meter.finish()
             if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
                 import json
 

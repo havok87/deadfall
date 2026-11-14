@@ -32,6 +32,8 @@ OWNED = {
     "exploration_anchors": ("node_id", "nodes"),
     "task_constraints": ("exploration_id", "exp"),
     "task_scope": ("task_id", "task"),
+    "coverage_ledger": ("task_id", "task"),
+    "coverage_ledger_history": ("task_id", "task"),
     "task_credentials": ("task_id", "task"),
     "task_intercept_rules": ("task_id", "task"),
     "findings": ("task_id", "task"),
@@ -277,6 +279,8 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
             "task_llm_profiles",
             "task_relations",
             "task_scope",
+            "coverage_ledger",
+            "coverage_ledger_history",
             "task_credentials",
             "task_intercept_rules",
         ):

@@ -32,4 +32,7 @@ async def ensure_schema() -> None:
         return
     async with pool().acquire() as conn:
         await conn.execute(sql)
+    from deadfall.db.records import _columns
+
+    _columns.clear()
     log.info("database schema applied")

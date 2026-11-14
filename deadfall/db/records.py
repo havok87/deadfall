@@ -34,6 +34,8 @@ TABLES = frozenset(
         "exploration_nodes",
         "explorations",
         "finding_retests",
+        "coverage_ledger",
+        "coverage_ledger_history",
         "finding_traffic_bindings",
         "findings",
         "intercept_pending",

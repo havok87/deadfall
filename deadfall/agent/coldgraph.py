@@ -107,6 +107,10 @@ async def save_graph(graph: ExplorationGraph) -> None:
                 if kind == "intent" and state == "pending":
                     state = "open"
                 data = persisted_payload(node)
+                if kind == "fact":
+                    from deadfall.agent.fact_provenance import normalize_source
+
+                    data["source"] = normalize_source(data.get("source", ""))
                 if kind == "intent":
                     from deadfall.agent.skill_policy import selection
 
@@ -146,7 +150,7 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         state,
                         data,
                         node.get("priority", 0),
-                        node.get("origin") or "planner",
+                        "planner",
                     )
                     if root and kind == "intent":
                         await conn.execute(

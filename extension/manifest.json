@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
-  "name": "DEADFALL Session Capture",
-  "version": "1.0",
-  "description": "Captures authenticated browser sessions for DEADFALL pentest tasks",
-  "permissions": ["cookies", "activeTab", "storage"],
+  "name": "DEADFALL Traffic and Session Capture",
+  "version": "1.1",
+  "description": "Manually capture a tab's HTTP traffic or authenticated session for a DEADFALL task",
+  "permissions": ["cookies", "activeTab", "storage", "debugger"],
   "host_permissions": ["<all_urls>"],
   "action": { "default_popup": "popup.html" },
   "background": { "service_worker": "background.js" }

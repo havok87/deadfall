@@ -52,6 +52,9 @@ async def verdict(params):
 
 
 async def report(params):
+    from deadfall.server.finding_verification import save_report
+    from deadfall.server.engine import get_engine
+
     ctx = current.get()
     ident = int(params["finding_id"])
     version = int(params["evidence_version"])
@@ -65,13 +68,12 @@ async def report(params):
             raise ValueError("finding not found")
         if row["evidence_version"] != version:
             raise ValueError("evidence changed; read the current evidence before reporting")
-        await conn.execute(
-            "UPDATE findings SET report=$2,report_evidence_version=$3 WHERE id=$1", row["id"], params["report"], version
-        )
-    return json.dumps({"ok": True})
+    return json.dumps({"ok": True, **await save_report(row["id"], params, get_engine().data_dir)})
 
 
 def tools():
+    from deadfall.server.finding_verification import SCHEMA
+
     return [
         Tool(
             "get_finding_retest_context",
@@ -102,6 +104,7 @@ def tools():
                     "finding_id": {"type": "integer"},
                     "report": {"type": "string"},
                     "evidence_version": {"type": "integer"},
+                    **SCHEMA,
                 },
                 "required": ["finding_id", "report", "evidence_version"],
             },
@@ -122,6 +125,12 @@ async def finish(conversation_id, status, error=""):
         await conn.execute(
             "UPDATE finding_retests SET status=$2,error=$3,finished_at=now() WHERE id=$1", row["id"], status, error
         )
+        if status == "completed" and row["verdict"] == "reproduced":
+            await conn.execute(
+                "UPDATE findings SET verification_status='verified',verification_note=$2 WHERE id=$1 "
+                "AND verification_status IN ('unverified','not_assessed','blocked')",
+                row["finding_id"], f"reproduced by retest #{row['id']}",
+            )
         if status == "completed" and row["verdict"] == "fixed":
             finding = await conn.fetchrow(
                 "UPDATE findings SET status='fixed' WHERE id=$1 RETURNING *", row["finding_id"]

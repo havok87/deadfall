@@ -46,13 +46,14 @@ async def get_exploration_state(exploration_id: int) -> dict[str, Any]:
         exploration_id,
     )
     intents = await db.fetch(
-        "SELECT payload->>'text' AS text, state, priority FROM exploration_nodes "
+        "SELECT id,coalesce(payload->>'summary',payload->>'description',payload->>'text') AS text, state, priority FROM exploration_nodes "
         "WHERE exploration_id = $1 AND kind = 'intent' AND state NOT IN ('done','deleted','exhausted') "
         "ORDER BY priority DESC, id",
         exploration_id,
     )
     facts = await db.fetch(
-        "SELECT payload->>'text' AS text, state FROM exploration_nodes "
+        "SELECT id,coalesce(payload->>'summary',payload->>'text') AS text, state,origin,"
+        "payload->>'confidence' AS confidence,payload->>'source' AS source FROM exploration_nodes "
         "WHERE exploration_id = $1 AND kind = 'fact' AND state = 'confirmed' "
         "ORDER BY id DESC LIMIT 50",
         exploration_id,

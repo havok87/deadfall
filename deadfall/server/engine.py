@@ -66,6 +66,7 @@ class TaskEngine:
         self._skill_dir = skill_dir
         self.interceptor = interceptor or Interceptor()
         self._worker_runs: dict[int, tuple[int, asyncio.Task]] = {}
+        self._budgets = {}
         self.data_dir = "data"
         self.proxy_addr = ""
 
@@ -111,6 +112,7 @@ class TaskEngine:
         self._dispatcher_handle = None
         self._tasks.clear()
         self._worker_runs.clear()
+        self._budgets.clear()
         from deadfall.agent.graph_compactor import shutdown
 
         await shutdown()
@@ -127,6 +129,9 @@ class TaskEngine:
         if timeout_seconds is not None:
             await db_pool().execute("UPDATE tasks SET timeout_seconds=$1 WHERE id=$2", timeout_seconds, task_id)
         rt = RunningTask(task_id=task_id)
+        prior = await db_pool().fetchval("SELECT status FROM tasks WHERE id=$1", task_id)
+        if prior in ("done", "timeout", "failed"):
+            self._budgets.pop(task_id, None)
         self._tasks[task_id] = rt
         await db_pool().execute(
             "UPDATE exploration_nodes SET state='open' WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1) AND kind='intent' AND state='running'",
@@ -136,7 +141,7 @@ class TaskEngine:
             "UPDATE tasks SET queued=true,queued_at=now(),paused=false,"
             "first_run_at=CASE WHEN status='timeout' THEN NULL ELSE first_run_at END,"
             "deadline_at=CASE WHEN status='timeout' THEN NULL ELSE deadline_at END,"
-            "status='created',completed_at=NULL WHERE id=$1", task_id
+            "status='created',terminal_reason=NULL,completed_at=NULL WHERE id=$1", task_id
         )
         await self._queue.put(rt)
         log.info("task %d queued", task_id)
@@ -183,6 +188,13 @@ class TaskEngine:
         if handles:
             await asyncio.gather(*handles, return_exceptions=True)
 
+    def budget_for(self, task_id):
+        from deadfall.agent.budget import from_env
+
+        if task_id not in self._budgets:
+            self._budgets[task_id] = from_env()
+        return self._budgets[task_id]
+
     def continue_worker(self, task_id, intent_id, message):
         async def run():
             import json
@@ -194,7 +206,14 @@ class TaskEngine:
             task = await db_pool().fetchrow("SELECT * FROM tasks WHERE id=$1", task_id)
             bundle = None
             state, error = "done", None
+            meter = None
             try:
+                budget = self.budget_for(task_id)
+                if budget:
+                    meter = budget.start_intent()
+                    if meter is None:
+                        state, error = "exhausted", "task budget reached"
+                        return
                 bundle = await assemble_agent(
                     task_id=task_id,
                     exploration_id=task["exploration_id"],
@@ -220,6 +239,8 @@ class TaskEngine:
                     agent_key="worker",
                     session_id=f"intent:{intent_id}",
                     work_dir=str(work_dir),
+                    budget_ledger=budget,
+                    budget_meter=meter,
                 ):
                     remaining = (
                         max(0, task["deadline_at"].timestamp() - time.time())
@@ -241,6 +262,7 @@ class TaskEngine:
                         wrapup_max_turns=bundle.wrapup_max_turns,
                         deadline_unix=bundle.deadline_unix,
                         skill_runtime=bundle.skill_runtime,
+                        budget_meter=meter,
                     )
                     result = await asyncio.wait_for(
                         worker.execute_intent(
@@ -250,7 +272,7 @@ class TaskEngine:
                     )
                     if result.stop_reason == "skill_blocked":
                         state, error = "blocked", result.final_text
-                    elif result.timed_out or result.stop_reason == "max_turns":
+                    elif result.timed_out or result.stop_reason in ("max_turns", "budget"):
                         state = "exhausted"
             except asyncio.CancelledError:
                 state = "paused"
@@ -258,6 +280,8 @@ class TaskEngine:
                 state, error = "blocked", str(exc)
                 log.exception("continued worker %d failed", intent_id)
             finally:
+                if meter:
+                    meter.finish()
                 await db_pool().execute(
                     "UPDATE exploration_nodes SET state=$2,blocked_reason=$3 WHERE id=$1 AND state='running'",
                     intent_id,
@@ -314,6 +338,7 @@ class TaskEngine:
                 agent_key="planner",
                 session_id=f"task:{rt.task_id}",
                 work_dir=str(work_dir),
+                budget_ledger=self.budget_for(rt.task_id),
             ):
                 await self._execute_agents(rt)
             rt.state = TaskState.DONE
@@ -402,6 +427,8 @@ class TaskEngine:
         cancelled = False
         error: Exception | None = None
         goals_met = False
+        budget_ended = False
+        budget = self.budget_for(rt.task_id)
 
         try:
             while not rt.cancel_event.is_set():
@@ -414,6 +441,28 @@ class TaskEngine:
                 goals_met = await check_all_goals_met(exploration_id)
                 if goals_met:
                     log.info("task %d all goals met", rt.task_id)
+                    break
+                if budget and not budget.can_dispatch():
+                    from deadfall.agent.budget import WRAPUP
+                    from deadfall.agent.run_context import scope
+                    from deadfall.agent.untrusted import overview
+                    from deadfall.agent.graph_compactor import planning_view
+
+                    budget_ended = True
+                    if budget.begin_wrapup():
+                        session = AgentSession(
+                            pool=self._pool, registry=bundle.registry,
+                            system_prompt=await bundle.prompt_for_run(),
+                            max_turns=bundle.task_timeout_wrapup_max_turns or 2,
+                            hooks=bundle.hooks, permission_ctx=bundle.permission_ctx,
+                            preferred_profile=bundle.preferred_profile,
+                        )
+                        graph = await load_graph(exploration_id)
+                        with scope(budget_ledger=budget, budget_meter=None, budget_wrapup=True):
+                            await asyncio.wait_for(
+                                session.run(WRAPUP + "\n" + budget.line() + "\n" + overview(await planning_view(graph))),
+                                min(120, clock.remaining_seconds()),
+                            )
                     break
 
                 if clock.should_wrapup():
@@ -469,6 +518,8 @@ class TaskEngine:
                 await advance_round(exploration_id)
 
                 if not graph.pending_intents() and not results:
+                    if budget and not budget.can_dispatch():
+                        continue
                     log.info("task %d no pending work", rt.task_id)
                     break
 
@@ -492,6 +543,10 @@ class TaskEngine:
                 error=error,
                 no_pending=True,
             )
+            if budget_ended and not cancelled and error is None:
+                from deadfall.agent.terminalreason import TerminalReason
+
+                reason = TerminalReason.BUDGET
             finding_count = (
                 await db.fetchval(
                     "SELECT count(*) FROM findings WHERE task_id = $1",

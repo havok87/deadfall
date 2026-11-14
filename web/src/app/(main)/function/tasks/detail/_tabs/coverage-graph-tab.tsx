@@ -27,6 +27,7 @@ import {
 import { api } from "@/lib/api";
 import type { CoverageAssetRef, CoverageAssetRefs, CoverageGraphEdge, CoverageGraphNode } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { RiskCoverage } from "./coverage-ledger";
 
 // Default number of children shown per kind under each parent; the rest fold away, and "Show more" pulls in this many each time.
 const FOLD_LIMIT = 20;
@@ -710,6 +711,8 @@ function GraphInner({ taskId, coverageEnabled = true }: { taskId: string; covera
 
 export function CoverageGraphTab({ taskId, coverageEnabled = true }: { taskId: string; coverageEnabled?: boolean }) {
   return (
+    <div className="space-y-4">
+    <RiskCoverage taskId={taskId} enabled={coverageEnabled} />
     <Card>
       <CardContent className="p-0">
         <div className="h-[72vh] w-full overflow-hidden rounded-xl">
@@ -717,5 +720,6 @@ export function CoverageGraphTab({ taskId, coverageEnabled = true }: { taskId: s
         </div>
       </CardContent>
     </Card>
+    </div>
   );
 }

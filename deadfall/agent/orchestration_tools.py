@@ -159,21 +159,11 @@ def build_tools():
             return await reg.get(tool_name).execute(p)
 
     async def report(p):
+        from deadfall.server.finding_verification import save_report
+
         finding = await _finding(p["finding_id"], node_id=True, write=True)
-        version = p.get("evidence_version")
-        async with pool().acquire() as conn, conn.transaction():
-            row = await conn.fetchrow("SELECT * FROM findings WHERE id=$1 FOR UPDATE", finding["id"])
-            if version is None and row["evidence_version"]:
-                raise ValueError("evidence_version required for a finding with captured evidence")
-            if version is not None and int(version) != row["evidence_version"]:
-                raise ValueError("evidence changed; read it before updating the report")
-            await conn.execute(
-                "UPDATE findings SET report=$2,report_evidence_version=$3 WHERE id=$1",
-                row["id"],
-                p["report"],
-                row["evidence_version"],
-            )
-        return {"updated": True, "finding_id": finding["node_id"]}
+        result = await save_report(finding["id"], p, _request().app.state.data_dir)
+        return {**result, "finding_id": finding["node_id"]}
 
     async def traffic(p):
         from deadfall.server.routes_finding_traffic import traffic as read, body, binding
@@ -252,10 +242,12 @@ def build_tools():
             handler,
             ("task_id",),
         )
+    from deadfall.server.finding_verification import SCHEMA as VERIFICATION_SCHEMA
+
     add(
         "update_finding_report",
         "Write the report for the finding's exploration node ID and evidence version actually reviewed.",
-        {"finding_id": ID, "report": STR, "evidence_version": ID},
+        {"finding_id": ID, "report": STR, "evidence_version": ID, **VERIFICATION_SCHEMA},
         report,
         ("finding_id", "report"),
     )

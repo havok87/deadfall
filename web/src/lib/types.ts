@@ -315,6 +315,17 @@ export interface CoverageGraphData {
   edges: CoverageGraphEdge[];
 }
 
+export interface CoverageLedger {
+  entries: {
+    surface: string; risk_area: string; outcome: string; evidence: string; reason: string;
+    worker?: string; intent_id?: number; updated_at: string;
+  }[];
+  gaps: { kind: string; risk_area: string; surface?: string }[];
+  unexamined: string[];
+  findings_by_class: Record<string, number>;
+  completeness: { complete: boolean; state: string; caveat: string };
+}
+
 // Intents/facts/findings of an asset in this task's exploration graph (for the coverage graph node drawer).
 export interface CoverageAssetRef {
   id: number;
@@ -489,6 +500,9 @@ export interface FindingAsset {
 }
 
 export interface Finding {
+  verification_status?: "verified" | "unverified" | "blocked" | "not_assessed" | "false_positive";
+  verification_note?: string;
+  poe_level?: number;
   traffic_count?: number;
   evidence_version?: number;
   report_evidence_version?: number;

@@ -213,8 +213,12 @@ class ConversationRuntime:
                 system += catalog.prompt_additions
             if task:
                 from deadfall.agent.coldgraph import snapshot_graph
+                from deadfall.agent.untrusted import overview
 
-                system += "\nCurrent task:\n" + json.dumps(await snapshot_graph(eid), default=str)
+                system += "\nCurrent task:\n" + overview(await snapshot_graph(eid))
+            from deadfall.agent.untrusted import system_tail
+
+            system = system_tail(system, agent["key"])
             from deadfall.agent.defaults import WRAPUP, GENERIC_WRAPUP, WRAPUP_TURNS
 
             session = AgentSession(

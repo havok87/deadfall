@@ -74,7 +74,9 @@ async def build_system_prompt(
     variables: dict[str, Any],
 ) -> str:
     tmpl = await load_template(template_name)
-    return render(tmpl, variables)
+    from deadfall.agent.untrusted import system_tail
+
+    return system_tail(render(tmpl, variables), template_name.removesuffix("_system"))
 
 
 def clear_cache() -> None:

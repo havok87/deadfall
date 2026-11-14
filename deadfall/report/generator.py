@@ -33,6 +33,7 @@ async def generate_task_report(task_id: int) -> dict[str, Any]:
     for f in findings:
         sev = f["severity"] or "unknown"
         severity_counts[sev] = severity_counts.get(sev, 0) + 1
+    from deadfall.db.coverage_ledger import load
 
     return {
         "task": dict(task),
@@ -42,4 +43,5 @@ async def generate_task_report(task_id: int) -> dict[str, Any]:
         "severity_counts": severity_counts,
         "assets": [dict(a) for a in assets],
         "nodes": [dict(n) for n in nodes],
+        "coverage": await load(task_id) if task["coverage_enabled"] else None,
     }

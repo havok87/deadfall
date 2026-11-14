@@ -104,18 +104,9 @@ async def _render_task_prompt(
     intents = exploration_state.get("intents", [])
     facts = exploration_state.get("facts", [])
     if goals or intents or facts:
-        parts: list[str] = []
-        if goals:
-            parts.append("Goals:\n" + "\n".join(f"  - [{g['state']}] {g['text']}" for g in goals))
-        if intents:
-            parts.append("Active intents:\n" + "\n".join(f"  - [p{i.get('priority', 0)}] {i['text']}" for i in intents))
-        if facts:
-            parts.append(f"Confirmed facts ({len(facts)}):\n" + "\n".join(f"  - {f['text']}" for f in facts[:20]))
-        parts.append(
-            f"Findings: {exploration_state.get('findings_count', 0)}, "
-            f"Assets: {exploration_state.get('assets_count', 0)}"
-        )
-        sections.append("## Exploration State\n" + "\n".join(parts))
+        from deadfall.agent.untrusted import overview
+
+        sections.append("## Exploration State\n" + overview({**exploration_state, "facts": facts[:20]}))
 
     if sections:
         system_prompt = system_prompt + "\n\n" + "\n\n".join(sections)
@@ -172,7 +163,10 @@ async def assemble_agent(
         if mode in ("shadow", "inject"):
             lessons = await for_task(task_id, limit=8)
             if mode == "inject":
-                prompt_additions += "\n\n" + render_lessons(lessons)
+                from deadfall.agent.untrusted import Envelope
+
+                envelope = Envelope()
+                prompt_additions += envelope.intro() + envelope.wrap("lessons", render_lessons(lessons))
             for lesson in lessons:
                 await db.execute(
                     "INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode) VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
@@ -197,7 +191,9 @@ async def assemble_agent(
     prompt_additions += catalog.prompt_additions
 
     async def load_prompt() -> str:
-        return await _render_task_prompt(
+        from deadfall.agent.untrusted import system_tail
+
+        body = await _render_task_prompt(
             template_text=template_text,
             task_id=task_id,
             exploration_id=exploration_id,
@@ -205,6 +201,7 @@ async def assemble_agent(
             data_dir=data_dir,
             proxy_addr=proxy_addr,
         ) + prompt_additions
+        return system_tail(body, agent_key)
 
     try:
         system_prompt = await load_prompt()

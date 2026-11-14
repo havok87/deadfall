@@ -449,6 +449,12 @@ async def report(task: int | None = None):
     parts = [f"# {title}", f"Generated: {datetime.now(timezone.utc).isoformat()}", f"Findings: {data['finding_count']}"]
     for finding in data["findings"]:
         parts.extend(
-            [f"## {finding['name']} ({finding['severity']})", finding["summary"] or "", finding["report"] or ""]
+            [f"## {finding['name']} ({finding['severity']})",
+             f"Verification: {finding['verification_status']} (POE L{finding['poe_level']}). {finding['verification_note']}",
+             finding["summary"] or "", finding["report"] or ""]
         )
+    if data["coverage"] is not None:
+        from deadfall.db.coverage_ledger import markdown
+
+        parts.append(markdown(data["coverage"]))
     return PlainTextResponse("\n\n".join(parts), media_type="text/markdown")

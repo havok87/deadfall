@@ -1,63 +1,71 @@
 ---
 name: php2shell
-description: "Invoke this skill when a task holds an LFI/file-inclusion finding on a PHP target (or needs to assess one) and the target may run PHP 5.4-8.5.11 with default session.upload_progress settings: turns a read-only LFI into verified RCE via the session-file-injection chain (CVE-2026-109618/109619), lab-first and gated by program policy. Also covers passive detection of the vulnerable configuration."
+description: "Screen an authorized HTTP(S) host for PHP versions associated with CVE-2026-109618 and CVE-2026-109619 using a non-exploit HTTP header probe. Report potentially affected, no affected version detected, or inconclusive with evidence."
 ---
 
-# php2shell: session.upload_progress LFI-to-RCE (CVE-2026-109618/109619)
+# PHP host vulnerability screening
 
-Under an **authorized** engagement only. This skill upgrades an existing
-LFI/unsafe-include finding on a PHP target into RCE, or classifies the target
-as not affected, using the vendored PoCs under `scripts/poc/php2shell/`
-(upstream: ikow/php2shell-poc, MIT; see the LICENSE there).
+Use this skill when the task needs to check an authorized host for the two
+PHP advisories. The supported workflow is detection only. It sends one ordinary
+GET to the supplied URL and reads response headers. It does not follow redirects,
+upload files, trigger memory corruption, execute commands on the host or require
+a vulnerable lab.
 
-## Hard gates (read before touching any target)
+## Run the probe
 
-1. **Authorization**: the target must be inside the task's authorized scope.
-2. **Program policy first**: many programs exclude or do not pay for
-   recently-patched third-party/framework zero-days within ~14 days of the
-   patch release. PHP patched these in 8.2.35/8.3.36/8.4.27/8.5.12
-   (2026-10-21). CHECK the program's policy on component zero-days BEFORE
-   testing a live target, and reflect the policy in how the finding is claimed
-   (often "reportable, not payable" or payable only after the clause lapses).
-3. **Detection before exploitation**: fingerprint passively first (response
-   headers, error pages, X-Powered-By). Only targets on PHP 5.4.0-8.5.11
-   (any build with session.upload_progress enabled, the default) are
-   candidates.
-4. **Lab first**: run chain 1 against the local lab (`lab/setup.sh` builds a
-   vulnerable PHP 8.2 FPM+nginx environment) until the mechanism is
-   understood, then one-shot the authorized target.
-5. **Chains 2 and 3 (var_destroy UAF, serializer mismatch) are LAB-ONLY**:
-   never fire memory-corruption or serializer-confusion primitives at a
-   remote target. Detection of their preconditions is fine.
-6. **One-shot verification** on the target: prove execution once (a marker
-   echo), capture evidence, stop. No persistence, no further exploration
-   through the shell.
+Use `probe_host.py` under `poc/php2shell/` in the **Repository script resources**
+directory returned when this skill loads. Use the Python interpreter from the
+DEADFALL environment, which includes `httpx`. Keep the ordinary task scope and
+tool approval controls in force.
 
-## Chain 1 workflow (session file injection + LFI -> RCE)
+From a source checkout, for example:
 
-1. Start with the task's LFI finding: note the include path parameter and its
-   constraints (prefix/suffix, truncation, wrapper filters).
-2. Confirm the session path is reachable through that LFI: with
-   `session.upload_progress.enabled=On` (default), an in-flight multipart POST
-   with an attacker-named file field writes a session file under the session
-   save path containing the raw filename.
-3. Inject PHP into the uploaded **filename** (not the file content):
-   `verify_session_injection.py` demonstrates the full mechanics (session
-   fixation via POST body PHPSESSID, raw filename storage, inclusion).
-4. Race the session file's lifetime: include it through the LFI while the
-   upload is still in flight (or keep the upload connection open).
-5. Verify RCE with a single marker command; record the request sequence as
-   evidence.
+```sh
+.venv/bin/python scripts/poc/php2shell/probe_host.py \
+  --target https://authorized.example/ --timeout 10
+```
 
-## Detection without an LFI
+From an installed wheel, obtain the absolute resource path before running:
 
-The chains need an app-level file-inclusion primitive; without one the
-configuration is hardening-relevant, not exploitable. Report posture only.
+```sh
+python -c 'from deadfall.resources.paths import script_dir; print(script_dir() / "poc/php2shell/probe_host.py")'
+```
 
-## Vendored artifacts
+Use an existing application URL known to be served by PHP when available.
+The root URL may be handled by a reverse proxy or static frontend. Do not guess
+phpinfo paths or use exploit requests to compensate for a hidden banner.
+An observed redirect requires a separately scoped request to its destination.
+The probe honors standard proxy and CA environment settings and validates TLS.
 
-- `poc/verify_session_injection.py` - chain 1 end-to-end against a lab URL
-- `poc/verify_handler_mismatch.py` - chain 3 (lab only)
-- `poc/verify_uaf_asan.php` - chain 2 under an ASAN PHP build (lab only)
-- `lab/setup.sh` - builds the vulnerable docker lab locally
-- `docs/ANALYSIS.md`, `README.upstream.md` - the upstream technical writeup
+## Interpret the JSON result
+
+- `potentially_affected`: a reported PHP version matches an affected range.
+  Confirm the deployed package and vendor backport status with the operator;
+  a remote banner alone does not prove exploitability.
+- `no_affected_version_detected`: disclosed versions meet the recorded fix
+  thresholds for these two advisories. This does not certify the host as secure.
+- `inconclusive`: no complete version was disclosed, the branch is outside
+  the verified ranges, or the request failed. Do not report the host as clean.
+
+Retain the target, HTTP status, software-header evidence, version matches and
+advisory references. The probe always reports `exploitability: not_tested`.
+If storing the assessment as a fact, use `source: tool_output` and
+`confidence: inferred`. Raw server header observations use
+`source: target_response`. Do not use banner screening alone to prove an
+exploitation goal or promote a finding to verified.
+
+## Detection criteria and companion files
+
+`advisories.json` records PHP Group CNA version ranges checked on November 14,
+2026, with the source URLs and record dates. Older/EOL or unknown branches are
+inconclusive rather than automatically treated as unaffected. Vendor backports
+can retain version numbers below an upstream fix threshold.
+
+- `probe_host.py`: supported host probe
+- `advisories.json`: sourced detection thresholds
+- `docs/ANALYSIS.md`: interpretation and operator follow-up
+- `README.upstream.md`: provenance and revised scope
+- `LICENSE`: retained upstream MIT license
+
+The original exploit scripts and vulnerable lab are outside the user's revised
+FIX-013 scope. No supported instruction depends on those absent files.

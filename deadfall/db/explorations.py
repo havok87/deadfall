@@ -115,6 +115,12 @@ async def create_exploration_node(
     content_version: int = 0,
     cold_since_round: int | None = None,
 ) -> dict:
+    if kind == "fact":
+        from deadfall.agent.fact_provenance import normalize_source
+
+        payload = dict(payload or {})
+        payload["source"] = normalize_source(payload.get("source", ""))
+        payload.pop("origin", None)
     row = await pool().fetchrow(
         "INSERT INTO exploration_nodes "
         "(exploration_id, kind, payload, priority, state, origin, owner, "
@@ -136,6 +142,16 @@ async def create_exploration_node(
 
 
 async def update_exploration_node(node_id: int, **fields: Any) -> dict | None:
+    if "payload" in fields:
+        existing = await get_exploration_node(node_id)
+        if existing and fields.get("kind", existing["kind"]) == "fact":
+            from deadfall.agent.fact_provenance import normalize_source
+
+            data = fields["payload"]
+            data = json.loads(data) if isinstance(data, str) else dict(data or {})
+            data["source"] = normalize_source(data.get("source", ""))
+            data.pop("origin", None)
+            fields["payload"] = data
     allowed = {
         "kind",
         "payload",

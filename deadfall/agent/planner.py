@@ -80,9 +80,15 @@ class PlannerAgent:
     prompt_loader: Callable[[], Awaitable[str]] | None = None
 
     async def run(self) -> list[IntentResult]:
+        from deadfall.agent.run_context import current
+
+        ctx = current.get()
+        budget = ctx.budget_ledger if ctx else None
         all_results: list[IntentResult] = []
 
         for round_num in range(self.max_rounds):
+            if budget and not budget.can_dispatch():
+                break
             if str(self.graph.exploration_id).isdigit():
                 from deadfall.agent.graph_compactor import on_planner_round
 
@@ -113,19 +119,26 @@ class PlannerAgent:
             async def execute_worker(worker, intent):
                 # Resolve instructions when this worker starts, after graph persistence.
                 prompt = await self._build_worker_prompt()
-                if persistent:
-                    from deadfall.agent.coldgraph import claim_intent
-
-                    claimed = await claim_intent(int(self.graph.exploration_id), int(intent["id"]))
-                    if claimed is None:
+                if budget:
+                    worker.budget_meter = budget.start_intent()
+                    if worker.budget_meter is None:
                         return None
-                    # The claim returns the persisted revision, including edits made
-                    # after graph loading or while the prompt was being rendered.
-                    intent.clear()
-                    intent.update(claimed)
-                else:
-                    intent["state"] = "running"
-                return await worker.execute_intent(hydrate(intent), prompt)
+                try:
+                    if persistent:
+                        from deadfall.agent.coldgraph import claim_intent
+
+                        claimed = await claim_intent(int(self.graph.exploration_id), int(intent["id"]))
+                        if claimed is None:
+                            return None
+                        # Use edits persisted while the prompt was being rendered.
+                        intent.clear()
+                        intent.update(claimed)
+                    else:
+                        intent["state"] = "running"
+                    return await worker.execute_intent(hydrate(intent), prompt)
+                finally:
+                    if worker.budget_meter:
+                        worker.budget_meter.finish()
 
             tasks = []
             bundle = self.worker_bundle
@@ -180,8 +193,9 @@ class PlannerAgent:
                 if result.stop_reason == "skill_blocked":
                     intent["state"] = "blocked"
                     intent["blocked_reason"] = result.final_text
-                elif result.timed_out or result.stop_reason == "max_turns":
+                elif result.timed_out or result.stop_reason in ("max_turns", "budget"):
                     intent["state"] = "exhausted"
+                    intent["end_reason"] = result.stop_reason
                 else:
                     self.graph.mark_intent_done(intent["id"])
                 # Domain tools have already persisted their output with lineage.
@@ -195,7 +209,7 @@ class PlannerAgent:
 
             if persistent:
                 await save_graph(self.graph)
-            new_intents = await self._replan()
+            new_intents = await self._replan() if not budget or budget.can_dispatch() else []
             if new_intents:
                 self.graph.intents.extend(new_intents)
                 log.info("replanned: added %d new intents", len(new_intents))
@@ -205,11 +219,14 @@ class PlannerAgent:
         return all_results
 
     async def _build_worker_prompt(self) -> str:
+        from deadfall.agent.untrusted import Envelope, system_tail
+
+        env = Envelope()
         variables = {
             "exploration_summary": self.graph.summary(),
             "goals": "\n".join(node_text(g) for g in self.graph.goals),
-            "known_facts": "\n".join(node_text(f) for f in self.graph.facts[-20:]),
-            "known_assets": "\n".join(f"{a.get('kind', '?')}: {a.get('value', '?')}" for a in self.graph.assets[-20:]),
+            "known_facts": env.wrap("facts", self.graph.facts[-20:]),
+            "known_assets": env.wrap("assets", self.graph.assets[-20:]),
         }
         if self.worker_bundle:
             prompt = await self.worker_bundle.prompt_for_run()
@@ -220,7 +237,7 @@ class PlannerAgent:
         else:
             prompt = self.system_prompt
         if prompt:
-            return prompt + "\n\n" + "\n".join(f"{k}:\n{v}" for k, v in variables.items())
+            return system_tail(prompt + env.intro() + "\n\n".join(f"{k}:\n{v}" for k, v in variables.items()), "worker")
         try:
             return await build_system_prompt("worker_system", variables)
         except (KeyError, RuntimeError):
@@ -289,10 +306,12 @@ class PlannerAgent:
         import json
 
         from deadfall.agent.graph_compactor import planning_view
+        from deadfall.agent.untrusted import overview, system_tail
+
+        session.system_prompt = system_tail(session.system_prompt, "planner")
 
         response = await session.run(
-            "Current authoritative graph (supersedes the initial prompt):\n"
-            + json.dumps(await planning_view(self.graph), default=str)
+            "Current graph snapshot:\n" + overview(await planning_view(self.graph))
         )
         if self.graph.exploration_id.isdigit():
             loaded = await load_graph(int(self.graph.exploration_id))

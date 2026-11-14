@@ -113,9 +113,32 @@ async def blob(hash: str):
 
 @router.post("/ingest")
 async def ingest(body: dict):
-    ingested = failed = 0
-    for item in body.get("exchanges", []):
+    task_id = body.get("task_id")
+    if task_id is not None:
         try:
+            task_id = int(task_id)
+        except (ValueError, TypeError):
+            raise HTTPException(400, "invalid task_id")
+        from deadfall.db.connection import pool
+        if not await pool().fetchval("SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL", task_id):
+            raise HTTPException(404, "task not found")
+    exchanges = body.get("exchanges", [])
+    if not isinstance(exchanges, list) or len(exchanges) > 200:
+        raise HTTPException(400, "at most 200 exchanges per batch")
+    ingested = failed = 0
+    for item in exchanges:
+        try:
+            if not isinstance(item, dict):
+                raise ValueError("exchange must be an object")
+            for name in ("url", "method", "requestBody", "responseBody"):
+                if not isinstance(item.get(name, ""), str):
+                    raise ValueError(f"{name} must be a string")
+            for name in ("requestHeaders", "responseHeaders"):
+                headers = item.get(name, {})
+                if not isinstance(headers, dict) or any(
+                    not isinstance(k, str) or not isinstance(v, str) for k, v in headers.items()
+                ):
+                    raise ValueError(f"{name} must contain string headers")
             parsed = urlsplit(item["url"])
             if parsed.scheme not in ("http", "https") or not parsed.hostname or not item.get("method"):
                 raise ValueError("invalid URL or method")
@@ -133,8 +156,9 @@ async def ingest(body: dict):
                 req_header=f"{method} {parsed.path or '/'}{'?' + parsed.query if parsed.query else ''} HTTP/1.1\n"
                 + "\n".join(f"{k}: {v}" for k, v in req_headers.items()),
                 resp_header=f"HTTP/1.1 {status}\n" + "\n".join(f"{k}: {v}" for k, v in resp_headers.items()),
-                req_body=item.get("requestBody", "").encode(),
-                resp_body=item.get("responseBody", "").encode(),
+                req_body=item.get("requestBody", "").encode()[:256 * 1024],
+                resp_body=item.get("responseBody", "").encode()[:256 * 1024],
+                task_id=task_id,
             )
             await _get_store().record(entry)
             ingested += 1

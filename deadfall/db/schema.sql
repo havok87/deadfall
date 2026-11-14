@@ -1537,3 +1537,41 @@ CREATE TABLE IF NOT EXISTS llm_records (
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
 
+-- ARTEX receipt verification is independent of the human finding disposition.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE findings ALTER COLUMN verification_status SET DEFAULT 'unverified';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS verification_note TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS poe_level INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS coverage_ledger (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    surface TEXT NOT NULL, risk_area TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('reported','no_issue_found','ruled_out','not_applicable','needs_follow_up')),
+    evidence TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '',
+    intent_id BIGINT, updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE(task_id,surface,risk_area)
+);
+CREATE TABLE IF NOT EXISTS coverage_ledger_history (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    surface TEXT NOT NULL, risk_area TEXT NOT NULL, outcome TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', worker TEXT NOT NULL DEFAULT '',
+    intent_id BIGINT, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_history(task_id,id);
+
+-- A changed receipt cannot retain a verdict computed from older evidence.
+CREATE OR REPLACE FUNCTION invalidate_finding_verification() RETURNS trigger AS $$
+BEGIN
+    IF NEW.evidence_version IS DISTINCT FROM OLD.evidence_version THEN
+        NEW.verification_status := 'unverified';
+        NEW.verification_note := 'evidence changed; verification must be repeated';
+        NEW.poe_level := 0;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS finding_verification_invalidation ON findings;
+CREATE TRIGGER finding_verification_invalidation BEFORE UPDATE ON findings
+FOR EACH ROW EXECUTE FUNCTION invalidate_finding_verification();

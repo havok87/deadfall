@@ -33,12 +33,12 @@ class EvidenceStore:
         await aiofiles.os.rename(tmp, dest)
         return h
 
-    async def get_blob(self, h: str) -> bytes | None:
+    async def get_blob(self, h: str, *, limit: int = -1) -> bytes | None:
         p = self._blob_path(h)
         if not await aiofiles.os.path.exists(p):
             return None
         async with aiofiles.open(p, "rb") as f:
-            return await f.read()
+            return await f.read(limit)
 
     async def delete_blob(self, h: str) -> bool:
         p = self._blob_path(h)

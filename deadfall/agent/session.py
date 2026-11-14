@@ -15,6 +15,7 @@ from deadfall.agent.hooks import HookRegistry
 from deadfall.agent.permission import Behavior, Decision, PermissionContext, evaluate
 from deadfall.agent.tools import ToolRegistry
 from deadfall.agent.run_context import activity, tool_usage
+from deadfall.agent.untrusted import model_messages
 
 log = logging.getLogger("deadfall.agent.session")
 
@@ -48,6 +49,41 @@ class AgentSession:
     _cancelled: bool = field(default=False, init=False, repr=False)
     _dynamic_context_window: bool = field(default=False, init=False, repr=False)
     _settling: bool = field(default=False, init=False, repr=False)
+    _budget_settling: bool = field(default=False, init=False, repr=False)
+
+    def _budget(self):
+        from deadfall.agent.run_context import current
+
+        ctx = current.get()
+        return (ctx.budget_meter or ctx.budget_ledger) if ctx else None
+
+    def _budget_exhausted(self):
+        from deadfall.agent.run_context import current
+
+        ctx = current.get()
+        meter = self._budget()
+        return bool(meter and meter.exhausted and not self._settling and not (ctx and ctx.budget_wrapup))
+
+    async def _complete(self):
+        from deadfall.llmrec.capture import metered_attempts
+
+        budget = self._budget()
+        attempts = [0]
+        marker = metered_attempts.set(attempts)
+        tokens = 0
+        try:
+            async for chunk in self.pool.complete(
+                model_messages(self.messages), system=self.system_prompt,
+                tools=self.registry.schemas() or None, preferred=self.preferred_profile,
+            ):
+                tokens += chunk.input_tokens + chunk.output_tokens
+                yield chunk
+        finally:
+            # LLMPool meters each real attempt (including retries). Scripted and
+            # embedded providers without that hook are counted here exactly once.
+            metered_attempts.reset(marker)
+            if budget and not attempts[0]:
+                budget.record(tokens)
 
     def __post_init__(self):
         self._dynamic_context_window = self.max_context_tokens is None
@@ -90,6 +126,8 @@ class AgentSession:
         self.messages = compact_messages(self.messages, self.max_context_tokens)
 
     async def run(self, user_message: str) -> str:
+        from deadfall.agent.budget import BudgetReached
+
         self._prepare()
         try:
             try:
@@ -98,7 +136,9 @@ class AgentSession:
             except TimeoutError:
                 self.stop_reason = "timeout"
                 result = ""
-            if self.stop_reason in ("timeout", "max_turns") and self.wrapup_prompt and not self._cancelled:
+            except BudgetReached:
+                self.stop_reason, result = "budget", ""
+            if self.stop_reason in ("timeout", "max_turns", "budget") and (self.wrapup_prompt or self.stop_reason == "budget") and not self._cancelled:
                 result = await self._settle() or result
             return result
         finally:
@@ -110,18 +150,24 @@ class AgentSession:
         if remaining <= 0:
             return ""
         self._settling = True
-        self.max_turns = self.wrapup_max_turns or 10
+        self._budget_settling = reason == "budget"
+        self.max_turns = min(self.wrapup_max_turns or 10, 2) if self._budget_settling else self.wrapup_max_turns or 10
         try:
             # Settlement is bounded independently and remains cancellable by the
             # owning task's deadline or the operator's Stop action.
             async with asyncio.timeout(remaining):
-                return await self._run(self.wrapup_prompt)
+                from deadfall.agent.budget import WORKER_WRAPUP
+                from deadfall.agent.run_context import scope
+
+                with scope(budget_wrapup=self._budget_settling):
+                    return await self._run(WORKER_WRAPUP if self._budget_settling else self.wrapup_prompt)
         except TimeoutError:
             return ""
         finally:
             self.max_turns = turns
             self.stop_reason = reason
             self._settling = False
+            self._budget_settling = False
 
     async def _run(self, user_message: str) -> str:
         self.stop_reason = ""
@@ -131,6 +177,9 @@ class AgentSession:
         for turn in range(self.max_turns) if self.max_turns > 0 else itertools.count():
             if self._cancelled:
                 self.stop_reason = "cancelled"
+                break
+            if self._budget_exhausted():
+                self.stop_reason = "budget"
                 break
 
             while self.pending_messages:
@@ -179,10 +228,12 @@ class AgentSession:
             )
 
         if not self.stop_reason:
-            self.stop_reason = "max_turns"
+            self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"
         return final_text
 
     async def run_stream(self, user_message: str) -> AsyncIterator[Chunk]:
+        from deadfall.agent.budget import BudgetReached
+
         self._prepare()
         try:
             try:
@@ -191,7 +242,9 @@ class AgentSession:
                         yield chunk
             except TimeoutError:
                 self.stop_reason = "timeout"
-            if self.stop_reason in ("timeout", "max_turns") and self.wrapup_prompt and not self._cancelled:
+            except BudgetReached:
+                self.stop_reason = "budget"
+            if self.stop_reason in ("timeout", "max_turns", "budget") and (self.wrapup_prompt or self.stop_reason == "budget") and not self._cancelled:
                 text = await self._settle()
                 if text:
                     yield Chunk(delta_text=text)
@@ -206,6 +259,9 @@ class AgentSession:
             if self._cancelled:
                 self.stop_reason = "cancelled"
                 break
+            if self._budget_exhausted():
+                self.stop_reason = "budget"
+                break
 
             while self.pending_messages:
                 self.messages.append({"role": "user", "content": self.pending_messages.pop(0)})
@@ -217,12 +273,7 @@ class AgentSession:
             current_tool: dict[str, Any] | None = None
             indexed_tools: dict[int, dict] = {}
 
-            async for chunk in self.pool.complete(
-                self.messages,
-                system=self.system_prompt,
-                tools=self.registry.schemas() or None,
-                preferred=self.preferred_profile,
-            ):
+            async for chunk in self._complete():
                 self.usage.input_tokens += chunk.input_tokens
                 self.usage.output_tokens += chunk.output_tokens
 
@@ -288,7 +339,7 @@ class AgentSession:
             self.messages.append({"role": "user", "content": tool_results})
 
         if not self.stop_reason:
-            self.stop_reason = "max_turns"
+            self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"
 
     async def _llm_turn(self) -> tuple[str, list[dict[str, Any]]]:
         text_parts: list[str] = []
@@ -296,12 +347,7 @@ class AgentSession:
         current_tool: dict[str, Any] | None = None
         indexed_tools: dict[int, dict] = {}
 
-        async for chunk in self.pool.complete(
-            self.messages,
-            system=self.system_prompt,
-            tools=self.registry.schemas() or None,
-            preferred=self.preferred_profile,
-        ):
+        async for chunk in self._complete():
             self.usage.input_tokens += chunk.input_tokens
             self.usage.output_tokens += chunk.output_tokens
 
@@ -370,6 +416,19 @@ class AgentSession:
                         "is_error": True,
                     }
                 )
+                continue
+            from deadfall.agent.budget import WRITEBACK, WORKER_WRAPUP
+            from deadfall.agent.run_context import current
+
+            ctx = current.get()
+            meter = self._budget()
+            budget_block = meter and (
+                self._budget_settling or meter.exhausted or (ctx and ctx.budget_wrapup)
+            )
+            allowed = WRITEBACK | ({"prove_goal", "goal_met", "list_facts", "list_findings", "node_detail",
+                                    "graph_overview", "expand_digest"} if ctx and ctx.agent_key == "planner" else set())
+            if budget_block and name not in allowed:
+                results.append({"type": "tool_result", "tool_use_id": tc["id"], "content": WORKER_WRAPUP, "is_error": True})
                 continue
             await activity("tool_use", tool=name, tool_use_id=tc["id"], detail=json.dumps(inp), summary=name)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from deadfall.agent.graph_nodes import hydrate
+from deadfall.agent.fact_provenance import SOURCES, normalize_source, validate_proof
 from deadfall.agent.run_context import current
 from deadfall.agent.tools import Tool, ToolRegistry
 from deadfall.db.connection import pool
@@ -24,6 +25,9 @@ _BY_AGENT = {
         "list_findings",
         "report_finding",
         "record_fact",
+        "ingest_bbot",
+        "ingest_scan_output",
+        "record_coverage",
         "insert_assets",
         "list_assets",
         "save_task_credential",
@@ -149,7 +153,7 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
             )
         return result
 
-    async def create(kind, item, default=None):
+    async def create(kind, item, default=None, *, deduplicate=False):
         tid, eid = await context()
         ctx = current.get()
         summary = str(item.get("summary") or item.get("text") or item.get("description") or "").strip()
@@ -158,6 +162,10 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         state = {"fact": "confirmed", "intent": "open", "goal": "open", "hint": "active"}[kind]
         payload = {k: v for k, v in item.items() if k not in ("asset_ids", "parent_ids", "intent_id", "priority")}
         payload["text" if kind in ("goal", "hint") else "summary"] = summary
+        # Writer identity is assigned by the server, never accepted from tool data.
+        payload.pop("origin", None)
+        if kind == "fact":
+            payload["source"] = normalize_source(item.get("source", ""))
         if kind == "intent":
             from deadfall.agent.skill_policy import mode_for_task, selection, validate_selection
 
@@ -185,6 +193,15 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         parents = [int(p) for p in item.get("parent_ids", [])] if kind == "intent" else []
         owner = int(item.get("intent_id") or default or (ctx.intent_id if ctx and kind == "fact" else 0) or 0)
         async with pool().acquire() as conn, conn.transaction():
+            if kind == "fact" and deduplicate:
+                await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", f"scan-facts:{eid}")
+                existing = await conn.fetchval(
+                    "SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' "
+                    "AND payload->>'source'=$2 AND payload->>'summary'=$3 AND coalesce(payload->>'detail','')=$4 LIMIT 1",
+                    eid, payload["source"], summary, payload.get("detail", ""),
+                )
+                if existing:
+                    return existing, True
             if owner:
                 await node(owner, ("intent",), conn=conn)
             for parent in parents:
@@ -232,7 +249,7 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
                     ident,
                     rel,
                 )
-        return ident
+        return (ident, False) if deduplicate else ident
 
     async def batch(params, collection, create_one):
         items = params.get(collection)
@@ -312,6 +329,7 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         async with pool().acquire() as conn, conn.transaction():
             goal = await node(p["goal_id"], ("goal",), conn=conn)
             ev = await node(p["evidence_id"], ("fact", "finding"), inherited=True, conn=conn)
+            validate_proof(ev)
             await conn.execute(
                 "INSERT INTO exploration_edges(exploration_id,src_id,dst_id,rel) VALUES($1,$2,$3,'proves') ON CONFLICT DO NOTHING",
                 eid,
@@ -325,9 +343,10 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         _, eid = await context()
         if not str(p.get("reason", "")).strip():
             raise ValueError("completion requires evidence/reason")
-        await pool().execute(
-            "UPDATE exploration_nodes SET state='met',updated_at=now() WHERE exploration_id=$1 AND kind='goal'", eid
-        )
+        if await pool().fetchval(
+            "SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state<>'met'", eid
+        ):
+            raise ValueError("Goals remain open; use prove_goal with observed evidence for each goal")
         return {"complete": True, "reason": p["reason"]}
 
     async def overview(p):
@@ -660,7 +679,8 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         async def one(item):
             data = dict(item)
             kind = data.get("type") or data.get("kind")
-            value = data.get("value") or next((data[k] for k in ("domain", "ip", "url", "app_name") if data.get(k)), "")
+            value = data.get("value") or (data.get("url", "") if kind == "service" else
+                                        next((data[k] for k in ("domain", "ip", "url", "app_name") if data.get(k)), ""))
             metadata = {k: v for k, v in data.items() if k not in ("kind", "type", "value", "intent_id")}
             result = json.loads(
                 await _insert_asset(
@@ -696,17 +716,74 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
             task_id=tid,
         )
 
+    async def ingest(p, format):
+        import asyncio
+        from deadfall.agent.scan_ingest import open_output, parse
+
+        await context()
+        ctx = current.get()
+        def read():
+            with open_output(ctx.work_dir if ctx else "", p.get("path")) as file:
+                return parse(file, format)
+        result = await asyncio.to_thread(read)
+        assets = await insert_assets({"assets": result.assets}) if result.assets else {"results": [], "errors": []}
+        written = existing = 0
+        errors = []
+        for fact in result.facts:
+            try:
+                _, found = await create("fact", fact, deduplicate=True)
+                existing += int(found)
+                written += int(not found)
+            except (ValueError, TypeError) as exc:
+                if len(errors) < 20:
+                    errors.append(str(exc))
+        output = {**result.summary(), "format": format, "assets_written": len(assets["results"]),
+                  "facts_written": written, "facts_existing": existing}
+        if assets["errors"]:
+            output["asset_errors"] = {"count": len(assets["errors"]), "first": assets["errors"][:20]}
+        if errors:
+            output["fact_errors"] = errors
+        if format == "bbot":
+            output.update(assets=assets, intel_facts=written, in_scope_not_asset=result.in_scope_not_asset,
+                          skipped_lines=result.skipped)
+        return output
+
+    from deadfall.agent.scan_ingest import FORMATS
+    from deadfall.db.coverage_ledger import OUTCOMES, record as record_coverage
+
+    async def coverage(p):
+        tid, _ = await context()
+        ctx = current.get()
+        return await record_coverage(tid, p, worker=ctx.agent_key if ctx else "agent",
+                                     intent_id=ctx.intent_id if ctx else None)
+
+    add("record_coverage", "Record the tested surface and risk class, including negative results. Missing evidence "
+        "for no_issue_found, or missing reason for ruled_out/not_applicable, remains a coverage gap.",
+        {"surface": STR, "risk_area": STR, "outcome": {"type": "string", "enum": list(OUTCOMES)},
+         "evidence": STR, "reason": STR}, coverage, ("surface", "risk_area", "outcome"))
+    add("ingest_bbot", "Ingest BBOT JSONL from the run working directory. Only typed scope_distance=0 assets "
+        "are registered. Other events become third_party_intel facts, never scope. Free text is quoted data.",
+        {"path": STR}, lambda p: ingest(p, "bbot"), ("path",))
+    add("ingest_scan_output", "Ingest Nmap XML, Nuclei/httpx JSONL or ffuf JSON from a file under the run working "
+        "directory. Returns bounded counters; preserves provenance and complete records from truncated files. "
+        "Scanner matches are unverified facts, not findings. Re-ingestion is idempotent.",
+        {"path": STR, "format": {"type": "string", "enum": list(FORMATS)}},
+        lambda p: ingest(p, p.get("format")), ("format", "path"))
+
     async def expand(p):
         from deadfall.agent.graph_compactor import expand_digest
 
         _, eid = await context()
         return await expand_digest(eid, int(p.get("digest_id") or p.get("id")))
 
-    node_props = {"summary": STR, "detail": STR, "evidence": STR, "confidence": STR, "intent_id": ID, "asset_ids": IDS}
+    node_props = {
+        "summary": STR, "detail": STR, "evidence": STR, "confidence": STR, "intent_id": ID, "asset_ids": IDS,
+        "source": {"type": "string", "enum": list(SOURCES), "description": "Declared evidence source; defaults to inference."},
+    }
     add(
         "record_fact",
         "Persist observed or inferred exploration conclusions and evidence, including negative results; link them to their producing intent.",
-        {**node_props, "facts": ITEMS},
+        {**node_props, "facts": {"type": "array", "items": schema(node_props)}},
         facts,
     )
     from deadfall.agent.skill_policy import SELECTION_FIELDS

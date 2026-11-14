@@ -1,0 +1,35 @@
+{
+  "checked_on": "2026-11-14",
+  "advisories": [
+    {
+      "id": "CVE-2026-109618",
+      "title": "RCE via OOM corruption",
+      "published": "2026-10-21T13:48:34.845Z",
+      "record_updated": "2026-11-05T18:17:38.313Z",
+      "source": "https://cveawg.mitre.org/api/cve/CVE-2026-109618",
+      "source_sha256": "e016c059bf35db67c5a58e7730ca469c5647b5bceb807e2f456ab3ad232d5542",
+      "vendor_advisory": "https://github.com/php/php-src/security/advisories/GHSA-w8hw-w9fx-j79w",
+      "fixed_versions": {
+        "8.2": "8.2.35",
+        "8.3": "8.3.36",
+        "8.4": "8.4.27",
+        "8.5": "8.5.12"
+      }
+    },
+    {
+      "id": "CVE-2026-109619",
+      "title": "RCE via stale global state",
+      "published": "2026-10-21T13:54:43.866Z",
+      "record_updated": "2026-11-05T18:17:39.997Z",
+      "source": "https://cveawg.mitre.org/api/cve/CVE-2026-109619",
+      "source_sha256": "e20ab128ca18eeee7c85ebc0628fabeb9a2aed8af238284eb14183269f16e7f6",
+      "vendor_advisory": "https://github.com/php/php-src/security/advisories/GHSA-6wmf-4rv5-p3rp",
+      "fixed_versions": {
+        "8.2": "8.2.35",
+        "8.3": "8.3.36",
+        "8.4": "8.4.27",
+        "8.5": "8.5.12"
+      }
+    }
+  ]
+}

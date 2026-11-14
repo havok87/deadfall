@@ -21,6 +21,7 @@ RUN uv sync --frozen --no-dev --no-install-project
 
 COPY deadfall/ deadfall/
 COPY skills/ skills/
+COPY scripts/poc/ scripts/poc/
 COPY --from=frontend /frontend/out web/out/
 RUN uv sync --frozen --no-dev --no-editable
 

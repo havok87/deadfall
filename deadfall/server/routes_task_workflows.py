@@ -321,6 +321,7 @@ async def intent_assets(task_id: int):
 async def coverage(task_id: int):
     task = await _task_or_404(task_id)
     from deadfall.db.task_views import coverage_assets, scope_rows
+    from deadfall.db.coverage_ledger import load as load_ledger
 
     rows_by_type = {}
     assets = await coverage_assets(task_id) if task["coverage_enabled"] else []
@@ -332,6 +333,7 @@ async def coverage(task_id: int):
     total = sum(r["total"] for r in rows)
     tested = sum(r["tested"] for r in rows)
     return {
+        **await load_ledger(task_id),
         "enabled": task["coverage_enabled"],
         "total": total,
         "denominator": total,

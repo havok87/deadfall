@@ -16,6 +16,9 @@ class RunContext:
     session_id: str = ""
     work_dir: str = ""
     main_seg: int | None = None
+    budget_ledger: object | None = None
+    budget_meter: object | None = None
+    budget_wrapup: bool = False
 
 
 current: ContextVar[RunContext | None] = ContextVar("deadfall_run", default=None)

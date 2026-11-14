@@ -32,6 +32,13 @@ async def run_wrapup(
         f"Goals:\n{goals_summary}\n\n"
         f"Stats: {finding_count} findings, {fact_count} facts recorded."
     )
+    task = await db.fetchrow("SELECT id,coverage_enabled FROM tasks WHERE exploration_id=$1 ORDER BY id LIMIT 1", exploration_id)
+    if task and task["coverage_enabled"]:
+        from deadfall.db.coverage_ledger import load, planner_view
+        from deadfall.agent.untrusted import Envelope
+
+        env = Envelope()
+        prompt += env.intro() + env.wrap("coverage_ledger", planner_view(await load(task["id"]), wrapup=True))
 
     clock._wrapup_started = True
     original_max = session.max_turns

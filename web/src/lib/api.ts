@@ -381,7 +381,7 @@ export const api = {
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // Asset test coverage (rough estimate, for reference): share of in-scope assets touched by facts + total/tested per type.
   taskCoverage: (id: string) =>
-    get<{
+    get<import("./types").CoverageLedger & {
       enabled: boolean; // whether the asset coverage feature is on; when false the other fields are zero values
       scope_rows: number;
       denominator: number;

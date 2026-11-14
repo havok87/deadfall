@@ -14,13 +14,20 @@
   </style>
 </head>
 <body>
-  <h2>DEADFALL Session Capture</h2>
+  <h2>DEADFALL Traffic and Session Capture</h2>
   <label for="server">DEADFALL Server URL</label>
-  <input id="server" type="url" placeholder="http://127.0.0.1:8787">
+  <input id="server" type="url" placeholder="http://127.0.0.1:9997">
+  <label for="token">API token</label>
+  <input id="token" type="password" autocomplete="off">
   <label for="taskId">Task ID</label>
   <input id="taskId" type="number" placeholder="1">
   <button id="connect">Connect</button>
   <button id="capture" disabled>Capture Session</button>
+  <p>Traffic capture records the current tab until stopped.</p>
+  <button id="start" disabled>Start Traffic</button>
+  <button id="stop">Stop</button>
+  <button id="flush">Flush</button>
+  <div id="trafficState" aria-live="polite"></div>
   <div id="status"></div>
   <script src="popup.js"></script>
 </body>

@@ -107,6 +107,8 @@ class ToolCatalog:
         from deadfall.agent.orchestration_tools import register as host_tools
 
         await host_tools(reg, agent_key)
+        if not task_id or not await pool().fetchval("SELECT coverage_enabled FROM tasks WHERE id=$1", task_id):
+            reg._tools.pop("record_coverage", None)
         from deadfall.db.settings import AGENT_TRAFFIC_BINDING_DEFAULT, get_setting
 
         if not await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
@@ -340,10 +342,14 @@ class ToolCatalog:
                                metadata={**metadata, "error": str(exc)}, is_error=True)
                 raise
             await activity("skill_load", summary=f"Skill loaded: {name}", metadata=metadata)
+            from deadfall.resources.paths import script_dir
+
+            resources = script_dir()
             return (
                 skill.content
                 + "\n\nSkill directory: "
                 + str(skill.path.parent)
+                + (f"\nRepository script resources: {resources}" if resources else "")
                 + (
                     "\nUnlocked extra tools (retrieve schemas with SearchExtraTools): " + ", ".join(unlocked)
                     if unlocked

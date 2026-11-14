@@ -147,6 +147,9 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          <Badge variant="outline">
+            {finding.verification_status?.replaceAll("_", " ") || "unverified"} · POE L{finding.poe_level ?? 0}
+          </Badge>
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">Source task #{finding.source_task_id} · read-only</Badge>
           )}
@@ -201,6 +204,7 @@ function FindingDetailInner() {
                   {finding.report && <CopyButton text={finding.report} successMessage="Detailed report copied" />}
                 </CardHeader>
                 <CardContent>
+                  {finding.verification_note && <p className="mb-3 text-sm text-muted-foreground">{finding.verification_note}</p>}
                   {finding.report_stale ? (
                     <Alert>
                       <AlertDescription>Traffic evidence has changed; the detailed report is pending an update.</AlertDescription>
