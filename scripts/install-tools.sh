@@ -267,10 +267,15 @@ EOF
 # network fetch at build time. Installed to a fixed path the seeded ffuf custom
 # tool points at (scripts/seed_offensive_tools.py). Operators who want a larger
 # list (e.g. SecLists) can drop it alongside and call ffuf via bash with -w.
-WORDLIST_PATH="${WORDLIST_PATH:-/usr/share/wordlists/deadfall-common.txt}"
+WORDLIST_DIR="${WORDLIST_DIR:-/usr/share/wordlists}"
+# The list the seeded ffuf tool points at (fast, ~38k entries); see
+# scripts/seed_offensive_tools.py. install_wordlist guarantees it exists.
+FFUF_DEFAULT="$WORDLIST_DIR/onelistforallmicro.txt"
+ONELIST_BASE="${ONELIST_BASE:-https://raw.githubusercontent.com/six2dez/OneListForAll/refs/heads/main}"
 install_wordlist() {
-  mkdir -p "$(dirname "$WORDLIST_PATH")"
-  cat > "$WORDLIST_PATH" <<'EOF'
+  mkdir -p "$WORDLIST_DIR"
+  # Always ship a tiny hermetic fallback list (no network required).
+  cat > "$WORDLIST_DIR/deadfall-common.txt" <<'EOF'
 admin
 administrator
 login
@@ -443,9 +448,29 @@ index
 main
 default
 EOF
-  local n; n=$(wc -l < "$WORDLIST_PATH" | tr -d ' ')
-  log "  installed wordlist ($n entries) -> $WORDLIST_PATH"
-  [ "$n" -gt 0 ]
+  # Pull the OneListForAll content-discovery lists (upstream main branch, so
+  # unversioned/unverified data; the seeded ffuf tool uses the micro list, the
+  # larger short list is for manual deep fuzzing via bash). Best effort: on a
+  # failed/empty fetch we fall back to the bundled list so ffuf always works.
+  local got_micro=0 name n
+  for name in onelistforallmicro.txt onelistforallshort.txt; do
+    if curl -fsSL --retry 2 -o "$WORDLIST_DIR/$name" "$ONELIST_BASE/$name" \
+       && [ "$(wc -l < "$WORDLIST_DIR/$name" 2>/dev/null || echo 0)" -gt 1000 ]; then
+      log "  fetched $name ($(wc -l < "$WORDLIST_DIR/$name") lines)"
+      [ "$name" = onelistforallmicro.txt ] && got_micro=1
+    else
+      warn "  could not fetch $name (offline?); skipping"
+      rm -f "$WORDLIST_DIR/$name"
+    fi
+  done
+  # Guarantee the seeded ffuf path exists even if the micro fetch failed.
+  if [ "$got_micro" != 1 ]; then
+    cp "$WORDLIST_DIR/deadfall-common.txt" "$FFUF_DEFAULT"
+    warn "  micro list unavailable; using bundled fallback as $FFUF_DEFAULT"
+  fi
+  n=$(wc -l < "$FFUF_DEFAULT" 2>/dev/null || echo 0)
+  log "  ffuf default wordlist: $FFUF_DEFAULT ($n lines)"
+  [ -s "$FFUF_DEFAULT" ]
 }
 
 install_astgrep() {

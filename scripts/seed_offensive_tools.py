@@ -78,8 +78,10 @@ TOOLS = [
     tool("interactsh_client", "Register an interactsh OOB client and listen ~15s for interactions.",
          "timeout 15 interactsh-client -json -v", {}, timeout_ms=20000),
     tool("ffuf", "Content discovery: fuzz a URL (put FUZZ where the path varies) "
-                 "against the bundled wordlist; filters common hit codes.",
-         "ffuf -u {url} -w /usr/share/wordlists/deadfall-common.txt -mc 200,204,301,302,307,401,403 -s",
+                 "against the OneListForAll micro wordlist (~38k); filters common "
+                 "hit codes. For deeper fuzzing use bash with "
+                 "/usr/share/wordlists/onelistforallshort.txt.",
+         "ffuf -u {url} -w /usr/share/wordlists/onelistforallmicro.txt -mc 200,204,301,302,307,401,403 -s",
          {"url": "URL with the FUZZ keyword, e.g. https://host/FUZZ"},
          timeout_ms=300000),
     tool("kr", "Kiterunner: scan a URL for API routes.",
