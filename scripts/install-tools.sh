@@ -496,7 +496,7 @@ install_linux() {
   log "Linux/Debian detected — apt + GitHub releases (arch=$ARCH_GO) -> $BINDIR"
 
   # System packages: runtime libs + tools best served by the distro.
-  attempt apt-base 1 apt_install ca-certificates curl wget git unzip tar gzip perl python3 python3-venv libatomic1
+  attempt apt-base 1 apt_install ca-certificates curl wget git unzip tar gzip perl python3 python3-venv libatomic1 libcap2-bin
   attempt exiftool  0 apt_install libimage-exiftool-perl
   attempt libpcap   0 apt_install libpcap0.8         # naabu runtime dep
   attempt masscan   0 apt_install masscan            # needs CAP_NET_RAW at runtime
@@ -526,6 +526,26 @@ install_linux() {
 
   # Content-discovery wordlist for ffuf (fixed path the seeded ffuf tool uses).
   attempt wordlist    0 install_wordlist
+
+  # Raw-socket file capabilities so the non-root container user can run masscan
+  # and naabu SYN mode. cap_add on the container (docker-compose.tools.yml)
+  # supplies the bounding set; these file caps let the unprivileged exec use it.
+  attempt rawcaps     0 grant_raw_caps
+}
+
+grant_raw_caps() {
+  command -v setcap >/dev/null 2>&1 || { warn "  setcap missing (libcap2-bin); skipping raw-cap grant"; return 1; }
+  local ok=1 p
+  for b in masscan naabu; do
+    p="$(command -v "$b" 2>/dev/null)" || continue
+    [ -n "$p" ] || continue
+    if setcap cap_net_raw,cap_net_admin+eip "$p"; then
+      log "  granted cap_net_raw -> $p"
+    else
+      warn "  setcap failed for $p"; ok=0
+    fi
+  done
+  [ "$ok" = 1 ]
 }
 
 # =====================================================================
