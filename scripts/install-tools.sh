@@ -263,6 +263,191 @@ EOF
   sqlmap --version >/dev/null 2>&1
 }
 
+# A small, hermetic web-content wordlist so ffuf works out of the box without a
+# network fetch at build time. Installed to a fixed path the seeded ffuf custom
+# tool points at (scripts/seed_offensive_tools.py). Operators who want a larger
+# list (e.g. SecLists) can drop it alongside and call ffuf via bash with -w.
+WORDLIST_PATH="${WORDLIST_PATH:-/usr/share/wordlists/deadfall-common.txt}"
+install_wordlist() {
+  mkdir -p "$(dirname "$WORDLIST_PATH")"
+  cat > "$WORDLIST_PATH" <<'EOF'
+admin
+administrator
+login
+logout
+signin
+signup
+register
+dashboard
+account
+accounts
+user
+users
+profile
+settings
+config
+configuration
+api
+api/v1
+api/v2
+graphql
+rest
+swagger
+swagger-ui
+openapi
+docs
+doc
+help
+status
+health
+healthz
+ping
+version
+info
+metrics
+debug
+test
+testing
+dev
+staging
+prod
+backup
+backups
+bak
+old
+new
+tmp
+temp
+cache
+logs
+log
+error
+errors
+upload
+uploads
+download
+downloads
+files
+file
+images
+img
+media
+assets
+static
+public
+private
+internal
+secret
+secrets
+hidden
+.git
+.git/config
+.gitignore
+.env
+.env.local
+.env.production
+.htaccess
+.htpasswd
+.svn
+.ds_store
+web.config
+robots.txt
+sitemap.xml
+crossdomain.xml
+humans.txt
+security.txt
+.well-known/security.txt
+phpinfo.php
+info.php
+server-status
+server-info
+cgi-bin
+wp-admin
+wp-login.php
+wp-content
+wp-includes
+wp-json
+xmlrpc.php
+administrator/index.php
+console
+manager
+management
+portal
+cp
+cpanel
+webmail
+mail
+email
+search
+query
+report
+reports
+export
+import
+data
+db
+database
+sql
+dump
+cart
+checkout
+order
+orders
+product
+products
+catalog
+category
+categories
+item
+items
+payment
+payments
+invoice
+invoices
+transaction
+transactions
+auth
+oauth
+token
+tokens
+session
+sessions
+password
+passwd
+reset
+forgot
+change-password
+verify
+verification
+confirm
+activate
+notification
+notifications
+message
+messages
+inbox
+feed
+comment
+comments
+post
+posts
+blog
+news
+article
+articles
+page
+pages
+content
+home
+index
+main
+default
+EOF
+  local n; n=$(wc -l < "$WORDLIST_PATH" | tr -d ' ')
+  log "  installed wordlist ($n entries) -> $WORDLIST_PATH"
+  [ "$n" -gt 0 ]
+}
+
 install_astgrep() {
   # ast-grep ships no release checksums; PyPI wheels are hash-verified by pip.
   local spec="ast-grep-cli"
@@ -338,6 +523,9 @@ install_linux() {
   attempt wafw00f     0 install_wafw00f                      # via pip (PyPI-hash verified)
   attempt kiterunner  0 gh_install assetnote/kiterunner      kr          "$KITERUNNER_VERSION"
   attempt sqlmap      0 install_sqlmap
+
+  # Content-discovery wordlist for ffuf (fixed path the seeded ffuf tool uses).
+  attempt wordlist    0 install_wordlist
 }
 
 # =====================================================================
@@ -355,9 +543,9 @@ main() {
   [ "${#FAIL_TOOLS[@]}" -gt 0 ] && printf '  FAILED   : %s\n' "${FAIL_TOOLS[*]}"
   echo
   if [ "$OS" = Linux ]; then
-    warn "note: masscan and naabu SYN-mode need CAP_NET_RAW/root at runtime;"
-    warn "      in the non-root DEADFALL container use 'naabu -s c' (connect scan)"
-    warn "      or grant the capability via docker-compose.tools.yml."
+    warn "note: masscan and naabu SYN-mode need CAP_NET_RAW at runtime;"
+    warn "      docker-compose.tools.yml grants it (cap_add: NET_RAW). The seeded"
+    warn "      naabu tool uses connect scan ('-s c') so it works with or without it."
     warn "note: kiterunner needs .kite route files; interactsh-client needs a"
     warn "      reachable OOB server. Install only placed the binaries."
   fi

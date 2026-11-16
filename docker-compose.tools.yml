@@ -9,16 +9,18 @@
 # The default `docker compose ...` (without -f) keeps using the lean image.
 #
 # Raw-socket scanners (masscan, naabu SYN mode) need CAP_NET_RAW at runtime.
-# Uncomment cap_add below to enable them; otherwise use connect scans
-# (e.g. `naabu -s c`). Leaving it commented keeps the hardened default.
+# cap_add below grants it. Capabilities are set at container create time, so a
+# running container must be recreated (`up -d --force-recreate`) to pick them up.
 #
-# Recommended agent configuration: focused goal + planner/worker
-# orchestration prompts + offensive tools enabled. Apply it to
-# the running instance once after `up` (idempotent, re-runnable):
-#   scripts/apply_recommended_config.py http://127.0.0.1:<port> <token_file>
-# It enables custom tools, preserves skill visibility and rollout settings, and
-# adds a "Recommended (skills)" task template. Skill enforcement defaults to
-# observation; opt individual tasks in using their Skills tab before widening.
+# Post-deploy steps — run both once after `up`, idempotent and re-runnable:
+#   scripts/apply_recommended_config.py  http://127.0.0.1:<port> <token_file>
+#   scripts/seed_offensive_tools.py      http://127.0.0.1:<port> <token_file>
+# apply_recommended_config enables custom tools, preserves skill visibility and
+# rollout, and adds a task template. seed_offensive_tools registers the bundled
+# scanners (nuclei, httpx, sqlmap, ffuf, …) as named command tools bound to the
+# planner/worker, so the agent calls them by name and the UI reports per-tool
+# usage instead of collapsing everything into "bash". Skill enforcement defaults
+# to observation; opt individual tasks in via their Skills tab before widening.
 
 services:
   deadfall:
@@ -28,6 +30,6 @@ services:
       dockerfile: Dockerfile.tools
       args:
         BASE_IMAGE: deadfall-python:local
-    # cap_add:
-    #   - NET_RAW
-    #   - NET_ADMIN
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
