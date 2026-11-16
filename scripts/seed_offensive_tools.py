@@ -81,7 +81,7 @@ TOOLS = [
                  "against the OneListForAll micro wordlist (~38k); filters common "
                  "hit codes. For deeper fuzzing use bash with "
                  "/usr/share/wordlists/onelistforallshort.txt.",
-         "ffuf -u {url} -w /usr/share/wordlists/onelistforallmicro.txt -mc 200,204,301,302,307,401,403 -s",
+         "ffuf -u {url} -w /usr/share/wordlists/onelistforallmicro.txt -t 100 -ac -mc 200,204,301,302,307,401,403 -s",
          {"url": "URL with the FUZZ keyword, e.g. https://host/FUZZ"},
          timeout_ms=300000),
     tool("kr", "Kiterunner: scan a URL for API routes.",
