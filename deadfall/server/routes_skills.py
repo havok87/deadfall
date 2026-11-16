@@ -5,6 +5,8 @@ import re
 import shutil
 import stat
 import tempfile
+import os
+import uuid
 import zipfile
 from pathlib import Path
 
@@ -28,7 +30,7 @@ def root(request):
 
 
 def name_path(request, name):
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name) or name in (".", ".."):
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", name) or name in (".", ".."):
         raise HTTPException(400, "invalid skill name")
     return within(root(request), name, allow_root=False)
 
@@ -112,9 +114,18 @@ async def upload_skill(request: Request, file: UploadFile, overwrite: bool = Fal
         manifest = [info for info in archive.infolist() if not info.filename.startswith("__MACOSX/")]
         if sum(info.file_size for info in manifest) > 128 * 1024 * 1024 or len(manifest) > 5000:
             raise HTTPException(413, "expanded archive too large")
-        candidates = [Path(i.filename) for i in manifest if Path(i.filename).name == "SKILL.md"]
+        from deadfall.server.skill_archive import filename, read as read_member
+        try:
+            names = {id(info):filename(info) for info in manifest}
+        except (ValueError, UnicodeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        candidates = [Path(names[id(info)]) for info in manifest if Path(names[id(info)]).name == "SKILL.md"]
+        if not candidates:
+            raise HTTPException(400, "archive must contain SKILL.md")
+        shallow = min(len(path.parts) for path in candidates)
+        candidates = [path for path in candidates if len(path.parts)==shallow]
         if len(candidates) != 1:
-            raise HTTPException(400, "archive must contain exactly one SKILL.md")
+            raise HTTPException(400, "archive contains ambiguous skill roots")
         prefix = candidates[0].parent
         with tempfile.TemporaryDirectory(dir=root(request), prefix=".upload-") as temp:
             stage = Path(temp)
@@ -122,27 +133,42 @@ async def upload_skill(request: Request, file: UploadFile, overwrite: bool = Fal
             for info in manifest:
                 if stat.S_ISLNK(info.external_attr >> 16):
                     raise HTTPException(400, "symlinks are not allowed in skill archives")
-                raw = Path(info.filename)
+                raw = Path(names[id(info)])
                 if ".." in raw.parts or raw.is_absolute() or "\\" in info.filename:
                     raise HTTPException(400, "invalid archive path")
                 if prefix != Path(".") and not raw.is_relative_to(prefix):
-                    raise HTTPException(400, "archive contains files outside its skill directory")
+                    continue
                 relative = raw.relative_to(prefix).as_posix()
                 target = within(stage, relative)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
                 else:
                     target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(archive.read(info))
+                    try:
+                        target.write_bytes(read_member(archive, info))
+                    except (ValueError, RuntimeError, NotImplementedError, zipfile.BadZipFile) as exc:
+                        raise HTTPException(400, "invalid skill archive: " + str(exc)) from exc
                     files.append(relative)
-            meta, _ = _parse_frontmatter((stage / "SKILL.md").read_text())
+            try:
+                meta, _ = _parse_frontmatter((stage / "SKILL.md").read_text())
+            except (UnicodeError, yaml.YAMLError) as exc:
+                raise HTTPException(400, "SKILL.md must be valid UTF-8 with valid metadata") from exc
             name = meta.get("name") or (prefix.name if prefix != Path(".") else Path(file.filename or "skill.zip").stem)
             destination = name_path(request, name)
             if destination.exists() and not overwrite:
                 raise HTTPException(409, "skill already exists")
-            if destination.exists():
-                shutil.rmtree(destination)
-            shutil.copytree(stage, destination)
+            backup = destination.with_name(".backup-" + uuid.uuid4().hex)
+            replaced = destination.exists()
+            if replaced:
+                os.replace(destination, backup)
+            try:
+                os.replace(stage, destination)
+            except BaseException:
+                if replaced:
+                    os.replace(backup, destination)
+                raise
+            if replaced:
+                shutil.rmtree(backup)
     return {"name": name, "files": len(files)}
 
 

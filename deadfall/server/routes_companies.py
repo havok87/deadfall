@@ -1,12 +1,10 @@
 from __future__ import annotations
 
-import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 
 from deadfall.db import companies
 from deadfall.db.connection import pool
-from deadfall.db.nkey import generate_nkey
 from deadfall.db.records import insert
 from deadfall.server.auth import require_auth
 
@@ -20,18 +18,21 @@ async def list_companies():
 
 @router.post("", status_code=201)
 async def create_company(body: dict):
-    name = body.get("name", "").strip()
+    name = " ".join(body.get("name", "").split())
     if not name:
         raise HTTPException(400, "name required")
     async with pool().acquire() as conn, conn.transaction():
-        if await conn.fetchval("SELECT id FROM companies WHERE lower(name)=lower($1)", name):
+        await conn.execute("SELECT pg_advisory_xact_lock(7337741003)")
+        if await conn.fetchval(
+            "SELECT id FROM companies WHERE lower(regexp_replace(trim(name),'[[:space:]]+',' ','g'))=lower($1)", name
+        ):
             raise HTTPException(409, "company name already exists")
         row = await insert(
             "companies",
             {
                 "name": name,
                 "logo": body.get("logo", ""),
-                "nkey": (generate_nkey(name) or "company") + "-" + uuid.uuid4().hex[:8],
+                "nkey": name.lower(),
             },
             connection=conn,
         )
@@ -65,6 +66,7 @@ async def get_company(ident: int):
 @router.delete("/{ident}")
 async def delete_company(ident: int, body: dict | None = None):
     async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(7337741003)")
         if not await conn.fetchval("SELECT id FROM companies WHERE id=$1 FOR UPDATE", ident):
             raise HTTPException(404, "company not found")
         assets_deleted = 0
@@ -80,13 +82,14 @@ async def delete_company(ident: int, body: dict | None = None):
 async def add_scope(ident: int, body: dict):
     await get_company(ident)
     async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock(7337741003)")
         try:
             result = await companies.write_scope(
                 conn, ident, body.get("scope", []), body.get("reason", ""), bool(body.get("reset"))
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        await companies.reattribute(conn)
+        warning = await companies.reattribute(conn)
     return {
         "ok": True,
         **result,
@@ -94,5 +97,5 @@ async def add_scope(ident: int, body: dict):
         "skipped": result["scope_skipped"],
         "invalid": result["scope_invalid"],
         "errors": [f"Row {e['index'] + 1}: {e['error']}" for e in result["scope_errors"]],
-        "warnings": [],
+        "warnings": [warning] if warning else [],
     }

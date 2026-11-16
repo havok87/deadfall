@@ -29,6 +29,9 @@ ARG KATANA_VERSION=latest
 ARG FFUF_VERSION=latest
 ARG SQLMAP_VERSION=latest
 ARG ASTGREP_VERSION=latest
+ARG DALFOX_VERSION=3.3.0
+ARG BBOT_VERSION=3.1.0
+ARG PLAYWRIGHT_VERSION=1.65.2
 
 ENV NUCLEI_VERSION=${NUCLEI_VERSION} \
     HTTPX_VERSION=${HTTPX_VERSION} \
@@ -38,12 +41,19 @@ ENV NUCLEI_VERSION=${NUCLEI_VERSION} \
     KATANA_VERSION=${KATANA_VERSION} \
     FFUF_VERSION=${FFUF_VERSION} \
     SQLMAP_VERSION=${SQLMAP_VERSION} \
-    ASTGREP_VERSION=${ASTGREP_VERSION}
+    ASTGREP_VERSION=${ASTGREP_VERSION} \
+    DALFOX_VERSION=${DALFOX_VERSION} \
+    BBOT_VERSION=${BBOT_VERSION} \
+    PLAYWRIGHT_VERSION=${PLAYWRIGHT_VERSION} \
+    DEADFALL_TOOLS_ENV=/opt/deadfall-tools \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/deadfall-browsers
 
 COPY scripts/install-tools.sh /tmp/install-tools.sh
 RUN bash /tmp/install-tools.sh --container \
     && rm -f /tmp/install-tools.sh \
     && rm -rf /var/lib/apt/lists/*
+COPY scripts/check-tool-capabilities.py /app/scripts/check-tool-capabilities.py
 
 # Back to the unprivileged runtime user; ENTRYPOINT/EXPOSE inherited from base.
 USER deadfall
+RUN --network=none /opt/deadfall-tools/bin/python /app/scripts/check-tool-capabilities.py

@@ -64,11 +64,20 @@ async def context(request):
     return key, refs, session
 
 
-def side_profile(snapshot):
+async def side_profile(snapshot, connection=None):
     model = snapshot["model"]
-    profile = next((p for p in get_runtime().pool._profiles if p.id == model.get("profile_id")), None)
+    profile = next((p for p in get_runtime().pool._profiles if (p.id or 0) == model.get("profile_id")), None)
     if profile is None or model_info(profile)["identity"] != model.get("identity"):
         raise ValueError("the model profile was deleted or changed; run the main Agent first to refresh the context")
+    if profile.id:
+        row = await (connection or pool()).fetchrow("SELECT * FROM llm_profiles WHERE id=$1", profile.id)
+        if not row:
+            raise ValueError("the model profile was deleted; refresh the main context")
+        for key in ("model", "base_url", "thinking_type", "reasoning_effort", "streaming", "max_tokens_field", "session_header_key", "user_agent"):
+            if (row.get(key) or "" if key != "streaming" else row[key]) != getattr(profile, key, ""):
+                raise ValueError("the model profile changed; refresh the main context")
+        if row["format"] != profile.kind.value or (row["api_key"] or "") != profile.api_key:
+            raise ValueError("the model profile changed; refresh the main context")
     return profile
 
 
@@ -96,7 +105,7 @@ async def history(request: Request, limit: int = 20, before: int = 0, cursor: in
     snapshot = _object(session["snapshot"])
     reason = ""
     try:
-        side_profile(snapshot)
+        await side_profile(snapshot)
     except (ValueError, KeyError) as exc:
         reason = str(exc)
     return {
@@ -211,11 +220,15 @@ async def _respond(ident, question, snapshot, run, profile, refs, generation):
                     previous_size = size
                     await builder.progress("answering")
                     tool_use = False
+                    finished = False
                     try:
                         async for chunk in complete(**request):
                             text += chunk.delta_text
                             tool_use |= bool(chunk.tool_name or chunk.tool_use_id or chunk.tool_input_json)
+                            finished |= bool(chunk.finish_reason)
                             await progress(builder.info)
+                        if not finished:
+                            raise ValueError("model stream ended without a completion marker")
                     except Exception as exc:
                         if attempt or text or tool_use or not context_overflow(exc):
                             raise
@@ -265,6 +278,13 @@ async def ask(request: Request, body: dict):
     ):
         raise HTTPException(400, "question must be 1–4000 characters with a valid request ID")
     async with _admission, pool().acquire() as conn, conn.transaction():
+        from deadfall.sidequestion.snapshots import lock_parent
+        from deadfall.db.lifecycle import LifecycleConflict
+
+        try:
+            await lock_parent(conn, refs)
+        except LifecycleConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
         if refs.get("task_id"):
             unavailable = await conn.fetchval(
                 "SELECT id FROM task_archives WHERE task_id=$1 AND state IN "
@@ -292,7 +312,7 @@ async def ask(request: Request, body: dict):
             raise HTTPException(429, "side-question requests hit the concurrency limit, please retry later")
         snapshot = _object(session["snapshot"])
         try:
-            profile = side_profile(snapshot)
+            profile = await side_profile(snapshot, conn)
         except (KeyError, ValueError) as exc:
             raise HTTPException(409, str(exc)) from exc
         ident = uuid.uuid4().hex

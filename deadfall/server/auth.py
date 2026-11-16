@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import time
 import asyncio
 import logging
 import secrets
-from collections import defaultdict
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,20 +21,19 @@ from deadfall.server.login_limit import (
     check_limit as _progressive_check,
     record_failure as _progressive_failure,
     record_success as _progressive_success,
+    client_ip as resolved_client_ip,
+    parse_trusted_proxies,
 )
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 _ALGORITHM = "RS256"
 _TOKEN_EXPIRY_SECONDS = 86400
-_RATE_LIMIT_WINDOW = 60
-_RATE_LIMIT_MAX_ATTEMPTS = 5
-
-_failed_attempts: dict[str, list[float]] = defaultdict(list)
 
 _private_key: bytes | None = None
 _public_key: bytes | None = None
 _storage_dir: Path | None = None
+_cached_key_dir: Path | None = None
 _PASSWORD_KEY = "auth.password_hash"
 
 
@@ -64,6 +62,9 @@ class StatusResponse(BaseModel):
 
 
 def _key_dir() -> Path:
+    configured = os.getenv("DEADFALL_JWT_KEY_DIR", "").strip()
+    if configured:
+        return Path(configured).expanduser().resolve()
     return (_storage_dir or base_dir()) / "keys"
 
 
@@ -72,6 +73,7 @@ async def initialize_auth(app) -> None:
     from deadfall.db.connection import pool
 
     directory = Path(app.state.data_dir)
+    app.state.trusted_proxies = parse_trusted_proxies(os.getenv("DEADFALL_TRUSTED_PROXIES", ""))
     if directory != _storage_dir:
         _private_key = _public_key = None
         _storage_dir = directory
@@ -87,7 +89,10 @@ async def initialize_auth(app) -> None:
 
 
 def _load_or_generate_keys() -> tuple[bytes, bytes]:
-    global _private_key, _public_key
+    global _private_key, _public_key, _cached_key_dir
+    if _cached_key_dir != _key_dir():
+        _private_key = _public_key = None
+        _cached_key_dir = _key_dir()
     if _private_key and _public_key:
         return _private_key, _public_key
 
@@ -95,27 +100,74 @@ def _load_or_generate_keys() -> tuple[bytes, bytes]:
     priv_path = key_dir / "auth_private.pem"
     pub_path = key_dir / "auth_public.pem"
 
-    if priv_path.exists() and pub_path.exists():
-        _private_key = priv_path.read_bytes()
-        _public_key = pub_path.read_bytes()
+    if priv_path.exists():
+        private_bytes = priv_path.read_bytes()
+        private = serialization.load_pem_private_key(private_bytes, password=None)
+        public_bytes = private.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        if pub_path.exists():
+            public = serialization.load_pem_public_key(pub_path.read_bytes())
+            if public.public_numbers() != private.public_key().public_numbers():
+                raise ValueError("signing public and private keys do not match")
+        else:
+            _write_key(pub_path, public_bytes)
+        _private_key, _public_key = private_bytes, public_bytes
         return _private_key, _public_key
+    if pub_path.exists():
+        raise ValueError("signing private key is missing; refusing to replace an existing public key")
 
     key_dir.mkdir(parents=True, exist_ok=True)
+    legacy = (_storage_dir or base_dir()) / "keys"
+    if legacy.resolve() != key_dir.resolve() and (legacy / "auth_private.pem").exists():
+        private_bytes = (legacy / "auth_private.pem").read_bytes()
+        private = serialization.load_pem_private_key(private_bytes, password=None)
+        public_bytes = private.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        if (legacy / "auth_public.pem").exists():
+            public = serialization.load_pem_public_key((legacy / "auth_public.pem").read_bytes())
+            if public.public_numbers() != private.public_key().public_numbers():
+                raise ValueError("legacy signing keys do not match")
+        _write_key(priv_path, private_bytes)
+        _write_key(pub_path, public_bytes)
+        _private_key, _public_key = private_bytes, public_bytes
+        return _private_key, _public_key
     private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    _private_key = private.private_bytes(
+    private_bytes = private.private_bytes(
         serialization.Encoding.PEM,
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     )
-    _public_key = private.public_key().public_bytes(
+    public_bytes = private.public_key().public_bytes(
         serialization.Encoding.PEM,
         serialization.PublicFormat.SubjectPublicKeyInfo,
     )
-    priv_path.write_bytes(_private_key)
-    pub_path.write_bytes(_public_key)
-    priv_path.chmod(0o600)
+    _write_key(priv_path, private_bytes)
+    _write_key(pub_path, public_bytes)
+    _private_key, _public_key = private_bytes, public_bytes
 
     return _private_key, _public_key
+
+
+def _write_key(path: Path, content: bytes) -> None:
+    # Never truncate existing key material, including a concurrent startup's key.
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+        output.write(content)
+        output.flush()
+        os.fsync(output.fileno())
+
+
+def validate_password(password: str) -> None:
+    if len(password) < 12:
+        raise ValueError("Password must be at least 12 characters")
+    if len(password.encode("utf-8")) > 72:
+        raise ValueError("Password must be at most 72 UTF-8 bytes")
+
+
+async def reset_password(password: str) -> None:
+    validate_password(password)
+    await set_setting(_PASSWORD_KEY, await asyncio.to_thread(_hash_password, password))
 
 
 def _hash_password(password: str) -> str:
@@ -123,7 +175,10 @@ def _hash_password(password: str) -> str:
 
 
 def _verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+    try:
+        return bcrypt.checkpw(password.encode(), hashed.encode())
+    except (ValueError, UnicodeError):
+        return False
 
 
 def _create_token() -> TokenResponse:
@@ -136,14 +191,6 @@ def _create_token() -> TokenResponse:
         token=token,
         expires_at=datetime.fromtimestamp(exp, tz=timezone.utc).isoformat(),
     )
-
-
-def _check_rate_limit(client_ip: str) -> None:
-    now = time.time()
-    cutoff = now - _RATE_LIMIT_WINDOW
-    _failed_attempts[client_ip] = [t for t in _failed_attempts[client_ip] if t > cutoff]
-    if len(_failed_attempts[client_ip]) >= _RATE_LIMIT_MAX_ATTEMPTS:
-        raise HTTPException(status_code=429, detail="Too many failed attempts")
 
 
 def verify_token(token: str) -> dict[str, Any]:
@@ -176,8 +223,10 @@ async def init_password(body: InitRequest, request: Request) -> TokenResponse:
     expected = getattr(request.app.state, "setup_token", "")
     if not expected or not secrets.compare_digest(expected, body.setup_token):
         raise HTTPException(403, "Invalid setup token; see the server startup log")
-    if len(body.password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    try:
+        validate_password(body.password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     hashed = await asyncio.to_thread(_hash_password, body.password)
     claimed = await pool().fetchval(
         "INSERT INTO settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO NOTHING RETURNING key",
@@ -193,8 +242,7 @@ async def init_password(body: InitRequest, request: Request) -> TokenResponse:
 
 @router.post("/login")
 async def login(body: LoginRequest, request: Request) -> TokenResponse:
-    client_ip = request.client.host if request.client else "unknown"
-    _check_rate_limit(client_ip)
+    client_ip = resolved_client_ip(request, getattr(request.app.state, "trusted_proxies", ()))
     allowed, retry_after = _progressive_check(client_ip)
     if not allowed:
         raise HTTPException(
@@ -206,11 +254,9 @@ async def login(body: LoginRequest, request: Request) -> TokenResponse:
         raise HTTPException(status_code=403, detail="Password not initialized")
 
     if not _verify_password(body.password, stored_hash):
-        _failed_attempts[client_ip].append(time.time())
         _progressive_failure(client_ip)
         raise HTTPException(status_code=401, detail="Invalid password")
 
-    _failed_attempts.pop(client_ip, None)
     _progressive_success(client_ip)
     return _create_token()
 
@@ -222,9 +268,10 @@ async def change_password(
     stored_hash = await get_setting(_PASSWORD_KEY)
     if stored_hash is None or not _verify_password(body.old_password, stored_hash):
         raise HTTPException(status_code=401, detail="Invalid current password")
-    if len(body.new_password) < 8:
-        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
-    await set_setting(_PASSWORD_KEY, await asyncio.to_thread(_hash_password, body.new_password))
+    try:
+        await reset_password(body.new_password)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     return {"status": "ok"}
 
 

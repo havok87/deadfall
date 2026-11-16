@@ -1,142 +1,116 @@
-"""Upstream finding filters and response projections shared by list/group/export."""
+"""Shared finding filters for lists, groups, trees and exports."""
 
-from collections import defaultdict
 from deadfall.db.connection import pool
 from deadfall.db.records import decoded
+from deadfall.server.finding_asset_tree import tree
+
+FILTER_KEYS = ('task', 'task_id', 'severity', 'status', 'verification_status', 'q', 'vulnclass', 'asset_scope', 'sort')
+SEVERITY_ORDER = "CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END"
 
 
-async def rows(task="", severity="", status="", q="", vulnclass="", asset_scope="", sort="time", limit=100, offset=0):
-    args = []
-    clauses = []
-    for col, value in [("task_id", task), ("severity", severity), ("status", status), ("vulnclass", vulnclass)]:
-        if value and value != "all":
-            args.append(int(value) if col == "task_id" else value)
-            clauses.append(f"f.{col}=${len(args)}")
-    if q:
-        args.append("%" + q + "%")
-        clauses.append(f"(f.name ILIKE ${len(args)} OR f.summary ILIKE ${len(args)} OR f.vulnclass ILIKE ${len(args)})")
-    if asset_scope == "__none__":
-        clauses.append("jsonb_array_length(f.asset_ids)=0")
-    elif asset_scope:
-        if asset_scope.startswith("a:"):
-            args.append(int(asset_scope[2:]))
-            clauses.append(f"f.asset_ids @> to_jsonb(ARRAY[${len(args)}::bigint])")
-        elif asset_scope.startswith(("c:", "r:")):
-            args.append(int(asset_scope[2:]) if asset_scope.startswith("c:") else asset_scope[2:])
-            predicate = (
-                f"a.company_id=${len(args)}"
-                if asset_scope.startswith("c:")
-                else f"(a.root_domain=${len(args)} OR a.domain=${len(args)})"
-            )
-            clauses.append(f"EXISTS(SELECT 1 FROM assets a WHERE {predicate} AND f.asset_ids @> to_jsonb(ARRAY[a.id]))")
+def integer(value, *, default=0):
+    try:
+        number = int(value)
+        return number if 0 < number <= 9223372036854775807 else default
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+async def where(filters):
+    args, clauses = [], []
+
+    def add(value):
+        args.append(value)
+        return f'${len(args)}'
+
+    for column in ('severity', 'status', 'verification_status', 'vulnclass'):
+        if filters.get(column) not in (None, '', 'all'):
+            clauses.append(f'f.{column}={add(filters[column])}')
+    task_id = filters.get('task_id')
+    if task_id == '__unassigned__':
+        clauses.append('(f.task_id IS NULL OR t.id IS NULL)')
+    elif integer(task_id):
+        clauses.append(f'f.task_id={add(integer(task_id))}')
+    if integer(filters.get('task')):
+        arg = add(integer(filters['task']))
+        clauses.append(f'(f.task_id={arg} OR f.task_id IN (SELECT source_task_id FROM task_relations WHERE task_id={arg}))')
+    query = (filters.get('q') or '').strip()
+    if query:
+        query = query.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+        arg = add('%' + query + '%')
+        clauses.append('(' + ' OR '.join(f"coalesce(f.{c},'') ILIKE {arg} ESCAPE '\\'" for c in ('name','summary','vulnclass','evidence','report')) + ')')
+    scope = (filters.get('asset_scope') or '').strip()
+    if scope == '__none__':
+        clauses.append('NOT EXISTS(SELECT 1 FROM assets a WHERE f.asset_ids @> to_jsonb(ARRAY[a.id]))')
+    elif scope:
+        found, _ = await rows(**{**filters, 'asset_scope': ''}, limit=None)
+        hierarchy = await tree(found, maximum=0)
+        nodes = {n['key']: n for n in hierarchy['nodes']}
+        selected = {scope} if scope in nodes else set()
+        pending = list(selected)
+        while pending:
+            key = pending.pop()
+            for child in nodes.values():
+                if child['parent'] == key and child['key'] not in selected:
+                    selected.add(child['key'])
+                    pending.append(child['key'])
+        ids = [nodes[k]['asset_id'] for k in selected if nodes[k]['asset_id']]
+        if ids:
+            arg = add(ids)
+            clauses.append(f'EXISTS(SELECT 1 FROM unnest({arg}::bigint[]) a(id) WHERE f.asset_ids @> to_jsonb(ARRAY[a.id]))')
         else:
-            raise ValueError("invalid asset scope")
-    where = " AND ".join(clauses) or "TRUE"
-    total = await pool().fetchval(f"SELECT count(*) FROM findings f WHERE {where}", *args)
-    order = (
-        "CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,"
-        if sort == "severity"
-        else ""
-    )
-    found = await pool().fetch(
-        f"SELECT f.*,coalesce(t.name,'') AS task_name,coalesce(t.description,'') AS task_description,t.status AS task_status FROM findings f LEFT JOIN tasks t ON t.id=f.task_id WHERE {where} ORDER BY {order} f.id DESC LIMIT ${len(args) + 1} OFFSET ${len(args) + 2}",
-        *args,
-        limit,
-        offset,
-    )
-    return [decoded(r) for r in found], total
+            clauses.append('FALSE')
+    if filters.get('ids') is not None:
+        clauses.append(f"f.id=ANY({add(filters['ids'])}::bigint[])")
+    return ' AND '.join(clauses) or 'TRUE', args
+
+
+async def rows(*, limit=100, offset=0, **filters):
+    predicate, args = await where(filters)
+    base = f'FROM findings f LEFT JOIN tasks t ON t.id=f.task_id WHERE {predicate}'
+    total = await pool().fetchval('SELECT count(*) ' + base, *args)
+    if offset > total:
+        return [], total
+    order = f'{SEVERITY_ORDER} DESC,' if filters.get('sort') == 'severity' else ''
+    query = "SELECT f.*,coalesce(t.name,'') AS task_name,coalesce(t.description,'') AS task_description,t.status AS task_status " + base
+    query += f' ORDER BY {order} f.created_at DESC,f.id DESC'
+    if limit is not None:
+        query += f' LIMIT ${len(args)+1} OFFSET ${len(args)+2}'
+        args += [max(1, limit), offset]
+    return [decoded(r) for r in await pool().fetch(query, *args)], total
+
+
+async def grouped(filters, page, size):
+    predicate, args = await where(filters)
+    base = f'FROM findings f LEFT JOIN tasks t ON t.id=f.task_id WHERE {predicate} GROUP BY t.id,t.name,t.description,t.status'
+    totals = await pool().fetchrow(f'SELECT count(*) AS groups,coalesce(sum(n),0)::bigint AS findings FROM (SELECT count(*) AS n {base}) counts', *args)
+    if (page-1)*size >= totals['groups']:
+        return [], totals['groups'], totals['findings']
+    order = f'MAX({SEVERITY_ORDER}) DESC,' if filters.get('sort') == 'severity' else ''
+    counts = ','.join(f"count(*) FILTER(WHERE f.severity='{s}') AS {s}" for s in ('critical','high','medium','low'))
+    query = f"SELECT t.id AS task_id,coalesce(t.name,'') AS task_name,coalesce(t.description,'') AS task_description,coalesce(t.status,'') AS task_status,count(*) AS count,{counts},max(f.created_at) AS last_found_at {base} ORDER BY {order} max(f.created_at) DESC,t.id DESC NULLS LAST LIMIT ${len(args)+1} OFFSET ${len(args)+2}"
+    result = [dict(r) for r in await pool().fetch(query, *args, size, (page-1)*size)]
+    for r in result:
+        r['task_id'] = str(r['task_id']) if r['task_id'] else None
+    return result, totals['groups'], totals['findings']
 
 
 async def dto(row, detail=False):
-    result = {
-        **row,
-        "id": str(row["id"]),
-        "finding_id": str(row["id"]),
-        "task_id": str(row["task_id"]) if row["task_id"] else "",
-        "ts": row["created_at"].isoformat(),
-    }
-    assets = await pool().fetch(
-        "SELECT id,type,coalesce(url,domain,ip,app_name,'') AS label FROM assets WHERE id=ANY($1::bigint[])",
-        [int(i) for i in row.get("asset_ids", [])],
-    )
-    result["assets"] = [dict(a) for a in assets]
-    result["traffic_count"] = await pool().fetchval(
-        "SELECT count(*) FROM finding_traffic_bindings WHERE finding_id=$1", row["id"]
-    )
-    result["report_stale"] = row["report_evidence_version"] < row["evidence_version"]
+    result = {**row, 'id': str(row['id']), 'finding_id': str(row['id']),
+              'task_id': str(row['task_id']) if row['task_id'] else '', 'ts': row['created_at'].isoformat()}
+    assets = await pool().fetch("SELECT id,type,coalesce(nullif(url,''),nullif(domain,''),nullif(ip,''),app_name,'') AS label FROM assets WHERE id=ANY($1::bigint[]) ORDER BY id", [int(i) for i in row.get('asset_ids', [])])
+    result['assets'] = [dict(a) for a in assets]
+    result['traffic_count'] = await pool().fetchval('SELECT count(*) FROM finding_traffic_bindings WHERE finding_id=$1', row['id'])
+    result['report_stale'] = row['report_evidence_version'] < row['evidence_version']
     if not detail:
-        result.pop("report", None)
+        result.pop('report', None)
     return result
 
 
 def filters(request):
-    q = request.query_params
-    return {key: q.get(key, "") for key in ("task", "severity", "status", "q", "vulnclass", "asset_scope", "sort")}
+    return {key: request.query_params.get(key, '') for key in FILTER_KEYS}
 
 
 def page(request):
     q = request.query_params
-    return max(1, int(q.get("page", 1))), min(1000, max(1, int(q.get("limit", 50))))
-
-
-async def tree(found):
-    ids = {int(i) for f in found for i in f["asset_ids"]}
-    assets = {
-        a["id"]: decoded(a) for a in await pool().fetch("SELECT * FROM assets WHERE id=ANY($1::bigint[])", list(ids))
-    }
-    companies = {c["id"]: dict(c) for c in await pool().fetch("SELECT id,name FROM companies")}
-    nodes = {}
-    members = defaultdict(dict)
-
-    def add(key, kind, label, parent=None, asset_id=None, company_id=None):
-        nodes.setdefault(
-            key,
-            {
-                "key": key,
-                "kind": kind,
-                "label": label,
-                "parent": parent,
-                "asset_id": asset_id,
-                "company_id": company_id,
-                "self": 0,
-            },
-        )
-        return key
-
-    for f in found:
-        linked = [assets[i] for i in [int(v) for v in f["asset_ids"]] if i in assets]
-        if not linked:
-            key = add("__none__", "none", "Unassigned")
-            members[key][f["id"]] = f
-            nodes[key]["self"] += 1
-        for asset in linked:
-            parent = None
-            ancestors = []
-            if asset["company_id"] in companies:
-                parent = add(
-                    "c:" + str(asset["company_id"]),
-                    "company",
-                    companies[asset["company_id"]]["name"],
-                    company_id=asset["company_id"],
-                )
-                ancestors.append(parent)
-            root = asset.get("root_domain") or (asset.get("domain") if asset["type"] == "root_domain" else None)
-            if root and asset["type"] != "root_domain":
-                parent = add("r:" + root, "root_domain", root, parent)
-                ancestors.append(parent)
-            key = add(
-                "a:" + str(asset["id"]),
-                asset["type"],
-                asset.get("url") or asset.get("domain") or asset.get("ip") or asset.get("app_name") or str(asset["id"]),
-                parent,
-                asset_id=asset["id"],
-            )
-            nodes[key]["self"] += 1
-            for key in [key, *ancestors]:
-                members[key][f["id"]] = f
-    for key, node in nodes.items():
-        fs = list(members[key].values())
-        node["total"] = len(fs)
-        node.update({s: sum(f["severity"] == s for f in fs) for s in ("critical", "high", "medium", "low")})
-        node["last_found_at"] = max((f["created_at"].isoformat() for f in fs), default="")
-    return {"nodes": list(nodes.values()), "finding_total": len(found), "truncated": False}
+    return integer(q.get('page'), default=1), min(1000, integer(q.get('limit', q.get('page_size')), default=50))

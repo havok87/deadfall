@@ -122,3 +122,24 @@ async def get_agent_visibility(agent_id: int) -> dict[str, Any]:
         "mcp_tools": [r["mcp_tool_name"] for r in mcp_rows if r["mcp_tool_name"]],
         "skills": [r["skill_name"] for r in skill_rows],
     }
+
+
+def model_chain_state(task, entries):
+    """Describe the explicit chain from one consistent caller-provided snapshot."""
+    active = task.get("active_llm_profile_id")
+    selected = next((row for row in entries if row["profile_id"] == active and row.get("status", "ready") == "ready"), None)
+    exhausted = sorted((row for row in entries if row.get("exhausted_at")), key=lambda row: row["exhausted_at"], reverse=True)
+    return {"state": "default" if not entries else "ready" if selected else "chain_exhausted",
+            "active_profile_id": active if selected else None,
+            "revision": task.get("llm_chain_revision", 0),
+            "failover_reason": exhausted[0].get("last_error", "") if exhausted else ""}
+
+
+async def task_chain_snapshot(task_id, connection=None):
+    db = connection or pool()
+    row = await db.fetchrow("SELECT t.*,coalesce((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.position) FROM task_llm_profiles x WHERE x.task_id=t.id),'[]'::jsonb) AS chain_entries FROM tasks t WHERE t.id=$1", task_id)
+    if not row:
+        return None, []
+    import json
+    entries = row["chain_entries"]
+    return dict(row), json.loads(entries) if isinstance(entries,str) else entries

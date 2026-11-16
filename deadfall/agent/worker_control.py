@@ -14,8 +14,10 @@ def register(intent_id, session):
 
 def unregister(intent_id):
     key = str(intent_id)
-    _sessions.pop(key, None)
-    _tasks.pop(key, None)
+    # A stale worker must not remove its successor's live cancellation handle.
+    if _tasks.get(key) is asyncio.current_task():
+        _sessions.pop(key, None)
+        _tasks.pop(key, None)
 
 
 def interrupt(intent_id):

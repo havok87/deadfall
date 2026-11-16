@@ -28,9 +28,14 @@ target AS (
       OR lower(regexp_replace(coalesce(a.app_icp,''),'[[:space:]]+','','g'))=ts.value
     )))
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ts.source <> 'auto' OR EXISTS (
+    SELECT 1 FROM task_scope declared WHERE declared.task_id=ts.task_id AND declared.source<>'auto'
+      AND ((declared.kind IN ('root_domain','subdomain') AND ts.domain IS NOT NULL
+            AND (ts.domain=declared.domain OR right(ts.domain,length(declared.domain)+1)='.'||declared.domain))
+           OR (declared.kind IN ('ip','cidr') AND ts.net IS NOT NULL AND ts.net <<= declared.net)))
   UNION
   SELECT ea.asset_id FROM exploration_anchors ea
-  JOIN exploration_nodes n ON n.id=ea.node_id
+  JOIN exploration_nodes n ON n.id=ea.node_id AND n.kind='fact'
   JOIN context_tasks ctx ON ctx.exploration_id=n.exploration_id
 ),
 tested AS (

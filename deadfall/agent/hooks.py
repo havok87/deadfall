@@ -93,11 +93,30 @@ class HookRegistry:
             is_error=is_error,
         )
         for func in self._by_type.get(EventType.POST_TOOL_USE, []):
-            func(event)
+            result = func(event)
+            if inspect.isawaitable(result):
+                import asyncio
+                try:
+                    asyncio.get_running_loop().create_task(result)
+                except RuntimeError:
+                    asyncio.run(result)
         if is_error:
             event.type = EventType.POST_TOOL_USE_FAILURE
             for func in self._by_type.get(EventType.POST_TOOL_USE_FAILURE, []):
                 func(event)
+
+    async def post_tool_use_async(self, name, input_dict, result_dict, is_error):
+        event = HookEvent(type=EventType.POST_TOOL_USE, tool_name=name, input=input_dict,
+                          result=result_dict, is_error=is_error)
+        kinds = [EventType.POST_TOOL_USE]
+        if is_error:
+            kinds.append(EventType.POST_TOOL_USE_FAILURE)
+        for kind in kinds:
+            event.type = kind
+            for func in self._by_type.get(kind, []):
+                result = func(event)
+                if inspect.isawaitable(result):
+                    await result
 
     def stop(self, messages: list[Any]) -> tuple[bool, list[str], str]:
         event = HookEvent(type=EventType.STOP, messages=messages)

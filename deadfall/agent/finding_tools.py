@@ -19,32 +19,32 @@ async def bound_retest():
 
 async def context(params):
     retest = await bound_retest()
-    constraints = []
-    ctx = current.get()
-    if ctx.exploration_id:
-        constraints = [
-            dict(r)
-            for r in await pool().fetch(
-                "SELECT kind,text FROM task_constraints WHERE exploration_id=$1", ctx.exploration_id
-            )
-        ]
+    snapshot = retest.get("snapshot") or {}
+    constraints = snapshot.get("constraints", [])
     return json.dumps({"retest": retest, "current_constraints": constraints}, default=str)
 
 
 async def verdict(params):
     retest = await bound_retest()
+    summary, evidence = params.get("summary"), params.get("evidence")
+    if not isinstance(summary, str) or not isinstance(evidence, str):
+        raise ValueError("summary and actual retest evidence are required")
+    summary, evidence = summary.strip(), evidence.strip()
     if (
         params.get("verdict") not in ("reproduced", "fixed", "inconclusive")
-        or not params.get("summary")
-        or not params.get("evidence")
+        or not summary
+        or not evidence
     ):
         raise ValueError("verdict, summary and actual retest evidence are required")
+    if len(summary.encode()) > 16000 or len(evidence.encode()) > 128000:
+        raise ValueError("retest conclusion exceeds summary 16KB or evidence 128KB")
     status = await pool().execute(
-        "UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4 WHERE id=$1 AND status='running' AND verdict=''",
+        "UPDATE finding_retests SET verdict=$2,summary=$3,evidence=$4 WHERE id=$1 AND status='running' "
+        "AND (verdict='' OR (verdict=$2 AND summary=$3 AND evidence=$4))",
         retest["id"],
         params["verdict"],
-        params["summary"],
-        params["evidence"],
+        summary,
+        evidence,
     )
     if status == "UPDATE 0":
         raise ValueError("this retest already has a conclusion or is no longer running")
@@ -133,11 +133,13 @@ async def finish(conversation_id, status, error=""):
             )
         if status == "completed" and row["verdict"] == "fixed":
             finding = await conn.fetchrow(
-                "UPDATE findings SET status='fixed' WHERE id=$1 RETURNING *", row["finding_id"]
+                "UPDATE findings SET status='fixed',verification_status='verified',verification_note=$2 WHERE id=$1 RETURNING *",
+                row["finding_id"], f"retest #{row['id']}: fixed — {row['summary'][:500]}",
             )
             from deadfall.db.records import insert
 
-            await insert(
+            if finding:
+                await insert(
                 "notification_events",
                 {"kind": "finding_status_changed", "finding_id": finding["id"], "snapshot": decoded(finding)},
                 connection=conn,

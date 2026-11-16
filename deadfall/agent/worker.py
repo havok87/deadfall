@@ -52,10 +52,28 @@ class WorkerAgent:
         result = IntentResult(intent_id=intent["id"])
         start = time.monotonic()
 
+        if context_messages is None and str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
+            import json
+            from deadfall.db.connection import pool
+            previous = await pool().fetchval(
+                "SELECT detail FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind='transcript' ORDER BY id DESC LIMIT 1",
+                int(self.exploration_id), int(intent["id"]),
+            )
+            if previous:
+                try:
+                    restored = json.loads(previous)
+                    if isinstance(restored, list) and all(isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") for m in restored):
+                        context_messages = restored
+                except (TypeError, ValueError):
+                    log.warning("Ignoring malformed worker transcript for intent %s", intent["id"])
+        mandate = (
+            f"\n\nCurrent intent mandate (retain throughout this run): {intent.get('description', intent['id'])}\n"
+            f"Goal: {intent.get('goal', 'unspecified')}\nScope: {intent.get('scope', 'unspecified')}"
+        )
         session = AgentSession(
             pool=self.pool,
             registry=self.registry,
-            system_prompt=system_prompt,
+            system_prompt=system_prompt + mandate,
             messages=list(context_messages or []),
             max_turns=self.max_turns,
             hooks=self.hooks,
@@ -95,7 +113,8 @@ class WorkerAgent:
         for message in intent.get("messages", []):
             session.pending_messages.append(message)
         try:
-            from deadfall.agent.run_context import scope
+            from deadfall.agent.run_context import scope, current
+            from pathlib import Path
 
             context = {
                 "intent_id": int(intent["id"]) if str(intent["id"]).isdigit() else None,
@@ -103,6 +122,15 @@ class WorkerAgent:
                 "session_id": f"intent:{intent['id']}",
                 "budget_meter": self.budget_meter,
             }
+            inherited = current.get()
+            if inherited and inherited.work_dir:
+                # The persistent per-intent directory is shared by that intent's resumes only.
+                root = Path(inherited.work_dir)
+                if "intents" in root.parts:
+                    root = Path(*root.parts[:root.parts.index("intents")])
+                work = root / "intents" / str(intent["id"])
+                work.mkdir(parents=True, exist_ok=True)
+                context["work_dir"] = str(work)
             if self.skill_runtime:
                 context.update(task_id=self.skill_runtime.task_id, exploration_id=self.skill_runtime.exploration_id)
             with scope(**context):
@@ -118,7 +146,7 @@ class WorkerAgent:
                 from deadfall.agent.untrusted import system_tail
 
                 session.system_prompt = system_tail(session.system_prompt, "worker")
-                final_text = await session.run(user_msg)
+                final_text = await session.run("" if context_messages else user_msg)
             result.final_text = final_text
             result.stop_reason = session.stop_reason
             result.timed_out = session.stop_reason == "timeout"
@@ -127,37 +155,39 @@ class WorkerAgent:
             result.timed_out = True
             log.warning("worker timed out on intent %s", intent["id"])
         finally:
-            if self.budget_meter:
-                self.budget_meter.finish()
-            if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
-                import json
+            try:
+                if self.budget_meter:
+                    self.budget_meter.finish()
+                if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
+                    import json
 
-                from deadfall.db.records import insert
+                    from deadfall.db.records import insert
 
-                await insert(
-                    "activity",
-                    {
-                        "exploration_id": int(self.exploration_id),
-                        "node_id": int(intent["id"]),
-                        "worker": "worker",
-                        "kind": "transcript",
-                        "detail": json.dumps(session.messages, default=str),
-                    },
-                )
-                if result.final_text:
                     await insert(
                         "activity",
                         {
                             "exploration_id": int(self.exploration_id),
                             "node_id": int(intent["id"]),
                             "worker": "worker",
-                            "kind": "result",
-                            "summary": result.final_text.split("\n")[0][:200],
-                            "detail": result.final_text,
-                            "is_error": result.timed_out,
+                            "kind": "transcript",
+                            "detail": json.dumps(session.messages, default=str),
                         },
                     )
-            unregister(intent["id"])
+                    if result.final_text:
+                        await insert(
+                            "activity",
+                            {
+                                "exploration_id": int(self.exploration_id),
+                                "node_id": int(intent["id"]),
+                                "worker": "worker",
+                                "kind": "result",
+                                "summary": result.final_text.split("\n")[0][:200],
+                                "detail": result.final_text,
+                                "is_error": result.timed_out,
+                            },
+                        )
+            finally:
+                unregister(intent["id"])
 
         result.facts = _extract_from_messages(session.messages, "record_fact")
         result.assets = _extract_from_messages(session.messages, "insert_asset")

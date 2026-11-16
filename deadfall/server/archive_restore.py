@@ -33,6 +33,8 @@ async def restore_stub(conn, table, row, overrides):
 
 
 async def natural_asset_id(conn, row):
+    from deadfall.db.asset_normalize import url_keys
+
     kind = row["type"]
     if kind == "root_domain":
         where, args = "type='root_domain' AND domain=$1", [row.get("domain")]
@@ -46,21 +48,25 @@ async def natural_asset_id(conn, row):
         else:
             where, args = "type='app' AND bundle_id IS NULL AND app_name=$1", [row.get("app_name")]
     elif kind == "service" and row.get("service_type") == "http":
-        where, args = "type='service' AND service_type='http' AND url=$1", [row.get("url")]
+        where, args = "type='service' AND service_type='http' AND url=ANY($1::text[])", [url_keys(row["url"])]
     elif kind == "service":
         where = "type='service' AND service_type='other' AND coalesce(domain,'')=$1 AND coalesce(ip,'')=$2 AND port=$3 AND service_name=$4"
         args = [row.get("domain") or "", row.get("ip") or "", row.get("port"), row.get("service_name")]
     elif kind == "endpoint":
-        where, args = "type='endpoint' AND url=$1 AND method=$2", [row.get("url"), row.get("method")]
+        where, args = "type='endpoint' AND url=ANY($1::text[]) AND method=$2", [url_keys(row["url"]), row.get("method")]
     else:
         raise ValueError(f"unsupported archived asset type: {kind}")
-    return await conn.fetchval("SELECT id FROM assets WHERE " + where, *args)
+    return await conn.fetchval("SELECT id FROM assets WHERE " + where + " ORDER BY id LIMIT 1", *args)
 
 
 async def restore_assets(conn, rows, task_id, warnings):
     mapping = {}
     for original in rows:
         row = dict(original)
+        if row["type"] in ("endpoint", "service") and row.get("url"):
+            from deadfall.db.asset_normalize import normalize_url
+
+            row["url"] = normalize_url(row["url"])
         old_id = int(row["id"])
         if old_id <= 0:
             raise ValueError("invalid archived asset ID")
@@ -74,8 +80,20 @@ async def restore_assets(conn, rows, task_id, warnings):
                 candidate = await conn.fetchval("SELECT nextval(pg_get_serial_sequence('assets','id'))")
             row["id"] = candidate
             row["task_ids"] = list(dict.fromkeys([*(row.get("task_ids") or []), task_id]))
-            await insert_row(conn, "assets", row)
-            current = candidate
+            await insert_row(conn, "assets", row, shared=True)
+            # Natural-key insert races are resolved by the winning row. Do not
+            # abort the entire restore or assume our proposed numeric ID won.
+            current = await natural_asset_id(conn, row)
+            if current is None:
+                row["id"] = await conn.fetchval("SELECT nextval(pg_get_serial_sequence('assets','id'))")
+                await insert_row(conn, "assets", row, shared=True)
+                current = await natural_asset_id(conn, row)
+            if current is None:
+                raise ValueError("archived asset identity could not be restored")
+            await conn.execute(
+                "UPDATE assets SET task_ids=ARRAY(SELECT DISTINCT unnest(task_ids||ARRAY[$2::bigint])) WHERE id=$1",
+                current, task_id,
+            )
             if current != old_id:
                 warnings.append(f"asset {old_id} ID was occupied; restored as {current}")
         else:

@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from deadfall.db.connection import pool
+from deadfall.db.sanitize import text, json_text
 
 log = logging.getLogger("deadfall.llmrec")
 
@@ -36,14 +37,14 @@ async def record_usage(
         "RETURNING id",
         exploration_id,
         node_id,
-        worker,
-        kind,
-        tool,
-        tool_use_id,
+        text(worker),
+        text(kind),
+        text(tool),
+        text(tool_use_id),
         is_error,
-        summary,
-        detail,
-        __import__("json").dumps(metadata or {}),
+        text(summary),
+        text(detail),
+        json_text(metadata or {}),
         input_tokens,
         output_tokens,
         cache_read_tokens,
@@ -75,13 +76,13 @@ async def record_conversation_activity(
         "summary, detail, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id",
         conversation_id,
-        worker,
-        kind,
-        tool,
-        tool_use_id,
+        text(worker),
+        text(kind),
+        text(tool),
+        text(tool_use_id),
         is_error,
-        summary,
-        detail,
+        text(summary),
+        text(detail),
         input_tokens,
         output_tokens,
         cache_read_tokens,

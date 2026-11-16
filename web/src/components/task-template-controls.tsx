@@ -142,7 +142,7 @@ function TaskTemplateManager({
 
   async function save() {
     const input = {
-      name: draft.name.trim(),
+      name: draft.name.trim().replace(/\s+/g, " "),
       description: draft.description.trim(),
       goal: draft.goal.trim(),
       category_id: draft.categoryID,

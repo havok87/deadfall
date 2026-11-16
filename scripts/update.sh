@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-git pull
-uv sync
-echo "DEADFALL updated."
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec python3 "$ROOT/scripts/manage.py" update "$@"

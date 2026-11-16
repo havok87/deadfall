@@ -83,9 +83,13 @@ async def ensure_defaults() -> None:
         from deadfall.agent.tools import build_default_registry
         from deadfall.agent.domain_tools import DEFAULT_BINDINGS
         from deadfall.agent.orchestration_tools import build_tools, DEFAULT_BINDINGS as ORCHESTRATION_BINDINGS
+        from deadfall.agent.platform_tools import build_tools as platform_tools, DEFAULT_BINDINGS as PLATFORM_BINDINGS
+        from deadfall.agent.finding_tools import tools as finding_tools
 
-        bindings = {**DEFAULT_BINDINGS, **ORCHESTRATION_BINDINGS}
-        for tool in [*build_default_registry(exploration_id="0").all(), *build_tools()]:
+        bindings = {**DEFAULT_BINDINGS, **ORCHESTRATION_BINDINGS, **PLATFORM_BINDINGS,
+                    "get_finding_retest_context": ["retester"], "record_finding_retest_result": ["retester"]}
+        retest_tools = [t for t in finding_tools() if t.name != "update_finding_report"]
+        for tool in [*build_default_registry(exploration_id="0").all(), *build_tools(), *platform_tools(), *retest_tools]:
             agents = list(bindings.get(tool.name, prompts))
             if "mainagent" in agents and "main" not in agents:
                 agents.append("main")
@@ -95,6 +99,11 @@ async def ensure_defaults() -> None:
                 tool.description,
                 json.dumps(tool.input_schema),
                 json.dumps(agents),
+            )
+            await db.execute(
+                "UPDATE tools SET schema=jsonb_set(schema,'{required}',$2::jsonb) "
+                "WHERE key=$1 AND system AND schema->'required'='[\"\"]'::jsonb",
+                tool.name, json.dumps(tool.input_schema.get("required", [])),
             )
             if upgrade_schemas:
                 existing = await db.fetchval("SELECT schema FROM tools WHERE key=$1 AND system", tool.name)

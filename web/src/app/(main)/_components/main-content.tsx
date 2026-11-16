@@ -4,10 +4,13 @@ import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
+import { X } from "lucide-react";
+
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
+import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
@@ -30,24 +33,61 @@ function isFullBleed(pathname: string) {
   return normalized.startsWith("/function/tasks/");
 }
 
+const UPDATE_DISMISSED_KEY = "deadfall-update-dismissed";
+
 export function MainContent({ children }: { children: ReactNode }) {
   const currentUser = useCurrentUser();
   const pathname = usePathname();
   const [version, setVersion] = useState("");
+  // Only set when the backend has the opt-in update check on (DEADFALL_UPDATE_CHECK) and found a newer release.
+  const [latest, setLatest] = useState("");
+  const [releaseURL, setReleaseURL] = useState("");
 
   useEffect(() => {
     api
       .health()
-      .then((h) => setVersion((h.version ?? "").replace(/^v(?=\d)/, "")))
+      .then((h) => {
+        setVersion((h.version ?? "").replace(/^v(?=\d)/, ""));
+        const l = h.latest_version ?? "";
+        const url = h.release_url ?? "";
+        const valid = /^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/releases\/tag\/v?\d+\.\d+\.\d+$/.test(url) && !url.toLowerCase().includes("/baarai/artex/");
+        setReleaseURL(valid ? url : "");
+        setLatest(l && valid && getLocalStorageValue(UPDATE_DISMISSED_KEY) !== l ? l : "");
+      })
       .catch(() => setVersion(""));
   }, []);
 
+  const updateBanner = latest ? (
+    <div className="flex shrink-0 items-center justify-center gap-2 border-b bg-muted/50 px-4 py-1 text-xs">
+      <a href={releaseURL} target="_blank" rel="noreferrer" className="underline-offset-2 hover:underline">
+        DEADFALL {latest} is available. See the release notes.
+      </a>
+      <button
+        type="button"
+        aria-label="Dismiss update notice"
+        className="text-muted-foreground hover:text-foreground"
+        onClick={() => {
+          setLocalStorageValue(UPDATE_DISMISSED_KEY, latest);
+          setLatest("");
+        }}
+      >
+        <X className="size-3.5" />
+      </button>
+    </div>
+  ) : null;
+
   if (isFullBleed(pathname)) {
-    return <>{children}</>;
+    return (
+      <>
+        {updateBanner}
+        {children}
+      </>
+    );
   }
 
   return (
     <>
+      {updateBanner}
       <header
         className={cn(
           "flex h-12 shrink-0 items-center gap-2 border-b transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12",

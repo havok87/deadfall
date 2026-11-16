@@ -296,12 +296,8 @@ async def list_task_credentials(
 
 
 async def create_task_credential(*, task_id, domain="", username="", password="", source="manual", note=""):
-    from deadfall.db.records import insert
-
-    return await insert(
-        "task_credentials",
-        dict(task_id=task_id, domain=domain, username=username, password=password, source=source, note=note),
-    )
+    from deadfall.db.task_credentials import upsert
+    return await upsert(task_id, dict(domain=domain, username=username, password=password, note=note), source=source)
 
 
 async def update_task_credential(credential_id, **fields):
@@ -337,12 +333,8 @@ async def list_task_categories(
 
 
 async def create_task_category(*, name: str, nkey: str = "") -> dict:
-    row = await pool().fetchrow(
-        "INSERT INTO task_categories (name, nkey, created_at, updated_at) VALUES ($1, $2, now(), now()) RETURNING *",
-        name,
-        nkey,
-    )
-    return dict(row)
+    from deadfall.db.task_validation import save_named
+    return await save_named("task_categories", {"name": name})
 
 
 async def delete_task_category(category_id: int) -> bool:
@@ -360,7 +352,7 @@ async def get_task_template(template_id: int) -> dict | None:
 
 async def list_task_templates(*, limit: int = 50, offset: int = 0) -> list[dict]:
     rows = await pool().fetch(
-        "SELECT * FROM task_templates ORDER BY id LIMIT $1 OFFSET $2",
+        "SELECT * FROM task_templates ORDER BY updated_at DESC,id DESC LIMIT $1 OFFSET $2",
         limit,
         offset,
     )
@@ -368,18 +360,13 @@ async def list_task_templates(*, limit: int = 50, offset: int = 0) -> list[dict]
 
 
 async def create_task_template(*, name, description="", goal="", nkey="", **fields):
-    from uuid import uuid4
-    from deadfall.db.records import insert
-
-    return await insert(
-        "task_templates", dict(name=name, nkey=nkey or uuid4().hex, description=description, goal=goal, **fields)
-    )
+    from deadfall.db.task_validation import save_named
+    return await save_named("task_templates", dict(name=name,description=description,goal=goal,**fields))
 
 
 async def update_task_template(template_id, **fields):
-    from deadfall.db.records import update
-
-    return await update("task_templates", template_id, fields)
+    from deadfall.db.task_validation import save_named
+    return await save_named("task_templates", fields, ident=template_id)
 
 
 async def delete_task_template(template_id: int) -> bool:

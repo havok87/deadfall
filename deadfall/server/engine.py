@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Optional
 
 import time
+import uuid
 
 from deadfall.agent.assembly import assemble_agent
 from deadfall.agent.goals import advance_round, check_all_goals_met, evaluate_goals
@@ -43,9 +44,17 @@ class RunningTask:
     handle: Optional[asyncio.Task[None]] = field(default=None, repr=False)
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     pause_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    wake_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    run_token: str = field(default_factory=lambda: uuid.uuid4().hex)
+    started_monotonic: float | None = field(default=None, repr=False)
+    duration_before_run: float = 0.0
 
     def __post_init__(self) -> None:
         self.pause_event.set()
+
+    def elapsed_duration(self) -> float:
+        elapsed = max(0.0, time.monotonic() - self.started_monotonic) if self.started_monotonic is not None else 0.0
+        return self.duration_before_run + elapsed
 
 
 class TaskEngine:
@@ -59,6 +68,7 @@ class TaskEngine:
         self._tasks: dict[int, RunningTask] = {}
         self._queue: asyncio.Queue[RunningTask] = asyncio.Queue()
         self._capacity = asyncio.Condition()
+        self._admission_lock = asyncio.Lock()
         self._slots = 0
         self._max_concurrent = max_concurrent
         self._dispatcher_handle: Optional[asyncio.Task[None]] = None
@@ -118,35 +128,82 @@ class TaskEngine:
         await shutdown()
         log.info("task engine shut down")
 
-    async def start_task(self, task_id: int, timeout_seconds: Optional[int] = None) -> None:
+    async def start_task(self, task_id: int, timeout_seconds: Optional[int] = None, *, mutation=None):
+        # Finish the short admission transaction and publish its runtime entry even
+        # if the caller disconnects while PostgreSQL is committing.
+        return await asyncio.shield(self._admit(task_id, timeout_seconds, mutation))
+
+    async def _admit(self, task_id, timeout_seconds=None, mutation=None):
+        from deadfall.db.lifecycle import lock_task
+
         if self._dispatcher_handle is None or self._dispatcher_handle.done():
             raise RuntimeError("task engine is not running")
-        if not self._pool:
-            raise RuntimeError("no LLM pool configured")
-        await self._pool.candidates(task_id=task_id, rotate=False)
-        if task_id in self._tasks and self._tasks[task_id].state in (TaskState.PENDING, TaskState.RUNNING):
-            raise ValueError(f"task {task_id} already tracked")
-        if timeout_seconds is not None:
-            await db_pool().execute("UPDATE tasks SET timeout_seconds=$1 WHERE id=$2", timeout_seconds, task_id)
-        rt = RunningTask(task_id=task_id)
-        prior = await db_pool().fetchval("SELECT status FROM tasks WHERE id=$1", task_id)
-        if prior in ("done", "timeout", "failed"):
-            self._budgets.pop(task_id, None)
-        self._tasks[task_id] = rt
-        await db_pool().execute(
-            "UPDATE exploration_nodes SET state='open' WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1) AND kind='intent' AND state='running'",
-            task_id,
+        async with self._admission_lock:
+            async with db_pool().acquire() as conn, conn.transaction():
+                task = await lock_task(conn, task_id)
+                prior = self._tasks.get(task_id)
+                active = prior and prior.state in (TaskState.PENDING, TaskState.RUNNING) and not prior.cancel_event.is_set()
+                result = await mutation(conn, task) if mutation else None
+                if active:
+                    prior.wake_event.set()
+                    return {"queued": task["queued"], "status": task["status"], "mutation": result}
+                rt = RunningTask(task_id=task_id)
+                await conn.execute(
+                    "UPDATE tasks SET queued=true,queued_at=coalesce(queued_at,now()),paused=false,run_token=$2,"
+                    "first_run_at=CASE WHEN status='timeout' THEN NULL ELSE first_run_at END,"
+                    "deadline_at=CASE WHEN status='timeout' THEN NULL ELSE deadline_at END,"
+                    "timeout_seconds=coalesce($3,timeout_seconds),status='created',terminal_reason=NULL,completed_at=NULL WHERE id=$1",
+                    task_id, rt.run_token, timeout_seconds)
+            if task["status"] in ("done", "timeout", "failed"):
+                self._budgets.pop(task_id, None)
+            self._tasks[task_id] = rt
+            self._queue.put_nowait(rt)
+            return {"queued": True, "status": "created", "mutation": result}
+
+    def wake(self, task_id):
+        if rt := self._tasks.get(task_id):
+            rt.wake_event.set()
+
+    async def _idle(self, rt, seconds=30):
+        try:
+            await asyncio.wait_for(rt.wake_event.wait(), max(0.001, seconds))
+        except asyncio.TimeoutError:
+            pass
+        finally:
+            rt.wake_event.clear()
+
+    async def _save_runtime_before_fencing(self, conn, task_id):
+        rt = self._tasks.get(task_id)
+        if rt is None or rt.started_monotonic is None:
+            return
+        # Called under the task row lock, before changing status/run_token.
+        # A repeated pause, a completed run or a successor cannot be charged.
+        await conn.execute(
+            "UPDATE tasks SET duration_seconds=GREATEST(duration_seconds,$2) "
+            "WHERE id=$1 AND run_token=$3 AND status='running' AND NOT paused",
+            task_id, rt.elapsed_duration(), rt.run_token,
         )
-        await db_pool().execute(
-            "UPDATE tasks SET queued=true,queued_at=now(),paused=false,"
-            "first_run_at=CASE WHEN status='timeout' THEN NULL ELSE first_run_at END,"
-            "deadline_at=CASE WHEN status='timeout' THEN NULL ELSE deadline_at END,"
-            "status='created',terminal_reason=NULL,completed_at=NULL WHERE id=$1", task_id
-        )
-        await self._queue.put(rt)
-        log.info("task %d queued", task_id)
 
     async def stop_task(self, task_id: int) -> None:
+        # The cancellation finalizer is fenced by run_token. Persist the stop
+        # before invalidating that token so restart cannot recover it as running.
+        async with self._admission_lock:
+            async with db_pool().acquire() as conn, conn.transaction():
+                task = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
+                if task:
+                    await self._save_runtime_before_fencing(conn, task_id)
+                    await conn.execute(
+                        "UPDATE tasks SET run_token='',queued=false,queued_at=NULL,"
+                        "status=CASE WHEN deleted_at IS NULL AND deleting_at IS NULL AND archived_at IS NULL "
+                        "AND status IN ('created','running','paused') THEN 'paused' ELSE status END,"
+                        "paused=CASE WHEN deleted_at IS NULL AND deleting_at IS NULL AND archived_at IS NULL "
+                        "AND status IN ('created','running','paused') THEN true ELSE paused END,"
+                        "terminal_reason=CASE WHEN deleted_at IS NULL AND deleting_at IS NULL AND archived_at IS NULL "
+                        "AND status IN ('created','running','paused') THEN 'cancelled' ELSE terminal_reason END,"
+                        "completed_at=CASE WHEN deleted_at IS NULL AND deleting_at IS NULL AND archived_at IS NULL "
+                        "AND status IN ('created','running','paused') THEN now() ELSE completed_at END WHERE id=$1",
+                        task_id,
+                    )
         await self._stop_workers(task_id)
         rt = self._tasks.get(task_id)
         if not rt:
@@ -162,19 +219,25 @@ class TaskEngine:
         log.info("task %d stop requested", task_id)
 
     async def pause_task(self, task_id):
+        from deadfall.db.lifecycle import lock_task
+
+        async with self._admission_lock:
+            async with db_pool().acquire() as conn, conn.transaction():
+                await lock_task(conn, task_id)
+                await self._save_runtime_before_fencing(conn, task_id)
+                await conn.execute(
+                    "UPDATE tasks SET status='paused',paused=true,queued=false,queued_at=NULL,run_token='',"
+                    "paused_at=COALESCE(paused_at,now()),completed_at=NULL WHERE id=$1", task_id)
+            rt = self._tasks.get(task_id)
+            if rt:
+                rt.cancel_event.set()
+                rt.pause_event.set()
+                rt.wake_event.set()
+                rt.state = TaskState.PAUSED
         await self._stop_workers(task_id)
-        rt = self._tasks.get(task_id)
-        if rt:
-            rt.cancel_event.set()
-            rt.pause_event.set()
-            if rt.handle and not rt.handle.done():
-                rt.handle.cancel()
-                await asyncio.gather(rt.handle, return_exceptions=True)
-            rt.state = TaskState.PAUSED
-        await db_pool().execute(
-            "UPDATE tasks SET status='paused',paused=true,queued=false,paused_at=COALESCE(paused_at,now()),"
-            "completed_at=NULL WHERE id=$1", task_id,
-        )
+        if rt and rt.handle and not rt.handle.done():
+            rt.handle.cancel()
+            await asyncio.gather(rt.handle, return_exceptions=True)
         async with self._capacity:
             self._capacity.notify_all()
 
@@ -195,15 +258,28 @@ class TaskEngine:
             self._budgets[task_id] = from_env()
         return self._budgets[task_id]
 
-    def continue_worker(self, task_id, intent_id, message):
+    def continue_worker(self, task_id, intent_id, message, *, lease_token):
         async def run():
             import json
             from pathlib import Path
             from deadfall.agent.run_context import scope
             from deadfall.agent.graph_nodes import hydrate
             from deadfall.agent.worker import WorkerAgent
+            from deadfall.db.intent_leases import heartbeat, finish
 
-            task = await db_pool().fetchrow("SELECT * FROM tasks WHERE id=$1", task_id)
+            try:
+                task = await db_pool().fetchrow("SELECT * FROM tasks WHERE id=$1", task_id)
+                leased = await db_pool().fetchrow(
+                    "SELECT * FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 "
+                    "AND lease_token=$3 AND state='running'",
+                    intent_id, task["exploration_id"], lease_token,
+                ) if task else None
+            except BaseException:
+                self._worker_runs.pop(intent_id, None)
+                raise
+            if not leased:
+                self._worker_runs.pop(intent_id, None)
+                return
             bundle = None
             state, error = "done", None
             meter = None
@@ -231,7 +307,10 @@ class TaskEngine:
                 intent = hydrate(dict(node))
                 intent["messages"] = [message]
                 work_dir = Path(self.data_dir) / "tasks" / str(task_id)
-                work_dir.mkdir(parents=True, exist_ok=True)
+                from deadfall.db.lifecycle import lock_task
+                async with db_pool().acquire() as conn, conn.transaction():
+                    await lock_task(conn, task_id, shared=True)
+                    work_dir.mkdir(parents=True, exist_ok=True)
                 with scope(
                     task_id=task_id,
                     exploration_id=task["exploration_id"],
@@ -241,6 +320,7 @@ class TaskEngine:
                     work_dir=str(work_dir),
                     budget_ledger=budget,
                     budget_meter=meter,
+                    lease_token=lease_token,
                 ):
                     remaining = (
                         max(0, task["deadline_at"].timestamp() - time.time())
@@ -264,12 +344,13 @@ class TaskEngine:
                         skill_runtime=bundle.skill_runtime,
                         budget_meter=meter,
                     )
-                    result = await asyncio.wait_for(
-                        worker.execute_intent(
-                            intent, await bundle.prompt_for_run(), json.loads(history) if history else None
-                        ),
-                        timeout=remaining,
-                    )
+                    async with heartbeat(intent_id, lease_token):
+                        result = await asyncio.wait_for(
+                            worker.execute_intent(
+                                intent, await bundle.prompt_for_run(), json.loads(history) if history else None
+                            ),
+                            timeout=remaining,
+                        )
                     if result.stop_reason == "skill_blocked":
                         state, error = "blocked", result.final_text
                     elif result.timed_out or result.stop_reason in ("max_turns", "budget"):
@@ -282,12 +363,7 @@ class TaskEngine:
             finally:
                 if meter:
                     meter.finish()
-                await db_pool().execute(
-                    "UPDATE exploration_nodes SET state=$2,blocked_reason=$3 WHERE id=$1 AND state='running'",
-                    intent_id,
-                    state,
-                    error,
-                )
+                await finish(intent_id, lease_token, state, error)
                 if bundle:
                     await bundle.catalog.disconnect_mcp()
                 self._worker_runs.pop(intent_id, None)
@@ -312,6 +388,16 @@ class TaskEngine:
             if self._tasks.get(rt.task_id) is not rt or rt.cancel_event.is_set():
                 self._queue.task_done()
                 continue
+            try:
+                if self._pool is None:
+                    raise RuntimeError("no model pool")
+                await self._pool.candidates(task_id=rt.task_id, rotate=False)
+            except (ValueError, RuntimeError):
+                # Admission remains durable while configuration is repaired.
+                await self._idle(rt, 1)
+                self._queue.put_nowait(rt)
+                self._queue.task_done()
+                continue
             async with self._capacity:
                 await self._capacity.wait_for(
                     lambda: rt.cancel_event.is_set() or not self._max_concurrent or self._slots < self._max_concurrent
@@ -329,9 +415,13 @@ class TaskEngine:
             from deadfall.agent.run_context import scope
             from deadfall.config.config import base_dir
 
-            row = await db_pool().fetchrow("SELECT exploration_id FROM tasks WHERE id=$1", rt.task_id)
-            work_dir = Path(getattr(self, "data_dir", base_dir() / "data")) / "tasks" / str(rt.task_id)
-            work_dir.mkdir(parents=True, exist_ok=True)
+            from deadfall.db.lifecycle import lock_task
+            async with db_pool().acquire() as conn, conn.transaction():
+                row = await lock_task(conn, rt.task_id)
+                if row["run_token"] != rt.run_token or row["paused"]:
+                    return
+                work_dir = Path(getattr(self, "data_dir", base_dir() / "data")) / "tasks" / str(rt.task_id)
+                work_dir.mkdir(parents=True, exist_ok=True)
             with scope(
                 task_id=rt.task_id,
                 exploration_id=row["exploration_id"],
@@ -348,8 +438,8 @@ class TaskEngine:
             log.exception("task %d failed", rt.task_id)
             rt.state = TaskState.FAILED
             await db_pool().execute(
-                "UPDATE tasks SET status='failed', completed_at=now(), updated_at=now() WHERE id=$1",
-                rt.task_id,
+                "UPDATE tasks SET status='failed', completed_at=now(), updated_at=now() WHERE id=$1 AND run_token=$2 AND NOT paused AND deleted_at IS NULL AND deleting_at IS NULL",
+                rt.task_id, rt.run_token,
             )
         finally:
             async with self._capacity:
@@ -382,10 +472,15 @@ class TaskEngine:
             "WHEN deadline_at IS NOT NULL THEN deadline_at+CASE WHEN paused_at IS NULL THEN interval '0' "
             "ELSE now()-paused_at END "
             "ELSE COALESCE(first_run_at,now())+timeout_seconds*interval '1 second' END,"
-            "first_run_at=COALESCE(first_run_at,now()),paused_at=NULL,updated_at=now() WHERE id=$1 RETURNING *",
-            rt.task_id,
+            "first_run_at=COALESCE(first_run_at,now()),paused_at=NULL,run_token=$2,updated_at=now() WHERE id=$1 "
+            "AND (run_token=$2 OR run_token='') AND NOT paused AND deleted_at IS NULL AND deleting_at IS NULL AND archived_at IS NULL RETURNING *",
+            rt.task_id, rt.run_token,
         )
+        if task_row is None:
+            return
 
+        rt.duration_before_run = task_row["duration_seconds"] or 0.0
+        rt.started_monotonic = time.monotonic()
         bundle = await assemble_agent(
             task_id=rt.task_id,
             exploration_id=exploration_id,
@@ -410,9 +505,22 @@ class TaskEngine:
             raise
 
         await self.interceptor.load_rules_from_db()
+        from deadfall.agent.goal_decomposition import initialize as initialize_goals
+
+        budget = self.budget_for(rt.task_id)
+        try:
+            # Goal extraction shares the task ledger. Preserve the existing
+            # reserved wrap-up path when there is already no work budget.
+            if budget is None or budget.can_dispatch():
+                await initialize_goals(rt.task_id, bundle, self._pool, data_dir=self.data_dir,
+                                       skill_dir=self._skill_dir, proxy_addr=self.proxy_addr)
+        except BaseException:
+            await bundle.catalog.disconnect_mcp()
+            await worker_bundle.catalog.disconnect_mcp()
+            raise
         guard = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="worker")
         worker_bundle.hooks = guard.hooks()
-        bundle.hooks = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="planner").hooks()
+        bundle.hooks = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="planner", target_only=True).hooks()
 
         clock = TaskClock(
             timeout_seconds=task_row.get("timeout_seconds", 0),
@@ -423,13 +531,10 @@ class TaskEngine:
         )
         clock.start()
 
-        start_time = time.monotonic()
         cancelled = False
         error: Exception | None = None
         goals_met = False
         budget_ended = False
-        budget = self.budget_for(rt.task_id)
-
         try:
             while not rt.cancel_event.is_set():
                 await rt.pause_event.wait()
@@ -480,7 +585,7 @@ class TaskEngine:
 
                 graph = await load_graph(exploration_id)
                 if not graph.pending_intents() and any(i["state"] in ("running", "paused") for i in graph.intents):
-                    await asyncio.sleep(0.25)
+                    await self._idle(rt, min(1, clock.remaining_seconds()))
                     continue
 
                 planner = PlannerAgent(
@@ -520,7 +625,12 @@ class TaskEngine:
                 if not graph.pending_intents() and not results:
                     if budget and not budget.can_dispatch():
                         continue
-                    log.info("task %d no pending work", rt.task_id)
+                    current_goals = await evaluate_goals(exploration_id)
+                    if any(not goal.met for goal in current_goals):
+                        log.info("task %d waiting for work with unmet goals", rt.task_id)
+                        await self._idle(rt, min(30, clock.remaining_seconds()))
+                        continue
+                    log.info("task %d no pending work and no open goals", rt.task_id)
                     break
 
         except asyncio.TimeoutError:
@@ -533,7 +643,7 @@ class TaskEngine:
             error = exc
             raise
         finally:
-            duration = (task_row["duration_seconds"] or 0) + time.monotonic() - start_time
+            duration = rt.elapsed_duration()
             goals_met = goals_met or await check_all_goals_met(exploration_id)
             goal_statuses = await evaluate_goals(exploration_id)
             reason = classify(
@@ -562,11 +672,13 @@ class TaskEngine:
                 finding_count=finding_count,
                 goals_met=sum(1 for g in goal_statuses if g.met),
                 goals_total=len(goal_statuses),
+                run_token=rt.run_token,
             )
             await db.execute(
-                "UPDATE explorations SET status = $1, updated_at = now() WHERE id = $2",
+                "UPDATE explorations SET status = $1, updated_at = now() WHERE id = $2 "
+                "AND EXISTS(SELECT 1 FROM tasks WHERE exploration_id=$2 AND run_token=$3 AND deleted_at IS NULL AND deleting_at IS NULL AND NOT paused)",
                 "achieved" if goals_met else "failed",
-                exploration_id,
+                exploration_id, rt.run_token,
             )
             await bundle.catalog.disconnect_mcp()
             await worker_bundle.catalog.disconnect_mcp()

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import asyncio
+import os
 import re
 import uuid
 from pathlib import Path
@@ -25,20 +27,49 @@ class EvidenceStore:
         h = hashlib.sha256(content).hexdigest()
         dest = self._blob_path(h)
         if await aiofiles.os.path.exists(dest):
+            await self.get_blob(h, limit=0)
             return h
         await aiofiles.os.makedirs(self._root, exist_ok=True)
         tmp = dest.with_suffix("." + uuid.uuid4().hex + ".tmp")
-        async with aiofiles.open(tmp, "wb") as f:
-            await f.write(content)
-        await aiofiles.os.rename(tmp, dest)
+        def publish():
+            try:
+                with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                try:
+                    # Publish without replacing a blob another writer just created.
+                    os.link(tmp, dest)
+                except FileExistsError:
+                    self._read_verified(dest, h, 0)
+            finally:
+                tmp.unlink(missing_ok=True)
+        await asyncio.to_thread(publish)
         return h
 
     async def get_blob(self, h: str, *, limit: int = -1) -> bytes | None:
         p = self._blob_path(h)
-        if not await aiofiles.os.path.exists(p):
+        try:
+            return await asyncio.to_thread(self._read_verified, p, h, limit)
+        except FileNotFoundError:
             return None
-        async with aiofiles.open(p, "rb") as f:
-            return await f.read(limit)
+
+    @staticmethod
+    def _read_verified(path: Path, expected: str, limit: int) -> bytes:
+        digest = hashlib.sha256()
+        parts, kept = [], 0
+        # Hash the entire file even when only a prefix is requested. A damaged
+        # tail must not make its prefix usable as immutable verified evidence.
+        with path.open("rb") as f:
+            while chunk := f.read(1 << 20):
+                digest.update(chunk)
+                selected = chunk if limit < 0 else chunk[:max(0, limit - kept)]
+                if selected:
+                    parts.append(selected)
+                    kept += len(selected)
+        if digest.hexdigest() != expected:
+            raise ValueError("evidence integrity check failed")
+        return b"".join(parts)
 
     async def delete_blob(self, h: str) -> bool:
         p = self._blob_path(h)

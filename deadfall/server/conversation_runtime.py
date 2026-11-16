@@ -24,6 +24,8 @@ class Run:
     changed: asyncio.Event = field(default_factory=asyncio.Event)
     done: bool = False
     text: str = ""
+    status: str = "running"
+    error: str = ""
     task_id: int | None = None
 
     def emit(self, event):
@@ -62,7 +64,9 @@ class ConversationRuntime:
         async with self._start_lock:
             self.blocked_tasks.discard(int(task_id))
 
-    async def start(self, ident, message, *, task_id=None, main_seg=None):
+    async def start(self, ident, message, *, task_id=None, main_seg=None, original_message=None):
+        operator_message = original_message
+        original_message = message if original_message is None else original_message
         async with self._start_lock:
             if task_id:
                 task = await get("tasks", task_id)
@@ -75,6 +79,7 @@ class ConversationRuntime:
                     task_id in self.blocked_tasks
                     or not task
                     or task["deleted_at"]
+                    or task.get("deleting_at")
                     or task["archived_at"]
                     or unavailable
                 ):
@@ -84,43 +89,62 @@ class ConversationRuntime:
             conv = await get("conversations", ident)
             if not conv:
                 raise ValueError("conversation not found")
+            preferred = conv.get("llm_profile_id")
+            if not preferred:
+                preferred = await pool().fetchval("SELECT llm_profile_id FROM agents WHERE key=$1", conv["agent_key"])
+            if hasattr(self.pool, "candidates"):
+                try:
+                    await self.pool.candidates(str(preferred) if preferred else None, task_id=task_id, rotate=False)
+                except RuntimeError as exc:
+                    raise ValueError(str(exc)) from exc
+            # Admission and its initial records share the destructive task barrier.
+            async with pool().acquire() as conn, conn.transaction():
+                if task_id:
+                    from deadfall.db.lifecycle import lock_task
+                    task = await lock_task(conn, task_id, shared=True)
+                conv = decoded(await conn.fetchrow("SELECT * FROM conversations WHERE id=$1 FOR UPDATE", ident))
+                if not conv:
+                    raise ValueError("conversation not found")
+                await insert(
+                    "conversation_activities",
+                    {"conversation_id": ident, "worker": "user", "kind": "message",
+                     "summary": original_message,
+                     # Replay needs resolved file paths and reference snapshots;
+                     # the summary/judge background retains only the human text.
+                     "detail": json.dumps({"role": "user", "content": message})},
+                    connection=conn,
+                )
+                if task_id and conv["agent_key"] == "mainagent":
+                    await insert(
+                        "activity",
+                        {"exploration_id": task["exploration_id"], "worker": "mainagent",
+                         "main_seg": main_seg or 0, "kind": "user", "summary": original_message,
+                         "detail": original_message},
+                        connection=conn,
+                    )
             run = Run(task_id=task_id)
             self.runs[ident] = run
-            await insert(
-                "conversation_activities",
-                {
-                    "conversation_id": ident,
-                    "worker": "user",
-                    "kind": "message",
-                    "summary": message,
-                    "detail": json.dumps({"role": "user", "content": message}),
-                },
-            )
-            if task_id and conv["agent_key"] == "mainagent":
-                task = await get("tasks", task_id)
-                await insert(
-                    "activity",
-                    {
-                        "exploration_id": task["exploration_id"],
-                        "worker": "mainagent",
-                        "main_seg": main_seg or 0,
-                        "kind": "user",
-                        "summary": message,
-                        "detail": message,
-                    },
+            from deadfall.intercept.judge import review_context
+            with review_context(user_message=operator_message):
+                run.task = asyncio.create_task(
+                    self._run(run, conv, message, task_id, main_seg), name=f"conversation-{ident}"
                 )
-            run.task = asyncio.create_task(
-                self._run(run, conv, message, task_id, main_seg), name=f"conversation-{ident}"
-            )
             return run
 
     async def _run(self, run, conv, message, task_id, main_seg=None):
         from deadfall.agent.run_context import scope
 
-        task = await get("tasks", task_id) if task_id else None
-        work_dir = Path(self.data_dir) / ("tasks" if task_id else "conversations") / str(task_id or conv["id"])
-        work_dir.mkdir(parents=True, exist_ok=True)
         try:
+            work_dir = Path(self.data_dir) / ("tasks" if task_id else "conversations") / str(task_id or conv["id"])
+            async with pool().acquire() as conn, conn.transaction():
+                if task_id:
+                    from deadfall.db.lifecycle import lock_task
+                    task = await lock_task(conn, task_id, shared=True)
+                else:
+                    task = None
+                    if not await conn.fetchval("SELECT id FROM conversations WHERE id=$1 FOR SHARE", conv["id"]):
+                        raise ValueError("conversation not found")
+                work_dir.mkdir(parents=True, exist_ok=True)
             with scope(
                 task_id=task_id,
                 exploration_id=task["exploration_id"] if task else None,
@@ -132,6 +156,7 @@ class ConversationRuntime:
             ):
                 await self._execute(run, conv, message, task_id)
         except Exception as exc:
+            run.status, run.error = "failed", str(exc)
             log.exception("conversation %s failed", conv["id"])
             run.emit({"type": "error", "error": str(exc)})
         finally:
@@ -142,7 +167,6 @@ class ConversationRuntime:
         catalog = ToolCatalog()
         ident = conv["id"]
         session = None
-        before = 0
         status, error = "completed", ""
         try:
             agent = await get("agents", conv["agent_key"], key_column="key")
@@ -203,12 +227,13 @@ class ConversationRuntime:
                         messages.append(msg)
                 except ValueError:
                     pass
-            before = len(messages) + 1
             try:
                 system = await load_template(agent["key"])
             except KeyError:
                 system = "Answer the user using the available tools. Do not fabricate results."
-            system = render(system, await runtime_variables(data_dir=self.data_dir, task=task))
+            variables = await runtime_variables(data_dir=self.data_dir, task=task)
+            variables["agent_key"] = agent["key"]
+            system = render(system, variables)
             if catalog.prompt_additions:
                 system += catalog.prompt_additions
             if task:
@@ -230,10 +255,11 @@ class ConversationRuntime:
                 run_timeout_seconds=agent["run_seconds"],
                 wrapup_prompt=agent["wrapup_prompt"] or WRAPUP.get(agent["key"], GENERIC_WRAPUP),
                 wrapup_max_turns=agent["wrapup_max_turns"] or WRAPUP_TURNS,
-                preferred_profile=str(agent["llm_profile_id"] or conv["llm_profile_id"])
+                preferred_profile=str(conv["llm_profile_id"] or agent["llm_profile_id"])
                 if conv["llm_profile_id"] or agent["llm_profile_id"]
                 else None,
-                hooks=Guard(get_interceptor(), task_id=task_id, agent_name=agent["key"], conversation_id=ident).hooks(),
+                hooks=Guard(get_interceptor(), task_id=task_id, agent_name=agent["key"], conversation_id=ident,
+                            target_only=agent["key"] in ("main", "mainagent", "planner")).hooks(),
             )
             async for chunk in session.run_stream(message):
                 if chunk.delta_text:
@@ -249,8 +275,12 @@ class ConversationRuntime:
             log.exception("conversation %s failed", ident)
             run.emit({"type": "error", "error": str(exc), "content": str(exc)})
         finally:
+            run.status, run.error = status, error
             if session:
-                saved = session.messages[before:]
+                # Generated history survives ordinary and model-directed compression.
+                saved = list(session.generated_messages)
+                if saved and saved[0].get("role") == "user" and saved[0].get("content") == message:
+                    saved = saved[1:]
                 if run.text and not any(m.get("role") == "assistant" for m in saved):
                     saved.append({"role": "assistant", "content": run.text})
                 for msg in saved:

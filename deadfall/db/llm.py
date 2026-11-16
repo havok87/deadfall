@@ -60,8 +60,37 @@ async def update_llm_profile(
 
 
 async def delete_llm_profile(profile_id: int) -> bool:
-    result = await pool().execute("DELETE FROM llm_profiles WHERE id = $1", profile_id)
-    return result == "DELETE 1"
+    """Lock references before the profile, retrying references committed during the scan."""
+    import asyncio
+    task_filter = "t.llm_profile_id=$1 OR t.active_llm_profile_id=$1 OR EXISTS (SELECT 1 FROM task_llm_profiles x WHERE x.task_id=t.id AND x.profile_id=$1)"
+    async with asyncio.timeout(15):
+        for attempt in range(8):
+            async with pool().acquire() as conn, conn.transaction():
+                tasks = await conn.fetch(f"SELECT t.id FROM tasks t WHERE {task_filter} ORDER BY t.id FOR UPDATE OF t", profile_id)
+                agents = await conn.fetch("SELECT id FROM agents WHERE llm_profile_id=$1 ORDER BY id FOR UPDATE", profile_id)
+                conversations = await conn.fetch("SELECT id FROM conversations WHERE llm_profile_id=$1 ORDER BY id FOR UPDATE", profile_id)
+                profile = await conn.fetchrow("SELECT is_default FROM llm_profiles WHERE id=$1 FOR UPDATE", profile_id)
+                if not profile:
+                    return False
+                if profile["is_default"]:
+                    raise ValueError("cannot delete the active LLM profile; activate another profile first")
+                locked = {(kind,row["id"]) for kind, rows in (("task",tasks),("agent",agents),("conversation",conversations)) for row in rows}
+                references = await conn.fetch(f"SELECT 'task' AS kind,t.id FROM tasks t WHERE {task_filter} UNION ALL SELECT 'agent',id FROM agents WHERE llm_profile_id=$1 UNION ALL SELECT 'conversation',id FROM conversations WHERE llm_profile_id=$1", profile_id)
+                if any((row["kind"],row["id"]) not in locked for row in references):
+                    # No mutation yet; leaving the transaction releases profile lock before rescanning.
+                    continue
+                affected = await conn.fetch("SELECT x.task_id,x.position,t.active_llm_profile_id=$1 AS active FROM task_llm_profiles x JOIN tasks t ON t.id=x.task_id WHERE x.profile_id=$1 ORDER BY x.task_id", profile_id)
+                await conn.execute("DELETE FROM llm_profiles WHERE id=$1", profile_id)
+                for task in affected:
+                    if not task["active"]:
+                        await conn.execute("UPDATE tasks SET llm_chain_revision=llm_chain_revision+1 WHERE id=$1", task["task_id"])
+                        continue
+                    successor = await conn.fetchval("SELECT profile_id FROM task_llm_profiles WHERE task_id=$1 AND position>$2 AND status='ready' ORDER BY position LIMIT 1",task["task_id"],task["position"])
+                    if successor is None:
+                        await conn.execute("DELETE FROM task_llm_profiles WHERE task_id=$1",task["task_id"])
+                    await conn.execute("UPDATE tasks SET active_llm_profile_id=$2,llm_profile_id=$2,llm_chain_revision=llm_chain_revision+1 WHERE id=$1",task["task_id"],successor)
+                return True
+    raise ValueError("LLM profile references changed while deleting; retry the request")
 
 
 # --- llm_profile_health ---

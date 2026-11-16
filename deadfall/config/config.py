@@ -4,7 +4,7 @@ import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote_plus, urlencode
+from urllib.parse import quote, urlencode
 
 
 @dataclass
@@ -19,15 +19,17 @@ class DatabaseConfig:
 
     def build_dsn(self) -> str:
         host = self.host or "127.0.0.1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         port = self.port or 5432
         ssl = self.sslmode or "disable"
         userinfo = ""
         if self.user:
-            userinfo = quote_plus(self.user)
+            userinfo = quote(self.user, safe="")
             if self.password:
-                userinfo += f":{quote_plus(self.password)}"
+                userinfo += f":{quote(self.password, safe='')}"
             userinfo += "@"
-        return f"postgres://{userinfo}{host}:{port}/{self.dbname}?{urlencode({'sslmode': ssl})}"
+        return f"postgres://{userinfo}{host}:{port}/{quote(self.dbname, safe='')}?{urlencode({'sslmode': ssl})}"
 
 
 @dataclass

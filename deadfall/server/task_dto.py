@@ -37,9 +37,13 @@ async def task_dto(task):
             str(ident),
         )
     )
-    chain = await pool().fetch("SELECT * FROM task_llm_profiles WHERE task_id=$1 ORDER BY position", ident)
+    from deadfall.db.task_context import task_chain_snapshot, model_chain_state
+
+    chain_task, chain = await task_chain_snapshot(ident)
     result["llm_profile_ids"] = [r["profile_id"] for r in chain]
-    result["llm_failover_state"] = "exhausted" if chain and all(r["status"] != "ready" for r in chain) else "ready"
+    chain_state = model_chain_state(chain_task, chain)
+    result["llm_failover_state"] = chain_state["state"]
+    result["llm_failover_reason"] = chain_state["failover_reason"]
     result["source_task_ids"] = [
         str(r["source_task_id"])
         for r in await pool().fetch(

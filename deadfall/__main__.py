@@ -31,6 +31,9 @@ def print_banner(addr: str) -> None:
 
 
 def main() -> None:
+    if len(sys.argv) > 1 and sys.argv[1] in ("password-reset", "reset-password"):
+        from deadfall.password_reset import main as reset_password
+        raise SystemExit(reset_password(sys.argv[2:]))
     parser = argparse.ArgumentParser(description="DEADFALL backend")
     parser.add_argument("--addr", default="127.0.0.1:8787", help="HTTP listen address")
     parser.add_argument("--data", default=str(config.base_dir() / "data"), help="data directory")

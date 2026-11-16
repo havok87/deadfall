@@ -6,17 +6,23 @@ from deadfall.db.connection import pool
 
 
 async def create_task(data: dict) -> dict:
+    from deadfall.db.task_validation import source_ids, company_ids
+
     description = data.get("description") or data.get("name") or "Unnamed task"
     goal = data.get("goal") or ""
     profiles = data.get("llm_profile_ids") or ([data["llm_profile_id"]] if data.get("llm_profile_id") else [])
-    sources = [int(value) for value in data.get("source_task_ids", [])]
-    companies = data.get("company_ids") or ([data["company_id"]] if data.get("company_id") else [])
+    sources = source_ids(data.get("source_task_ids", []))
+    companies = company_ids(data.get("company_ids") or ([data["company_id"]] if data.get("company_id") else []))
     for label, values in (("profile", profiles), ("source task", sources), ("company", companies)):
         if len(set(values)) != len(values) or any(value <= 0 for value in values):
             raise ValueError(f"invalid or duplicate {label} id")
-    if len(sources) > 10:
-        raise ValueError("at most 10 source tasks may be selected")
     async with pool().acquire() as db, db.transaction():
+        from deadfall.db.lifecycle import lock_task
+
+        # Task insertion emits an event under the global event lock. Finding
+        # writers lock their task first, so acquire every source in that order.
+        for source_id in sorted(sources):
+            await lock_task(db, source_id, shared=True)
         eid = await db.fetchval(
             "INSERT INTO explorations(goal,description) VALUES($1,$2) RETURNING id",
             goal,
@@ -67,9 +73,6 @@ async def create_task(data: dict) -> dict:
                 position,
             )
         for source_id in sources:
-            source = await db.fetchval("SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL", source_id)
-            if source is None:
-                raise ValueError(f"source task {source_id} not found")
             await db.execute("INSERT INTO task_relations(task_id,source_task_id) VALUES($1,$2)", task_id, source_id)
         for company_id in companies:
             await db.execute(
@@ -94,19 +97,10 @@ async def create_task(data: dict) -> dict:
                 rule["pattern"],
                 rule.get("note", ""),
             )
+        from deadfall.db.task_credentials import upsert as upsert_credential
+
         for credential in data.get("credentials", []):
-            domain, username = credential.get("domain", "").strip(), credential.get("username", "").strip()
-            if not domain or not username:
-                raise ValueError("credential domain and username are required")
-            await db.execute(
-                "INSERT INTO task_credentials(task_id,domain,username,password,note) VALUES($1,$2,$3,$4,$5) "
-                "ON CONFLICT(task_id,domain,username) DO UPDATE SET password=EXCLUDED.password,note=EXCLUDED.note",
-                task_id,
-                domain,
-                username,
-                credential.get("password", ""),
-                credential.get("note", ""),
-            )
+            await upsert_credential(task_id, credential, connection=db)
         if data.get("seed_first_intent"):
             intent = await db.fetchval(
                 "INSERT INTO exploration_nodes(exploration_id,kind,state,payload,origin) "
@@ -120,4 +114,7 @@ async def create_task(data: dict) -> dict:
                 origin,
                 intent,
             )
+        from deadfall.db.target_seed import seed
+
+        await seed(db, task, origin)
     return dict(task)

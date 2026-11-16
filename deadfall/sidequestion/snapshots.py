@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
@@ -10,9 +13,39 @@ from datetime import datetime, timezone
 
 from deadfall.agent.run_context import current
 from deadfall.db.connection import pool
-from deadfall.db.records import get
 
 log = logging.getLogger(__name__)
+_capture_state = ContextVar("side_capture_state", default=None)
+_last_run_id = 0
+
+
+def capture_state(parent):
+    global _last_run_id
+    owner = asyncio.current_task()
+    key = session_key(parent)
+    state = _capture_state.get()
+    if state is None or state["owner"] is not owner or state["key"] != key:
+        _last_run_id = max(_last_run_id + 1, time.time_ns())
+        state = {"owner": owner, "key": key, "run_id": _last_run_id, "version": 0}
+        _capture_state.set(state)
+    state["version"] += 1
+    return state
+
+
+async def lock_parent(conn, parent):
+    from deadfall.db.lifecycle import lock_task, LifecycleConflict
+
+    if parent.get("task_id"):
+        task = await lock_task(conn, parent["task_id"], shared=True)
+        if task["exploration_id"] != parent["exploration_id"]:
+            raise LifecycleConflict("parent exploration changed")
+        if parent.get("intent_id"):
+            node = await conn.fetchrow("SELECT kind,state FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 FOR SHARE", parent["intent_id"], parent["exploration_id"])
+            if not node or node["kind"] != "intent" or node["state"] in ("stopped", "deleted"):
+                raise LifecycleConflict("parent intent is stopped or unavailable")
+    elif parent.get("conversation_id"):
+        if not await conn.fetchval("SELECT id FROM conversations WHERE id=$1 FOR SHARE", parent["conversation_id"]):
+            raise LifecycleConflict("parent conversation is unavailable")
 
 
 def parent_for_context(ctx):
@@ -95,10 +128,11 @@ async def checkpoint(profile, messages, system="", tools=None, max_tokens=None, 
     parent = parent_for_context(current.get())
     if not parent:
         return
+    state = capture_state(parent)
     snapshot = {
         "parent": parent,
-        "run_id": time.time_ns(),
-        "version": 1,
+        "run_id": state["run_id"],
+        "version": state["version"],
         "captured_at": datetime.now(timezone.utc).isoformat(),
         "model": model_info(profile),
         "request": {
@@ -108,19 +142,19 @@ async def checkpoint(profile, messages, system="", tools=None, max_tokens=None, 
             "max_tokens": max_tokens or profile.max_tokens,
         },
     }
+    snapshot = copy.deepcopy(snapshot)
     try:
-        await pool().execute(
-            "INSERT INTO side_question_sessions(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,snapshot) "
-            "VALUES($1,$2,$3,$4,$5,$6,1,$7::jsonb) ON CONFLICT(session_key) DO UPDATE "
-            "SET run_id=EXCLUDED.run_id,version=side_question_sessions.version+1,snapshot=EXCLUDED.snapshot",
-            session_key(parent),
-            parent.get("conversation_id"),
-            parent.get("task_id"),
-            parent.get("exploration_id"),
-            parent.get("intent_id"),
-            snapshot["run_id"],
-            json.dumps(snapshot),
-        )
+        async with pool().acquire() as conn, conn.transaction():
+            await lock_parent(conn, parent)
+            await conn.execute(
+                "INSERT INTO side_question_sessions(session_key,conversation_id,task_id,exploration_id,intent_id,run_id,version,snapshot) "
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb) ON CONFLICT(session_key) DO UPDATE "
+                "SET run_id=EXCLUDED.run_id,version=EXCLUDED.version,snapshot=EXCLUDED.snapshot "
+                "WHERE (side_question_sessions.run_id,side_question_sessions.version)<(EXCLUDED.run_id,EXCLUDED.version)",
+                session_key(parent), parent.get("conversation_id"), parent.get("task_id"),
+                parent.get("exploration_id"), parent.get("intent_id"), snapshot["run_id"],
+                snapshot["version"], json.dumps(snapshot),
+            )
     except Exception:
         # Checkpoints are observability; inability to save one must not fail the parent.
         log.exception("could not save side-question checkpoint")
@@ -131,19 +165,20 @@ async def finish(messages):
     if not parent:
         return
     key = session_key(parent)
+    state = capture_state(parent)
     try:
-        row = await get("side_question_sessions", key, key_column="session_key")
-        if not row:
-            return
-        snapshot = row["snapshot"]
-        if isinstance(snapshot, str):
-            snapshot = json.loads(snapshot)
-        snapshot["request"]["messages"] = messages
-        snapshot["captured_at"] = datetime.now(timezone.utc).isoformat()
-        await pool().execute(
-            "UPDATE side_question_sessions SET snapshot=$2::jsonb,version=version+1 WHERE session_key=$1",
-            key,
-            json.dumps(snapshot),
-        )
+        async with pool().acquire() as conn, conn.transaction():
+            await lock_parent(conn, parent)
+            row = await conn.fetchrow("SELECT * FROM side_question_sessions WHERE session_key=$1 FOR UPDATE", key)
+            if not row or row["run_id"] != state["run_id"] or row["version"] >= state["version"]:
+                return
+            snapshot = json.loads(row["snapshot"]) if isinstance(row["snapshot"], str) else copy.deepcopy(row["snapshot"])
+            snapshot["request"]["messages"] = copy.deepcopy(messages)
+            snapshot["captured_at"] = datetime.now(timezone.utc).isoformat()
+            snapshot["version"] = state["version"]
+            await conn.execute(
+                "UPDATE side_question_sessions SET snapshot=$2::jsonb,version=$3 WHERE session_key=$1 AND run_id=$4 AND version<$3",
+                key, json.dumps(snapshot), state["version"], state["run_id"],
+            )
     except Exception:
         log.exception("could not finish side-question checkpoint")

@@ -75,11 +75,16 @@ async def outcome(task_id):
     return result
 
 
-async def record_outcome(task_id, reason, duration_seconds, *, finding_count=0, goals_met=0, goals_total=0):
+async def record_outcome(task_id, reason, duration_seconds, *, finding_count=0, goals_met=0, goals_total=0, run_token=None):
     status = {"timeout": "timeout", "error": "failed", "cancelled": "paused"}.get(reason, "done")
-    await pool().execute(
+    # Empty planner output is an idle condition while goals remain unproved.
+    if reason == "no_work" and goals_met < goals_total:
+        return False
+    changed = await pool().fetchval(
         """UPDATE tasks SET status=$1,terminal_reason=$2,duration_seconds=$3,
-        finding_count=$4,goals_met=$5,goals_total=$6,completed_at=now(),updated_at=now() WHERE id=$7""",
+        finding_count=$4,goals_met=$5,goals_total=$6,completed_at=now(),queued=false,queued_at=NULL,updated_at=now()
+        WHERE id=$7 AND ($8::text IS NULL OR run_token=$8) AND deleted_at IS NULL AND deleting_at IS NULL
+        AND archived_at IS NULL AND NOT paused RETURNING id""",
         status,
         reason,
         duration_seconds,
@@ -87,8 +92,10 @@ async def record_outcome(task_id, reason, duration_seconds, *, finding_count=0, 
         goals_met,
         goals_total,
         task_id,
+        run_token,
     )
-    if status in ("done", "timeout", "failed"):
+    if changed and status in ("done", "timeout", "failed"):
         from deadfall.db.lessons import extract
 
         await extract(task_id)
+    return bool(changed)

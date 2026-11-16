@@ -70,11 +70,30 @@ class LLMProfile:
     reasoning_effort: str = ""
     thinking_type: str = ""
     session_header_key: str = ""
+    user_agent: str = ""
     context_window_k: int = 0
 
     @property
     def context_window(self):
         return min(1000, max(32, self.context_window_k or 200)) * 1000
+
+
+def environment_profile():
+    import os
+    def setting(name):
+        return os.getenv("DEADFALL_LLM_"+name, os.getenv("ARTEX_LLM_"+name,"" )).strip()
+    anth, openai = os.getenv("ANTHROPIC_API_KEY", "").strip(), os.getenv("OPENAI_API_KEY", "").strip()
+    kind = setting("PROVIDER").lower() or ("anthropic" if anth else "openai" if openai else "")
+    if kind not in {member.value for member in ProviderKind}:
+        return None
+    key = "" if kind == "ollama" else anth if kind == "anthropic" else openai
+    if kind != "ollama" and not key:
+        return None
+    defaults = {"openai":"gpt-4o", "openai-responses":"gpt-5", "anthropic":"claude-opus-4-8", "ollama":"llama3.2"}
+    base = setting("BASE_URL")
+    return LLMProfile(name="environment", kind=ProviderKind(kind), model=setting("MODEL") or defaults[kind],
+                      api_key=key, base_url=ollama_base_url(base) if kind=="ollama" else base,
+                      proxy=setting("PROXY"), streaming=setting("STREAM").lower() not in ("0","false","off"))
 
 
 class LLMPool:
@@ -122,6 +141,7 @@ class LLMPool:
                     retry_policy=policy,
                     max_tokens=row["max_tokens"],
                     context_window_k=row["context_window_k"],
+                    user_agent=row.get("user_agent", "") or "",
                     **{
                         k: (row[k] or global_proxy) if k == "proxy" else row[k]
                         for k in (
@@ -135,6 +155,10 @@ class LLMPool:
                     },
                 )
             )
+        if not any(self.usable(profile) for profile in profiles):
+            fallback = environment_profile()
+            if fallback:
+                profiles.append(fallback)
         # Retain providers until shutdown so in-flight requests survive a config refresh.
         for profile in profiles:
             previous = next((p for p in self._profiles if p.id == profile.id), None)
@@ -149,6 +173,7 @@ class LLMPool:
                 previous.reasoning_effort,
                 previous.thinking_type,
                 previous.session_header_key,
+                previous.user_agent,
             ) == (
                 profile.kind,
                 profile.model,
@@ -160,6 +185,7 @@ class LLMPool:
                 profile.reasoning_effort,
                 profile.thinking_type,
                 profile.session_header_key,
+                profile.user_agent,
             ):
                 profile.breaker = previous.breaker
                 previous.rate_limit.per_second = profile.rate_limit.per_second
@@ -187,6 +213,7 @@ class LLMPool:
                 "reasoning_effort",
                 "thinking_type",
                 "session_header_key",
+                "user_agent",
             )
         }
         if profile.kind == ProviderKind.ANTHROPIC:
@@ -209,13 +236,17 @@ class LLMPool:
         self._providers[profile.name] = provider
         return provider
 
+    @staticmethod
+    def usable(profile):
+        return bool(profile.model.strip() and (profile.kind == ProviderKind.OLLAMA or profile.api_key.strip()))
+
     def _select(self, preferred: str | None = None) -> LLMProfile:
         if preferred:
             for p in self._profiles:
-                if preferred in (p.name, str(p.id)) and p.breaker.available:
+                if preferred in (p.name, str(p.id)) and p.breaker.available and self.usable(p):
                     return p
         for p in self._profiles:
-            if p.breaker.available and not p.pool_exclude:
+            if p.breaker.available and self.usable(p) and (p.is_default or not p.pool_exclude):
                 return p
         raise RuntimeError("no available LLM profile configured")
 
@@ -224,23 +255,22 @@ class LLMPool:
 
         ctx = current.get()
         task_id = task_id or (ctx.task_id if ctx else None)
-        available = [p for p in self._profiles if p.breaker.available]
-        global_chain = [p for p in available if not p.pool_exclude]
+        available = [p for p in self._profiles if p.breaker.available and self.usable(p)]
+        global_chain = [p for p in available if p.is_default or not p.pool_exclude]
         bound = next((p for p in available if preferred in (p.name, str(p.id))), None) if preferred else None
         chain = ([bound] if bound else []) + [p for p in global_chain if p is not bound]
         if ctx is not None or task_id:
-            from deadfall.db.connection import pool
             from deadfall.db.settings import get_setting
 
             fallback = await get_setting("llm_pool_enabled", False)
             bind_fallback = await get_setting("llm_pool_bind_fallback", False)
             task_chain = []
             if task_id:
-                rows = await pool().fetch(
-                    "SELECT profile_id,status FROM task_llm_profiles WHERE task_id=$1 ORDER BY position", task_id
-                )
-                active = await pool().fetchval("SELECT active_llm_profile_id FROM tasks WHERE id=$1", task_id)
-                if rows and active is None and not preferred:
+                from deadfall.db.task_context import task_chain_snapshot
+                task, rows = await task_chain_snapshot(task_id)
+                active = task["active_llm_profile_id"] if task else None
+                active_entry = next((row for row in rows if row["profile_id"] == active and row["status"] == "ready"), None)
+                if rows and active_entry is None and not preferred:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted")
                 for row in rows:
                     if row["status"] == "ready":
@@ -248,9 +278,10 @@ class LLMPool:
                 if rows and not preferred and not task_chain:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted or unavailable")
                 if task_chain and not preferred:
-                    round_robin = await pool().fetchval("SELECT llm_rotate FROM tasks WHERE id=$1", task_id)
-                    if not round_robin and active:
-                        task_chain.sort(key=lambda p: p.id != active)
+                    round_robin = task["llm_rotate"]
+                    if not round_robin and active_entry:
+                        eligible = {row["profile_id"] for row in rows if row["position"] >= active_entry["position"]}
+                        task_chain = [p for p in task_chain if p.id in eligible]
                     if round_robin and rotate:
                         index = self._rotation.get(task_id, 0) % len(task_chain)
                         self._rotation[task_id] = index + 1

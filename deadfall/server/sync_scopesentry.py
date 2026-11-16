@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import json
+import asyncio
 from contextlib import asynccontextmanager
 from fastapi import APIRouter, Depends, HTTPException, Query
 from deadfall.db.connection import pool
@@ -9,6 +10,7 @@ from deadfall.db.records import decoded, insert, update
 from deadfall.db.asset_service import upsert_asset
 from deadfall.mcphttp.client import MCPServer
 from deadfall.server.auth import require_auth
+from deadfall.server.secrets import restore
 
 router = APIRouter(prefix="/api/sync/scopesentry", dependencies=[Depends(require_auth)])
 
@@ -64,9 +66,9 @@ async def status():
         )
         if data["configured"] and data["enabled"]:
             try:
-                async with client() as c:
+                async with asyncio.timeout(12), client() as c:
                     data.update(reachable=True, tools=[t.name for t in c.tools])
-            except HTTPException:
+            except (HTTPException, TimeoutError):
                 pass
     return data
 
@@ -80,14 +82,27 @@ async def datasource(body: dict | None = None):
         if not old
         else {k: old[k] for k in ("name", "transport", "env", "enabled", "url")}
     )
+    data["url"] = data.get("url") or ""
+    data["env"] = data.get("env") or {}
     if body.get("url"):
         data["url"] = body["url"].strip()
-    if body.get("api_key"):
-        data["env"] = {"X-API-Key": body["api_key"].strip()}
+    same = bool(old) and data["url"].rstrip("/") == (old["url"] or "").rstrip("/")
+    if old and not same and "api_key" not in body and any(data["env"].values()):
+        raise HTTPException(400, "ScopeSentry destination changed; provide or clear its API key")
+    if "api_key" in body:
+        data["env"] = {"X-API-Key": restore((body["api_key"] or "").strip(),
+                                           ((old or {}).get("env") or {}).get("X-API-Key"), allow=same)}
     if data["url"] and not data["url"].startswith(("http://", "https://")):
         raise HTTPException(400, "invalid URL")
     data["enabled"] = bool(data["url"] and any(data["env"].values()))
     row = await update("mcp_servers", old["id"], data) if old else await insert("mcp_servers", data)
+    if row["enabled"] and (not old or not old.get("enabled")):
+        from deadfall.server.routes_tools import refresh_mcp
+        try:
+            async with asyncio.timeout(12):
+                await refresh_mcp(row["id"])
+        except (HTTPException, TimeoutError):
+            pass
     return {"id": row["id"], "enabled": row["enabled"]}
 
 
@@ -110,6 +125,10 @@ async def tasks(page: int = Query(1, ge=1), size: int = Query(50, ge=1, le=500),
 
 
 async def ingest(kind, item):
+    if not isinstance(item, dict):
+        raise ValueError("asset record must be an object")
+    if (kind == "subdomain" and not item.get("host")) or (kind == "app" and not item.get("name")) or (kind == "service" and item.get("service") == "http" and not item.get("url")):
+        return None
     if kind == "subdomain":
         asset = {
             "type": "subdomain",
@@ -134,6 +153,8 @@ async def ingest(kind, item):
             "port": int(item.get("port") or 0),
             "service_name": item.get("service", ""),
             "page_title": item.get("title", ""),
+            "technologies": item.get("products", []),
+            "favicon_mmh3": item.get("icon", ""),
         }
         if item.get("status") is not None:
             asset["status_code"] = int(item["status"])
@@ -143,6 +164,14 @@ async def ingest(kind, item):
 
 @router.post("/sync")
 async def sync(body: dict):
+    try:
+        async with asyncio.timeout(600):
+            return await _sync(body)
+    except TimeoutError as exc:
+        raise HTTPException(504, "ScopeSentry sync exceeded 10 minutes; earlier imported pages were retained") from exc
+
+
+async def _sync(body):
     dimension = body.get("dimension")
     if dimension not in ("project", "task") or not isinstance(body.get("targets"), list) or not body["targets"]:
         raise HTTPException(400, "dimension and targets are required")
@@ -193,9 +222,13 @@ async def sync(body: dict):
                         for item in items[: 5000 - count]:
                             try:
                                 ips = await ingest(kind, item)
+                                if ips is None:
+                                    continue
                                 result["synced"][kind] += 1
                                 for ip in ips:
-                                    await upsert_asset({"type": "ip", "ip": ip})
+                                    if not ip:
+                                        continue
+                                    await upsert_asset({"type": "ip", "ip": ip, "bound_domains": [item["host"]]})
                                     result["synced"]["ip"] += 1
                             except (ValueError, TypeError) as exc:
                                 result["errors"].append(str(exc))

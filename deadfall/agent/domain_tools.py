@@ -67,7 +67,7 @@ _BY_AGENT = {
         "add_task_scope",
         "list_untested_assets",
     },
-    "goals": {"set_goals", "set_constraints"},
+    "goals": {"set_goals", "set_constraints", "add_task_scope"},
     "auto": {"report_finding", "insert_assets", "add_company_scope", "list_assets", "list_companies"},
     "pentest": {
         "list_assets",
@@ -193,6 +193,12 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         parents = [int(p) for p in item.get("parent_ids", [])] if kind == "intent" else []
         owner = int(item.get("intent_id") or default or (ctx.intent_id if ctx and kind == "fact" else 0) or 0)
         async with pool().acquire() as conn, conn.transaction():
+            from deadfall.db.lifecycle import lock_task
+            from deadfall.db.intent_leases import assert_owner
+
+            if tid:
+                await lock_task(conn, tid, shared=True)
+            await assert_owner(conn)
             if kind == "fact" and deduplicate:
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", f"scan-facts:{eid}")
                 existing = await conn.fetchval(
@@ -267,7 +273,21 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
     async def write_nodes(params, kind, collection):
         result = await batch(params, collection, lambda item: create(kind, item, params.get("intent_id")))
         ctx = current.get()
-        if kind in ("intent", "goal", "hint") and ctx and ctx.agent_key in ("main", "mainagent"):
+        ids = result.get("ids") or [result.get("id")]
+        accepted = [ident for ident in ids if ident]
+        if accepted and kind in ("intent", "goal", "hint"):
+            tid, _ = await context()
+            if kind == "hint":
+                from deadfall.db.agent_events import emit
+
+                await emit("hint", tid, {"ids": accepted, "origin": ctx.agent_key if ctx else "agent"})
+            from deadfall.server.engine import get_engine
+
+            try:
+                get_engine().wake(tid)
+            except RuntimeError:
+                pass
+        if accepted and kind in ("intent", "goal", "hint") and ctx and ctx.agent_key in ("main", "mainagent", "auto"):
             from deadfall.server.routes_task_workflows import revive
 
             tid, _ = await context()
@@ -288,24 +308,46 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
 
     async def constraints(p):
         async def one(item):
-            _, eid = await context()
+            tid, eid = await context()
             kind = str(item.get("type") or "deny").lower()
             text = str(item.get("text") or "").strip()
             if kind not in ("allow", "deny") or not text:
                 raise ValueError("constraint requires text and type allow/deny")
             ctx = current.get()
-            return await pool().fetchval(
-                "INSERT INTO task_constraints(exploration_id,kind,text,origin) VALUES($1,$2,$3,$4) RETURNING id",
-                eid,
-                kind,
-                text,
-                ctx.agent_key if ctx else "agent",
-            )
+            async with pool().acquire() as conn, conn.transaction():
+                from deadfall.db.lifecycle import lock_task
+                from deadfall.db.intent_leases import assert_owner
+                await lock_task(conn, tid, shared=True)
+                await assert_owner(conn)
+                return await conn.fetchval(
+                    "INSERT INTO task_constraints(exploration_id,kind,text,origin) VALUES($1,$2,$3,$4) RETURNING id",
+                    eid, kind, text, ctx.agent_key if ctx else "agent")
 
         return await batch(p, "constraints", one)
 
     async def listing(kind, p):
         _, eid = await context()
+        if kind == "fact":
+            requested = int(p.get("limit", 20))
+            maximum = min(100, requested if requested > 0 else 20)
+            before = max(0, int(p.get("before") or 0))
+            query = str(p.get("q") or "").strip()
+            where = (
+                "kind='fact' AND (exploration_id=$1 OR exploration_id IN (SELECT s.exploration_id FROM tasks t "
+                "JOIN task_relations r ON r.task_id=t.id JOIN tasks s ON s.id=r.source_task_id "
+                "WHERE t.exploration_id=$1 AND s.deleted_at IS NULL)) "
+                "AND ($2='' OR strpos(lower(coalesce(n.payload->>'summary',n.payload->>'text','')),lower($2))>0)")
+            total = await pool().fetchval("SELECT count(*) FROM exploration_nodes n WHERE " + where, eid, query)
+            rows = await pool().fetch(
+                "SELECT n.*,(n.exploration_id<>$1) AS inherited,"
+                "(SELECT id FROM tasks WHERE exploration_id=n.exploration_id LIMIT 1) AS source_task_id "
+                "FROM exploration_nodes n WHERE " + where + " AND ($3::bigint=0 OR n.id<$3) ORDER BY n.id DESC LIMIT $4",
+                eid, query, before, maximum + 1)
+            from deadfall.agent.planner_context import node_summary
+
+            items = [node_summary(hydrate(dict(r))) for r in rows[:maximum]]
+            return {"items": items, "facts": items, "total": total,
+                    "has_more": len(rows) > maximum, "next_before": items[-1]["id"] if len(rows) > maximum else 0}
         if kind == "goal":
             rows = await pool().fetch(
                 "SELECT * FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 ORDER BY id LIMIT $3",
@@ -313,15 +355,19 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
                 kind,
                 min(int(p.get("limit", 100)), 1000),
             )
-        else:
+        elif kind == "finding":
             rows = await pool().fetch(
-                "SELECT n.* FROM exploration_nodes n WHERE kind=$2 AND (exploration_id=$1 OR exploration_id IN "
-                "(SELECT s.exploration_id FROM tasks t JOIN task_relations r ON r.task_id=t.id JOIN tasks s ON s.id=r.source_task_id WHERE t.exploration_id=$1 AND s.deleted_at IS NULL)) "
-                "ORDER BY n.id DESC LIMIT $3",
-                eid,
-                kind,
+                "SELECT f.*,f.id AS finding_id,n.id AS id,n.id AS node_id,n.id AS finding_node_id,n.state,n.kind,n.origin,"
+                "(t.exploration_id<>$1) AS inherited,t.id AS source_task_id,"
+                "(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) AS traffic_evidence_count "
+                "FROM findings f JOIN tasks t ON t.id=f.task_id LEFT JOIN exploration_nodes n ON n.id=f.node_id "
+                "WHERE t.deleted_at IS NULL AND (t.exploration_id=$1 OR t.id IN "
+                "(SELECT r.source_task_id FROM task_relations r JOIN tasks current ON current.id=r.task_id WHERE current.exploration_id=$1)) "
+                "ORDER BY f.created_at DESC,f.id DESC LIMIT $2", eid,
                 min(int(p.get("limit", 100)), 1000),
             )
+            from deadfall.agent.planner_context import node_summary
+            return [node_summary({**dict(r), "traffic_count": r["traffic_evidence_count"]}) for r in rows]
         return [hydrate(dict(r)) for r in rows]
 
     async def prove(p):
@@ -576,11 +622,9 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
 
     async def task_scope(p):
         import ipaddress
-        from urllib.parse import urlparse
+        from deadfall.db.asset_normalize import scope_host
 
         tid, _ = await context()
-        if not await pool().fetchval("SELECT coverage_enabled FROM tasks WHERE id=$1", tid):
-            raise ValueError("task coverage is disabled")
         added, errors = [], {}
         for index, item in enumerate(p.get("entries") or p.get("scope") or p.get("items") or [p]):
             try:
@@ -596,9 +640,7 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
                     if not cid:
                         raise ValueError("company not found")
                 elif kind in ("root_domain", "subdomain"):
-                    domain = (urlparse(value if "://" in value else "//" + value).hostname or "").lower().rstrip(".")
-                    if not domain or "." not in domain or "*" in domain:
-                        raise ValueError("invalid scope domain")
+                    domain = scope_host(value)
                 elif kind in ("ip", "cidr"):
                     net = ipaddress.ip_network(value, strict=False)
                     kind = "ip" if net.num_addresses == 1 else "cidr"
@@ -606,16 +648,14 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
                     text = value
                 else:
                     raise ValueError("unsupported scope kind")
-                await pool().execute(
-                    "INSERT INTO task_scope(task_id,kind,company_id,domain,net,value,source,reason) VALUES($1,$2,$3,$4,$5,$6,'agent',$7) ON CONFLICT DO NOTHING",
-                    tid,
-                    kind,
-                    cid,
-                    domain,
-                    net,
-                    text,
-                    p.get("reason", ""),
-                )
+                async with pool().acquire() as conn, conn.transaction():
+                    from deadfall.db.lifecycle import lock_task
+                    from deadfall.db.intent_leases import assert_owner
+                    await lock_task(conn, tid, shared=True)
+                    await assert_owner(conn)
+                    await conn.execute(
+                        "INSERT INTO task_scope(task_id,kind,company_id,domain,net,value,source,reason) VALUES($1,$2,$3,$4,$5,$6,'agent',$7) ON CONFLICT DO NOTHING",
+                        tid, kind, cid, domain, net, text, p.get("reason", ""))
                 added.append(
                     {"kind": kind, "company_id": cid, "domain": domain, "net": str(net) if net else None, "value": text}
                 )
@@ -773,8 +813,12 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
     async def expand(p):
         from deadfall.agent.graph_compactor import expand_digest
 
-        _, eid = await context()
-        return await expand_digest(eid, int(p.get("digest_id") or p.get("id")))
+        row = await node(p.get("digest_id") or p.get("id"), ("digest",), inherited=True)
+        result = await expand_digest(row["exploration_id"], row["id"])
+        if row.get("inherited"):
+            for item in [result["digest"], *result["members"]]:
+                item.update(inherited=True, source_task_id=row["source_task_id"])
+        return result
 
     node_props = {
         "summary": STR, "detail": STR, "evidence": STR, "confidence": STR, "intent_id": ID, "asset_ids": IDS,
@@ -827,7 +871,8 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         async def run(p, kind=kind):
             return await listing(kind, p)
 
-        add(name, f"List {kind} nodes with their current state and evidence.", {"limit": ID}, run)
+        add(name, f"List {kind} nodes with their current state and evidence.",
+            {"limit": ID, **({"before": ID, "q": STR} if kind == "fact" else {})}, run)
     add(
         "prove_goal",
         "Link a fact/finding that proves a local goal and mark that goal met.",
@@ -899,7 +944,8 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
     add(
         "add_task_scope",
         "Deliberately add assets/domains/IPs to the task testing scope.",
-        {"entries": ITEMS, "kind": STR, "value": STR, "reason": STR},
+        {"entries": ITEMS, "kind": {"type": "string", "enum": ["root_domain", "subdomain", "ip", "cidr", "company", "icp", "keyword"]},
+         "value": STR, "reason": STR},
         task_scope,
     )
     add(
@@ -931,6 +977,8 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
             "severity": STR,
             "summary": STR,
             "evidence": STR,
+            "counterevidence": STR,
+            "confidence_rationale": STR,
             "asset_ids": IDS,
             "intent_id": ID,
             "traffic_refs": TRAFFIC_REFS,

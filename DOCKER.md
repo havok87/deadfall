@@ -30,9 +30,14 @@ For a website running on this computer, use
 DEADFALL container refers to the container. For a publicly reachable test website,
 use its normal URL.
 
-The image includes the built-in HTTP tools, Bash, curl, git, jq, and ten bundled
-skills. Skills that depend on additional scanners or remote MCP servers require
+The lean image includes the built-in HTTP tools, Bash, curl, git, jq, and DEADFALL's bundled
+skill library. Skills that depend on additional scanners or remote MCP servers require
 those tools or connections to be configured.
+
+The optional tools image supplies Nmap, Dalfox, BBOT and Playwright/Chromium
+alongside DEADFALL's existing extra tools. See [current operations](docs/operations.md)
+for its build command, offline capability checks, runtime options, source
+installation, backup/restore, migration and release procedures.
 
 ## Ollama on another computer
 

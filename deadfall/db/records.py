@@ -11,6 +11,7 @@ from datetime import datetime
 from typing import Any
 
 from deadfall.db.connection import JSONText, pool
+from deadfall.db import sanitize
 
 TABLES = frozenset(
     {
@@ -110,8 +111,10 @@ async def _fields(table: str, data: dict) -> dict:
         info = schema[key]
         if value is None and info["is_nullable"] == "NO":
             raise ValueError(f"{key} must not be null")
-        if info["data_type"] in ("json", "jsonb") and not isinstance(value, str) and value is not None:
-            value = json.dumps(value, default=str)
+        if info["data_type"] in ("json", "jsonb") and value is not None:
+            value = sanitize.json_text(value)
+        else:
+            value = sanitize.value(value)
         if info["data_type"].startswith("timestamp") and isinstance(value, str):
             value = datetime.fromisoformat(value.replace("Z", "+00:00"))
         result[key] = value
@@ -119,6 +122,11 @@ async def _fields(table: str, data: dict) -> dict:
 
 
 async def insert(table: str, data: dict, *, connection=None) -> dict:
+    if connection is None and table in {"activity", "conversation_activities", "exploration_nodes", "findings", "tool_usage", "skill_usage", "llm_usage", "coverage_ledger"}:
+        async with pool().acquire() as conn, conn.transaction():
+            return await insert(table, data, connection=conn)
+    if connection is not None:
+        await _write_guard(connection, table, data)
     fields = await _fields(table, data)
     db = connection or pool()
     names = ",".join(f'"{key}"' for key in fields)
@@ -128,6 +136,25 @@ async def insert(table: str, data: dict, *, connection=None) -> dict:
         *fields.values(),
     )
     return decoded(row)
+
+
+async def _write_guard(connection, table, data):
+    from deadfall.agent.run_context import current
+    from deadfall.db.intent_leases import assert_owner
+    from deadfall.db.lifecycle import lock_task
+
+    ctx = current.get()
+    owned = {"activity", "conversation_activities", "exploration_nodes", "findings", "tool_usage",
+             "skill_usage", "llm_usage", "coverage_ledger", "task_scope", "task_credentials"}
+    if table not in owned:
+        return
+    task_id = data.get("task_id") or (ctx.task_id if ctx else None)
+    if not task_id and data.get("exploration_id"):
+        task_id = await connection.fetchval("SELECT id FROM tasks WHERE exploration_id=$1", int(data["exploration_id"]))
+    if task_id:
+        await lock_task(connection, int(task_id), shared=True)
+    # A paused worker may flush the transcript of its own run; it cannot emit facts.
+    await assert_owner(connection, allow_paused=table in {"activity", "conversation_activities", "llm_usage", "tool_usage", "skill_usage"})
 
 
 async def get(table: str, key: Any, *, key_column="id", connection=None) -> dict | None:

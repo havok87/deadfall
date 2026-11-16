@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 from deadfall.db.connection import pool
+from deadfall.db import sanitize
 
 
 # --- explorations ---
@@ -41,8 +42,8 @@ async def create_exploration(
     row = await pool().fetchrow(
         "INSERT INTO explorations (goal, description, status, created_at, updated_at) "
         "VALUES ($1, $2, $3, now(), now()) RETURNING *",
-        goal,
-        description,
+        sanitize.text(goal),
+        sanitize.text(description),
         status,
     )
     return dict(row)
@@ -55,7 +56,7 @@ async def update_exploration(exploration_id: int, **fields: Any) -> dict | None:
     for k, v in fields.items():
         if k not in allowed:
             continue
-        args.append(v)
+        args.append(sanitize.value(v))
         sets.append(f"{k} = ${len(args)}")
     if not sets:
         return await get_exploration(exploration_id)
@@ -128,13 +129,13 @@ async def create_exploration_node(
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now(), now()) RETURNING *",
         exploration_id,
         kind,
-        json.dumps(payload) if payload else None,
+        sanitize.json_text(payload) if payload else None,
         priority,
         state,
-        origin,
-        owner,
-        blocked_reason,
-        delete_reason,
+        sanitize.text(origin),
+        sanitize.text(owner),
+        sanitize.text(blocked_reason),
+        sanitize.text(delete_reason),
         content_version,
         cold_since_round,
     )
@@ -169,9 +170,9 @@ async def update_exploration_node(node_id: int, **fields: Any) -> dict | None:
     for k, v in fields.items():
         if k not in allowed:
             continue
-        if k == "payload" and isinstance(v, dict):
-            v = json.dumps(v)
-        args.append(v)
+        if k == "payload" and v is not None:
+            v = sanitize.json_text(v)
+        args.append(sanitize.value(v))
         sets.append(f"{k} = ${len(args)}")
     if not sets:
         return await get_exploration_node(node_id)

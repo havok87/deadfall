@@ -30,7 +30,7 @@ async def load_graph(exploration_id: int) -> ExplorationGraph:
     graph.intents = [hydrate(dict(r)) for r in intents]
 
     facts = await p.fetch(
-        "SELECT * FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'fact' ORDER BY id",
+        "SELECT * FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'fact' ORDER BY id DESC LIMIT 100",
         exploration_id,
     )
     graph.facts = [hydrate(dict(r)) for r in facts]
@@ -42,20 +42,42 @@ async def load_graph(exploration_id: int) -> ExplorationGraph:
         exploration_id,
     )
     graph.assets = [dict(r) for r in assets]
+    graph.hints = [hydrate(dict(r)) for r in await p.fetch(
+        "SELECT * FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND state='active' ORDER BY id", exploration_id)]
+    graph.edges = [dict(r) for r in await p.fetch("SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel", exploration_id)]
+    graph.findings = [dict(r) for r in await p.fetch(
+        "SELECT f.node_id AS id,f.id AS finding_id,f.node_id,f.node_id AS finding_node_id,f.task_id,f.name,f.vulnclass,f.severity,f.summary,f.verification_status,f.status,"
+        "(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) AS traffic_evidence_count FROM findings f "
+        "JOIN tasks t ON t.id=f.task_id WHERE t.exploration_id=$1 ORDER BY f.created_at DESC,f.id DESC", exploration_id)]
 
-    # Only terminal source intents are context. They must never enter this
-    # task's frontier or be written back by save_graph().
+    # Completed source history is read-only context. Inherited intents never
+    # enter this task's frontier or get written back by save_graph().
     for source in await direct_sources(exploration_id):
         rows = await p.fetch(
-            "SELECT * FROM exploration_nodes WHERE exploration_id=$1 "
-            "AND (kind='fact' OR (kind='intent' AND state=ANY($2::text[]))) ORDER BY id",
+            "SELECT n.*,f.id AS finding_id,f.node_id AS finding_node_id,"
+            "(SELECT count(*) FROM finding_traffic_bindings b WHERE b.finding_id=f.id) AS traffic_count "
+            "FROM exploration_nodes n LEFT JOIN findings f ON f.node_id=n.id WHERE n.exploration_id=$1 "
+            "AND n.kind IN ('fact','intent','goal','hint','finding','digest') "
+            "AND (n.kind<>'intent' OR n.state IN ('done','blocked','exhausted','stopped')) ORDER BY n.id",
             source["exploration_id"],
-            ["done", "blocked", "exhausted", "stopped"],
         )
+        source_nodes = []
         for row in rows:
             node = hydrate(dict(row))
             node.update(inherited=True, source_task_id=source["task_id"])
-            (graph.facts if row["kind"] == "fact" else graph.intents).append(node)
+            source_nodes.append(node)
+            if row["kind"] == "fact":
+                graph.facts.append(node)
+            elif row["kind"] == "intent":
+                graph.intents.append(node)
+        visible = {node["id"] for node in source_nodes}
+        source_edges = [
+            {**dict(r), "inherited": True, "source_task_id": source["task_id"]}
+            for r in await p.fetch("SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel", source["exploration_id"])
+            if r["src_id"] in visible and r["dst_id"] in visible
+        ]
+        graph.edges.extend(source_edges)
+        graph.source_context.append({"task_id": source["task_id"], "nodes": source_nodes, "edges": source_edges})
         source_assets = await p.fetch(
             "SELECT DISTINCT a.* FROM assets a JOIN exploration_anchors ea ON ea.asset_id=a.id "
             "JOIN exploration_nodes n ON n.id=ea.node_id WHERE n.exploration_id=$1 ORDER BY a.id",
@@ -76,12 +98,9 @@ async def claim_intent(exploration_id: int, intent_id: int) -> dict | None:
     Skill edits lock this row and reject running work: edits committed first are
     included here, and edits arriving after the claim cannot change this session.
     """
-    row = await pool().fetchrow(
-        "UPDATE exploration_nodes SET state='running',blocked_reason=NULL,updated_at=now() "
-        "WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='open' RETURNING *",
-        intent_id,
-        exploration_id,
-    )
+    from deadfall.db.intent_leases import claim
+
+    row = await claim(exploration_id, intent_id)
     return hydrate(dict(row)) if row else None
 
 
@@ -90,6 +109,13 @@ async def save_graph(graph: ExplorationGraph) -> None:
     eid = int(graph.exploration_id)
     updates = []
     async with p.acquire() as conn, conn.transaction():
+        from deadfall.db.lifecycle import lock_task
+        from deadfall.db.intent_leases import assert_owner
+
+        tid = await conn.fetchval("SELECT id FROM tasks WHERE exploration_id=$1", eid)
+        if tid:
+            await lock_task(conn, tid, shared=True)
+        await assert_owner(conn)
         root = await conn.fetchval(
             "SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' "
             "AND state='origin' ORDER BY id LIMIT 1",
@@ -127,7 +153,8 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         "'no_skill_reason','skill_revision']::text[]))), "
                         "blocked_reason=CASE WHEN coalesce((payload->>'skill_revision')::bigint,0)<>$7 "
                         "THEN blocked_reason ELSE $3 END, updated_at=now() "
-                        "WHERE id=$4 AND exploration_id=$5 AND kind=$6 RETURNING id",
+                        "WHERE id=$4 AND exploration_id=$5 AND kind=$6 "
+                        "AND (lease_token='' OR lease_token=$8) RETURNING id",
                         state,
                         data,
                         node.get("blocked_reason"),
@@ -135,6 +162,7 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         eid,
                         kind,
                         int(node.get("skill_revision", 0)),
+                        node.get("lease_token", ""),
                     )
                     if saved_id is None:
                         # A concurrent hard deletion is authoritative. Numeric
@@ -175,5 +203,9 @@ async def snapshot_graph(exploration_id: int) -> dict[str, Any]:
         "intents": graph.intents,
         "facts": graph.facts,
         "assets": graph.assets,
+        "hints": graph.hints,
+        "findings": graph.findings,
+        "edges": graph.edges,
+        "source_context": graph.source_context,
         "summary": graph.summary(),
     }

@@ -8,8 +8,11 @@ from deadfall.db.records import insert
 
 def exclusive_nodes(root, nodes, edges):
     protected = {n["id"] for n in nodes if n["kind"] == "goal" or n["kind"] == "fact" and n["state"] == "origin"}
+    retired = {n["id"] for n in nodes if n["kind"] == "digest" and n["state"] != "active"}
     parents, down = {}, {}
     for edge in edges:
+        if edge["rel"] == "covers" and edge["src_id"] in retired:
+            continue
         parents.setdefault(edge["dst_id"], set()).add(edge["src_id"])
         if edge["rel"] in ("yields", "derived_from", "spawns"):
             down.setdefault(edge["src_id"], set()).add(edge["dst_id"])
@@ -45,6 +48,11 @@ async def hard_delete(exploration_id, intent_id):
     ):
         await cancel(row["id"])
     async with pool().acquire() as conn, conn.transaction():
+        task_id = await conn.fetchval("SELECT id FROM tasks WHERE exploration_id=$1", exploration_id)
+        if task_id:
+            from deadfall.db.lifecycle import lock_task
+
+            await lock_task(conn, task_id)
         nodes = await conn.fetch(
             "SELECT id,kind,state FROM exploration_nodes WHERE exploration_id=$1 FOR UPDATE", exploration_id
         )
@@ -81,7 +89,8 @@ async def hard_delete(exploration_id, intent_id):
                         continue
                     usage = {k: frame[k] for k in token_keys}
                     if frame["kind"] == "usage":
-                        pending, pending_at = usage, frame["created_at"]
+                        if any(v is not None for v in usage.values()):
+                            pending, pending_at = usage, frame["created_at"]
                     else:
                         accumulate(
                             frame["created_at"],

@@ -165,6 +165,7 @@ function appendUploads(desc: string, atts: ChatAttachment[]): string {
 // worker), so the list has to be pulled; 10s is plenty for status / progress / token changes.
 const POLL_MS = 10_000;
 const MAX_SOURCE_TASKS = 8;
+const MAX_COMPANIES = 32;
 
 // fmtTokens renders a compact token count (1234 → 1.2k, 2_000_000 → 2M).
 function fmtTokens(n: number): string {
@@ -1342,7 +1343,6 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
         <Input
           ref={inputRef}
           value={name}
-          maxLength={200}
           autoFocus
           disabled={saving}
           aria-label={`Task #${task.id} name`}
@@ -2604,7 +2604,11 @@ function CompanyPicker({
       }}
       multiple
       value={selectedIDs}
-      onValueChange={(next) => onValueChange(next.map(Number).filter(Number.isFinite))}
+      onValueChange={(next) => {
+        const ids = [...new Set(next.map(Number).filter(Number.isFinite))];
+        if (ids.length > MAX_COMPANIES) { toast.error(`Link up to ${MAX_COMPANIES} companies`); return; }
+        onValueChange(ids);
+      }}
     >
       <ComboboxChips>
         <ComboboxValue>
@@ -3135,6 +3139,10 @@ function CreateTaskSheet({
   async function createTask() {
     if (!description.trim() || !goal.trim()) {
       toast.error("Please fill in the description and goal");
+      return;
+    }
+    if (companyIDs.length > MAX_COMPANIES || [...name.trim()].length > 200) {
+      toast.error("Use a name of at most 200 characters and at most 32 linked companies");
       return;
     }
     if (sourceTaskIDs.length > MAX_SOURCE_TASKS) {

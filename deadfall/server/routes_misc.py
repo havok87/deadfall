@@ -19,6 +19,7 @@ public_router = APIRouter(prefix="/api")
 DEFAULTS = {
     "traffic_capture": True,
     "agent_traffic_binding": AGENT_TRAFFIC_BINDING_DEFAULT,
+    "noa_compaction": False,
     "llm_record": False,
     "web_search_enabled": False,
     "web_search_backend": "ddgs",
@@ -41,6 +42,8 @@ DEFAULTS = {
     "notify_enabled": True,
     "notify_public_base_url": "",
     "notify_digest_interval_min": 5,
+    "notify_summary_max_runes": 120,
+    "notify_assets_max_shown": 3,
 }
 KEYS = {key: key for key in DEFAULTS}
 KEYS.update(
@@ -48,6 +51,8 @@ KEYS.update(
         "notify_enabled": "notify.enabled",
         "notify_public_base_url": "notify.public_base_url",
         "notify_digest_interval_min": "notify.digest_interval_min",
+        "notify_summary_max_runes": "notify.summary_max_runes",
+        "notify_assets_max_shown": "notify.assets_max_shown",
     }
 )
 
@@ -59,8 +64,9 @@ async def health(request: Request):
     except HTTPException:
         return {"ok": True}
     from deadfall import __version__
+    from deadfall.server.release_notice import latest_release
 
-    return {"ok": True, "service": "deadfall", "version": __version__}
+    return {"ok": True, "service": "deadfall", "version": __version__, **await latest_release()}
 
 
 @router.get("/stats")
@@ -133,7 +139,11 @@ async def log_stream(request: Request, since: int = 0):
 
 @router.get("/settings")
 async def settings():
+    from deadfall.server.secrets import mask_proxy
+
     result = {key: await get_setting(KEYS[key], default) for key, default in DEFAULTS.items()}
+    for key in ("global_proxy", "web_search_proxy"):
+        result[key] = mask_proxy(result[key])
     result["brave_key_set"] = bool(await get_setting("brave_search_api_key", ""))
     result["tavily_key_set"] = bool(await get_setting("tavily_search_api_key", ""))
     return result
@@ -141,12 +151,24 @@ async def settings():
 
 @router.put("/settings")
 async def put_settings(body: dict, request: Request):
+    from deadfall.server.secrets import restore_proxy
+
     updates = {
         k: v
         for k, v in body.items()
         if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}
     }
+    for key in ("global_proxy", "web_search_proxy"):
+        if key in updates:
+            try:
+                updates[key] = restore_proxy(updates[key], await get_setting(key, ""))
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
     for key, value in updates.items():
+        if key in ("notify_summary_max_runes", "notify_assets_max_shown"):
+            maximum = 4000 if key == "notify_summary_max_runes" else 50
+            if type(value) is not int or not 0 <= value <= maximum:
+                raise HTTPException(400, f"{key} must be between 0 and {maximum}")
         if key == "skill_policy_mode" and value not in ("off", "shadow", "enforce"):
             raise HTTPException(400, "skill_policy_mode must be off, shadow, or enforce")
         if key in DEFAULTS and isinstance(DEFAULTS[key], bool) and not isinstance(value, bool):
@@ -447,12 +469,21 @@ async def report(task: int | None = None):
         raise HTTPException(404, "task not found")
     title = data["task"]["description"] or "Security report"
     parts = [f"# {title}", f"Generated: {datetime.now(timezone.utc).isoformat()}", f"Findings: {data['finding_count']}"]
+    parts.append("## Goal\n\n" + (data["task"]["goal"] or "No goal specified"))
+    parts.append("## Assets\n\n" + (
+        "\n".join(f"- {kind}: {count}" for kind, count in data["asset_counts"].items()) or "No assets recorded"
+    ))
+    if not data["findings"]:
+        parts.append("No findings recorded.")
     for finding in data["findings"]:
         parts.extend(
             [f"## {finding['name']} ({finding['severity']})",
              f"Verification: {finding['verification_status']} (POE L{finding['poe_level']}). {finding['verification_note']}",
-             finding["summary"] or "", finding["report"] or ""]
+             finding["summary"] or "", finding["evidence"] or "", finding["report"] or ""]
         )
+        for key, heading in (("counterevidence", "Counterevidence"), ("confidence_rationale", "Confidence rationale")):
+            if finding.get(key):
+                parts.append(f"### {heading}\n\n{finding[key]}")
     if data["coverage"] is not None:
         from deadfall.db.coverage_ledger import markdown
 

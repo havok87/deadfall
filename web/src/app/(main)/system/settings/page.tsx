@@ -2,7 +2,7 @@
 
 import * as React from "react";
 
-import { CpuIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import { CpuIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
@@ -39,6 +39,7 @@ export default function SystemSettingsPage() {
   // Operation constraint injection scope (both on by default).
   const [injectPlanner, setInjectPlanner] = React.useState(true);
   const [injectWorker, setInjectWorker] = React.useState(true);
+  const [noaCompaction, setNoaCompaction] = React.useState(false);
   const [pacingMode, setPacingMode] = React.useState<PacingMode>("off");
   const [pacingBase, setPacingBase] = React.useState("0");
   const [pacingJitter, setPacingJitter] = React.useState("0");
@@ -61,6 +62,7 @@ export default function SystemSettingsPage() {
     setWorkers(String(s.workers ?? 3));
     setInjectPlanner(s.constraints_inject_planner !== false);
     setInjectWorker(s.constraints_inject_worker !== false);
+    setNoaCompaction(!!s.noa_compaction);
     setPacingMode(s.pacing_mode ?? "off");
     setPacingBase(String(s.pacing_base_ms ?? 0));
     setPacingJitter(String(s.pacing_jitter_ms ?? 0));
@@ -184,6 +186,20 @@ export default function SystemSettingsPage() {
       .catch(() => setInjectWorker(!v)); // revert on failure
   };
 
+  const toggleNoaCompaction = (v: boolean) => {
+    setNoaCompaction(v); // optimistic
+    api
+      .setSettings({ noa_compaction: v })
+      .then((s) => {
+        apply(s);
+        toast.success(v ? "Enabled noa context compaction (applies to runs started afterwards)" : "Disabled noa context compaction (built-in compaction restored)");
+      })
+      .catch((e) => {
+        setNoaCompaction(!v); // revert on failure
+        toast.error(`Save failed: ${(e as Error).message}`);
+      });
+  };
+
   // Persist a web-search patch (enable and/or backend). Optimistic with refetch.
   const saveWebSearch = (patch: Partial<Settings>) => {
     setSaving(true);
@@ -288,6 +304,34 @@ export default function SystemSettingsPage() {
           balance-fill by content height. Card spacing uses mb rather than gap — in a multi-column layout
           column-gap only covers the gaps between columns; row spacing must come from the children. */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <FlaskConicalIcon className="size-4" />
+              Experimental features
+            </CardTitle>
+            <CardDescription>
+              Mechanisms still being validated, off by default. They may change agent behavior or affect stability; enable only after understanding the impact.
+              <br />
+              <b>noa context compaction</b>: the model actively compacts long conversation history. When enabled, the four agent types integrated into the platform (
+              <b>planner / worker / main agent / chat</b>) switch to noa-managed context in place of the built-in compaction,
+              and the pre-compaction originals are archived under the task working directory for later review. Switching takes effect immediately (for runs started afterwards) without rebuilding agents;
+              when disabled, the built-in compaction is restored immediately.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex items-center justify-between gap-4">
+            <Label htmlFor="noa-compaction" className="text-sm font-normal text-muted-foreground">
+              noa context compaction{noaCompaction ? " · On" : " · Off"}
+            </Label>
+            <Switch
+              id="noa-compaction"
+              checked={noaCompaction}
+              disabled={!loaded}
+              onCheckedChange={toggleNoaCompaction}
+            />
+          </CardContent>
+        </Card>
+
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">

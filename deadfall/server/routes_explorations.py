@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
@@ -87,9 +86,11 @@ async def graph(task: str = ""):
     }
     for source in await direct_sources(t["exploration_id"]):
         inherited = await pool().fetch(
-            "SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id",
+            "SELECT * FROM exploration_nodes WHERE exploration_id=$1 "
+            "AND (kind<>'intent' OR state IN ('done','blocked','exhausted','stopped')) ORDER BY id",
             source["exploration_id"],
         )
+        visible = {row["id"] for row in inherited}
         source_edges = await pool().fetch(
             "SELECT * FROM exploration_edges WHERE exploration_id=$1 ORDER BY src_id,dst_id,rel",
             source["exploration_id"],
@@ -101,7 +102,7 @@ async def graph(task: str = ""):
         result["edges"].extend(
             {"src": str(row["src_id"]), "dst": str(row["dst_id"]), "rel": row["rel"],
              "inherited": True, "source_task_id": str(source["task_id"])}
-            for row in source_edges
+            for row in source_edges if row["src_id"] in visible and row["dst_id"] in visible
         )
     return result
 
@@ -250,11 +251,23 @@ async def stream_activity(request: Request, task: str = "", since: int = 0):
 
 @router.get("/activity/{seq}")
 async def activity_detail(seq: int, task: str = ""):
+    from deadfall.db.exploration_sources import direct_sources
     t = await resolve_task(task)
     row = await pool().fetchrow("SELECT * FROM activity WHERE id=$1 AND exploration_id=$2", seq, t["exploration_id"])
+    if row:
+        return {"detail": row["detail"], **activity_dto(row)}
+    sources = {s["exploration_id"]: s["task_id"] for s in await direct_sources(t["exploration_id"])}
+    row = await pool().fetchrow("SELECT * FROM activity WHERE id=$1", seq)
+    if row and row["exploration_id"] in sources:
+        node = await pool().fetchrow("SELECT kind,state FROM exploration_nodes WHERE id=$1", row["node_id"]) if row["node_id"] else None
+        terminal = node and node["kind"] == "intent" and node["state"] in ("done", "blocked", "exhausted", "stopped")
+        result = activity_dto(row)
+        result.update(inherited=True, source_task_id=str(sources[row["exploration_id"]]),
+                      detail=row["detail"] if terminal else "")
+        return result
     if not row:
         raise HTTPException(404, "activity not found")
-    return {"detail": row["detail"], **activity_dto(row)}
+    raise HTTPException(404, "activity not found")
 
 
 @router.get("/main-sessions")
@@ -341,32 +354,11 @@ async def findings(request: Request):
 
 @router.get("/findings/groups")
 async def groups(request: Request):
+    from deadfall.server.finding_views import grouped
+
     page, size = finding_page(request)
-    rows, total = await finding_rows(**finding_filters(request), limit=100000)
-    grouped = {}
-    for row in rows:
-        group = grouped.setdefault(
-            row["task_id"],
-            {
-                "task_id": str(row["task_id"]) if row["task_id"] else None,
-                "task_name": row["task_name"],
-                "task_description": row["task_description"],
-                "task_status": row["task_status"] or "",
-                "count": 0,
-                **{s: 0 for s in ("critical", "high", "medium", "low")},
-                "last_found_at": row["created_at"].isoformat(),
-            },
-        )
-        group["count"] += 1
-        if row["severity"] in ("critical", "high", "medium", "low"):
-            group[row["severity"]] += 1
-    return {
-        "items": list(grouped.values())[(page - 1) * size : page * size],
-        "total": len(grouped),
-        "finding_total": total,
-        "page": page,
-        "page_size": size,
-    }
+    items, total, finding_total = await grouped(finding_filters(request), page, size)
+    return {"items": items, "total": total, "finding_total": finding_total, "page": page, "page_size": size}
 
 
 @router.get("/findings/asset-tree")
@@ -375,82 +367,102 @@ async def asset_tree(request: Request):
 
     filters = finding_filters(request)
     filters.pop("asset_scope")
-    rows, _ = await finding_rows(**filters, limit=100000)
+    rows, _ = await finding_rows(**filters, limit=None)
     return await tree(rows)
 
 
 @router.get("/findings/stats")
-async def finding_stats():
-    rows = await pool().fetch("SELECT severity,status,vulnclass,count(*) AS count FROM findings GROUP BY 1,2,3")
+async def finding_stats(request: Request):
+    import time
+    from deadfall.server.archive_statistics import BACKFILL_SECONDS, supplement
+
+    rows = await pool().fetch("SELECT severity,status,verification_status,vulnclass,count(*) AS count FROM findings GROUP BY 1,2,3,4")
     tasks = await pool().fetch(
         "SELECT f.task_id AS id,coalesce(t.name,'') AS name,coalesce(t.description,'') AS description,count(*) AS count FROM findings f LEFT JOIN tasks t ON t.id=f.task_id GROUP BY 1,2,3"
     )
-    return {
+    result = {
         "total": sum(r["count"] for r in rows),
         "pending": sum(r["count"] for r in rows if r["status"] == "pending"),
         **{s: sum(r["count"] for r in rows if r["severity"] == s) for s in ("critical", "high", "medium", "low")},
         "vulnclasses": sorted({r["vulnclass"] for r in rows if r["vulnclass"]}),
         "tasks": [dict(r) for r in tasks],
+        "verification": {s: sum(r["count"] for r in rows if r["verification_status"] == s)
+                         for s in {r["verification_status"] for r in rows}},
     }
+    cold = await pool().fetch("SELECT a.* FROM task_archives a JOIN tasks t ON t.id=a.task_id WHERE t.archived_at IS NOT NULL")
+    classes = set(result["vulnclasses"])
+    deadline = time.monotonic() + BACKFILL_SECONDS
+    warnings = []
+    for raw in cold:
+        row = decoded(raw)
+        aggregate, warning = await supplement(row, request.app.state.data_dir, deadline)
+        if warning:
+            warnings.append(warning)
+        severity = aggregate.get("findings") or {}
+        count = sum(severity.values())
+        result["total"] += count
+        result["pending"] += (aggregate.get("finding_statuses") or {}).get("pending", 0)
+        for key in ("critical", "high", "medium", "low"):
+            result[key] += severity.get(key, 0)
+        classes.update(aggregate.get("finding_vulnclasses") or [])
+        for key, value in (aggregate.get("finding_verifications") or {}).items():
+            result["verification"][key] = result["verification"].get(key, 0) + value
+        if count:
+            result["tasks"].append({"id": row["task_id"], "name": row["task_name"],
+                                    "description": row["task_description"], "count": count})
+    result["vulnclasses"] = sorted(classes)
+    result["tasks"].sort(key=lambda r: (-r["count"], r["id"] or 0))
+    if warnings:
+        result["warnings"] = warnings
+    return result
 
 
 @router.get("/findings/export")
 async def export_findings(request: Request, format: str = "json", scope: str = "filtered", ids: str = ""):
-    import csv, io, zipfile
+    import csv, io
+    from deadfall.report.findings import prepare, markdown, evidence_zip
+    from deadfall.server.finding_views import integer
 
-    rows, _ = await finding_rows(**(finding_filters(request) if scope != "all" else {}), limit=100000)
+    if scope not in ("filtered", "all", "selected"):
+        raise HTTPException(400, "unsupported export scope")
+    if format not in ("json", "csv", "md", "markdown", "md-single", "md-zip"):
+        raise HTTPException(400, "unsupported export format")
+    filters = finding_filters(request) if scope == "filtered" else {}
     if scope == "selected":
-        rows = [r for r in rows if str(r["id"]) in ids.split(",")]
-    if format == "json":
-        return Response(
-            json.dumps([await finding_dto(r, True) for r in rows], default=str),
-            media_type="application/json",
-            headers={"Content-Disposition": 'attachment; filename="findings.json"'},
-        )
-
-    def markdown(r):
-        return (
-            "# " + (r["name"] or r["vulnclass"]) + "\n\n"
-            + f"Verification: {r['verification_status']} (POE L{r['poe_level']}). {r['verification_note']}\n\n"
-            + r["summary"] + "\n\n" + r["evidence"] + "\n\n" + r["report"]
-        )
-
-    if format in ("md", "markdown", "md-single"):
-        return Response(
-            "\n\n".join(markdown(r) for r in rows),
-            media_type="text/markdown",
-            headers={"Content-Disposition": 'attachment; filename="findings.md"'},
-        )
-    if format == "md-zip":
-        out = io.BytesIO()
-        with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
-            for r in rows:
-                archive.writestr(str(r["id"]) + ".md", markdown(r))
-        return Response(
-            out.getvalue(),
-            media_type="application/zip",
-            headers={"Content-Disposition": 'attachment; filename="findings.zip"'},
-        )
-    if format == "csv":
-        out = io.StringIO()
-        fields = ["id", "name", "vulnclass", "severity", "status", "verification_status", "poe_level",
-                  "verification_note", "summary", "evidence", "report"]
-        writer = csv.DictWriter(out, fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-        return Response(
-            out.getvalue(),
-            media_type="text/csv",
-            headers={"Content-Disposition": 'attachment; filename="findings.csv"'},
-        )
-    raise HTTPException(400, "unsupported export format")
+        selected = list(dict.fromkeys(integer(i) for i in ids.split(",")))
+        if not selected or 0 in selected:
+            raise HTTPException(400, "selected export requires valid finding IDs")
+        filters["ids"] = selected
+    rows, _ = await finding_rows(**filters, limit=None)
+    try:
+        found, bodies = await prepare(rows, request.app.state.data_dir, with_bodies=format == "md-zip")
+        if format == "json":
+            content, media, suffix = json.dumps(found, default=str), "application/json", "json"
+        elif format in ("md", "markdown", "md-single"):
+            content, media, suffix = "\n\n".join(markdown(f) for f in found), "text/markdown", "md"
+        elif format == "md-zip":
+            content, media, suffix = evidence_zip(found, bodies), "application/zip", "zip"
+        else:
+            out = io.StringIO()
+            fields = ["id", "name", "vulnclass", "severity", "status", "task_id", "task_name", "task_description", "created_at",
+                      "verification_status", "poe_level", "verification_note", "summary", "evidence", "counterevidence",
+                      "confidence_rationale", "report", "evidence_version", "report_evidence_version", "report_stale", "assets", "traffic_count"]
+            writer = csv.DictWriter(out, fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows({**f, "assets": json.dumps(f["assets"], default=str)} for f in found)
+            content, media, suffix = out.getvalue(), "text/csv", "csv"
+    except (ValueError, OSError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="findings.{suffix}"'})
 
 
 @router.get("/findings/retests/active")
 async def active_retests():
+    from deadfall.server.retest_admission import projection
+
     return {
         "retests": [
-            decoded(r)
+            projection(r, active=True)
             for r in await pool().fetch(
                 "SELECT * FROM finding_retests WHERE status IN ('pending','running') ORDER BY id"
             )
@@ -473,7 +485,7 @@ async def finding_detail(ident: int):
 @router.patch("/findings/{ident}")
 async def patch_finding(ident: int, body: dict):
     row = await finding(ident)
-    allowed = {"name", "summary", "evidence", "severity", "status", "report", "vulnclass", "asset_ids"}
+    allowed = {"name", "summary", "evidence", "severity", "status", "report", "vulnclass", "asset_ids", "counterevidence", "confidence_rationale"}
     if set(body) - allowed:
         raise HTTPException(400, "unsupported finding fields")
     if "severity" in body and body["severity"] not in ("critical", "high", "medium", "low", ""):
@@ -491,9 +503,9 @@ async def patch_finding(ident: int, body: dict):
     ):
         raise HTTPException(400, "invalid status")
     async with pool().acquire() as conn, conn.transaction():
-        row = decoded(await conn.fetchrow("SELECT * FROM findings WHERE id=$1 FOR UPDATE", ident))
-        if not row:
-            raise HTTPException(404, "finding not found")
+        from deadfall.server.routes_finding_traffic import locked
+
+        row = decoded(await locked(conn, ident))
         if "asset_ids" in body:
             body["asset_ids"] = list(dict.fromkeys(int(i) for i in body["asset_ids"]))
             if len(body["asset_ids"]) != await conn.fetchval(
@@ -532,9 +544,9 @@ async def patch_finding(ident: int, body: dict):
 @router.delete("/findings/{ident}")
 async def delete_finding(ident: int):
     async with pool().acquire() as conn, conn.transaction():
-        row = await conn.fetchrow("SELECT node_id FROM findings WHERE id=$1 FOR UPDATE", ident)
-        if not row:
-            raise HTTPException(404, "finding not found")
+        from deadfall.server.routes_finding_traffic import locked
+
+        row = await locked(conn, ident)
         await conn.execute("DELETE FROM findings WHERE id=$1", ident)
         if row["node_id"]:
             await conn.execute("DELETE FROM exploration_nodes WHERE id=$1", row["node_id"])
@@ -562,8 +574,15 @@ async def deepen(ident: int, body: dict):
     row = await finding(ident)
     if not row["task_id"]:
         raise HTTPException(400, "finding has no task")
-    task = await get("tasks", row["task_id"])
-    async with pool().acquire() as conn, conn.transaction():
+    text = body.get("description", body.get("message", body.get("instruction", "")))
+    if not isinstance(text, str) or len(text.strip()) > 4000:
+        raise HTTPException(400, "description must be text of at most 4000 characters")
+    text = text.strip() or f"Investigate the impact of finding {ident}: {row['name']}"
+    async def mutation(conn, task):
+        from deadfall.db.lifecycle import lock_finding
+        current = decoded(await lock_finding(conn, ident))
+        if current["task_id"] != task["id"]:
+            raise ValueError("finding task changed")
         intent = await insert(
             "exploration_nodes",
             {
@@ -572,74 +591,56 @@ async def deepen(ident: int, body: dict):
                 "state": "open",
                 "origin": "human",
                 "payload": {
-                    "text": body.get("message")
-                    or body.get("instruction")
-                    or f"Investigate the impact of finding {ident}: {row['name']}",
+                    "text": text, "description": text,
                     "finding_id": ident,
                 },
-                "priority": 1,
+                "priority": 10,
             },
             connection=conn,
         )
-        if row["node_id"]:
+        if current["node_id"]:
             await conn.execute(
                 "INSERT INTO exploration_edges(exploration_id,src_id,dst_id,rel) VALUES($1,$2,$3,'spawns')",
                 task["exploration_id"],
-                row["node_id"],
+                current["node_id"],
                 intent["id"],
             )
-        for asset_id in row["asset_ids"]:
+        for asset_id in current["asset_ids"]:
             await conn.execute(
-                "INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2) ON CONFLICT DO NOTHING",
+                "INSERT INTO exploration_anchors(node_id,asset_id) SELECT $1,id FROM assets WHERE id=$2 ON CONFLICT DO NOTHING",
                 intent["id"],
                 int(asset_id),
             )
-    from deadfall.server.routes_task_workflows import revive
-
-    await revive(row["task_id"])
-    return {"intent_id": str(intent["id"]), "task_id": str(row["task_id"]), "state": "open", "queued": True}
+        audit = await insert("activity", {"exploration_id": task["exploration_id"], "node_id": intent["id"],
+                            "worker": "main", "kind": "user", "detail": text}, connection=conn)
+        return {"intent_id": str(intent["id"]), "audit": audit}
+    from deadfall.server.engine import get_engine
+    try:
+        admitted = await get_engine().start_task(row["task_id"], mutation=mutation)
+    except (RuntimeError, ValueError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    from deadfall.server.broadcast import manager, BroadcastEvent
+    await manager.broadcast(BroadcastEvent(kind="activity", payload={**admitted["mutation"]["audit"], "task_id": str(row["task_id"])}))
+    return {"intent_id": admitted["mutation"]["intent_id"], "task_id": str(row["task_id"]),
+            "state": "open", "queued": admitted["queued"], "status": admitted["status"]}
 
 
 @router.get("/findings/{ident}/retests")
 async def retests(ident: int):
+    from deadfall.server.retest_admission import projection
+
     await finding(ident)
     return {
         "retests": [
-            decoded(r)
+            projection(r)
             for r in await pool().fetch("SELECT * FROM finding_retests WHERE finding_id=$1 ORDER BY id DESC", ident)
         ]
     }
 
 
 @router.post("/findings/{ident}/retests")
-async def start_retest(ident: int, body: dict):
-    row = await finding(ident)
-    async with pool().acquire() as conn, conn.transaction():
-        await conn.fetchval("SELECT id FROM findings WHERE id=$1 FOR UPDATE", ident)
-        if await conn.fetchval(
-            "SELECT id FROM finding_retests WHERE finding_id=$1 AND status IN ('pending','running')", ident
-        ):
-            raise HTTPException(409, "a retest is already running")
-        conv = await insert(
-            "conversations",
-            {"agent_key": "retester", "title": f"Retest: {row['name'] or row['vulnclass']}"},
-            connection=conn,
-        )
-        retest = await insert(
-            "finding_retests",
-            {
-                "finding_id": ident,
-                "conversation_id": conv["id"],
-                "snapshot": row,
-                "notes": body.get("notes", ""),
-                "status": "running",
-                "started_at": datetime.now(timezone.utc),
-            },
-            connection=conn,
-        )
-    from deadfall.server.conversation_runtime import get_runtime
+async def start_retest(ident: int, body: dict, response: Response):
+    from deadfall.server.retest_admission import start
 
-    await get_runtime().start(
-        conv["id"], "Retest the finding bound to this conversation. " + body.get("notes", ""), task_id=row["task_id"]
-    )
-    return {"retest": retest, "created": True}
+    data, response.status_code = await start(ident, body)
+    return data

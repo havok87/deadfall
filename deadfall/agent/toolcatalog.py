@@ -62,6 +62,9 @@ class ToolCatalog:
         from deadfall.agent.domain_tools import DEFAULT_BINDINGS
 
         reg = self._builtin_tools(exploration_id, company_id, task_id)
+        from deadfall.agent.traffic_tools import tools as traffic_tools
+        for tool in traffic_tools():
+            reg.register(tool)
         rows = await pool().fetch("SELECT * FROM tools WHERE system")
         configured = {row["key"] for row in rows}
         for name, bindings in DEFAULT_BINDINGS.items():
@@ -107,12 +110,19 @@ class ToolCatalog:
         from deadfall.agent.orchestration_tools import register as host_tools
 
         await host_tools(reg, agent_key)
+        from deadfall.agent.platform_tools import register as platform_tools
+        from deadfall.agent.run_context import current
+        ctx = current.get()
+        await platform_tools(reg, agent_key, skill_dir=skill_dir, data_dir=ctx.work_dir if ctx else "")
         if not task_id or not await pool().fetchval("SELECT coverage_enabled FROM tasks WHERE id=$1", task_id):
             reg._tools.pop("record_coverage", None)
         from deadfall.db.settings import AGENT_TRAFFIC_BINDING_DEFAULT, get_setting
 
         if not await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
             reg._tools.pop("bind_finding_traffic", None)
+            if agent_key == "reporter":
+                for name in ("traffic_search", "traffic_get", "traffic_blob"):
+                    reg._tools.pop(name, None)
             for name in ("report_finding", "insert_finding", "add_hint", "add_task_hint"):
                 if tool := reg.get(name):
                     properties = tool.input_schema.get("properties", {})

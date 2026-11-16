@@ -46,8 +46,11 @@ class AgentSession:
     wrapup_max_turns: int = 10
     deadline_unix: float = 0
     stop_reason: str = field(default="", init=False)
+    generated_messages: list[dict[str, Any]] = field(default_factory=list, init=False)
     _cancelled: bool = field(default=False, init=False, repr=False)
     _dynamic_context_window: bool = field(default=False, init=False, repr=False)
+    _model_compaction: Any = field(default=None, init=False, repr=False)
+    _tool_query: str = field(default="", init=False, repr=False)
     _settling: bool = field(default=False, init=False, repr=False)
     _budget_settling: bool = field(default=False, init=False, repr=False)
 
@@ -56,6 +59,10 @@ class AgentSession:
 
         ctx = current.get()
         return (ctx.budget_meter or ctx.budget_ledger) if ctx else None
+
+    def _append_message(self, message):
+        self.messages.append(message)
+        self.generated_messages.append(message)
 
     def _budget_exhausted(self):
         from deadfall.agent.run_context import current
@@ -74,7 +81,7 @@ class AgentSession:
         try:
             async for chunk in self.pool.complete(
                 model_messages(self.messages), system=self.system_prompt,
-                tools=self.registry.schemas() or None, preferred=self.preferred_profile,
+                tools=self._schemas() or None, preferred=self.preferred_profile,
             ):
                 tokens += chunk.input_tokens + chunk.output_tokens
                 yield chunk
@@ -85,6 +92,35 @@ class AgentSession:
             if budget and not attempts[0]:
                 budget.record(tokens)
 
+    def _schemas(self):
+        from deadfall.agent.tool_projection import configured
+        deferred = getattr(self.registry, "deferred", None)
+        return configured(self._tool_query, self.registry.schemas(), getattr(deferred, "tools", ()))
+
+    async def _configure_compaction(self):
+        from deadfall.agent.run_context import current
+        from deadfall.db.settings import get_setting
+        ctx = current.get()
+        if not ctx or not ctx.work_dir:
+            return
+        try:
+            if not await get_setting("noa_compaction", False):
+                return
+            from deadfall.agent.model_compaction import ModelCompaction
+            from pathlib import Path
+            root = Path(ctx.work_dir)
+            # All session archives share the run data root, including worker subdirectories.
+            for parent in (root, *root.parents):
+                if parent.name in ("tasks", "conversations"):
+                    root = parent.parent
+                    break
+            compactor = ModelCompaction(self, root, ctx.session_id)
+            self.registry.register(compactor.tool())
+            self.system_prompt += compactor.prompt
+            self._model_compaction = compactor
+        except Exception:
+            log.exception("Model compaction setup failed; retaining built-in compaction")
+
     def __post_init__(self):
         self._dynamic_context_window = self.max_context_tokens is None
         if self.max_context_tokens is None:
@@ -94,7 +130,12 @@ class AgentSession:
         self._cancelled = True
 
     def _prepare(self):
+        self.generated_messages = []
         self.registry = self.registry.copy()
+        if self._model_compaction is not None:
+            self.registry._tools.pop("Compress", None)
+            self.system_prompt = self.system_prompt.replace(self._model_compaction.prompt, "", 1)
+            self._model_compaction = None
         deferred = getattr(self.registry, "deferred", None)
         if deferred:
             for message in self.messages:
@@ -123,12 +164,22 @@ class AgentSession:
             profile = profiles[0]
             overhead = (len(self.system_prompt) + len(json.dumps(self.registry.schemas(), default=str))) // 4
             self.max_context_tokens = max(1, profile.context_window - profile.max_tokens - overhead)
-        self.messages = compact_messages(self.messages, self.max_context_tokens)
+        if self._model_compaction is None:
+            self.messages = compact_messages(self.messages, self.max_context_tokens)
 
     async def run(self, user_message: str) -> str:
+        import uuid
+        from contextlib import nullcontext
+        from deadfall.agent.run_context import scope, current
+        with scope(run_id=uuid.uuid4().hex) if current.get() else nullcontext():
+            return await self._run_session(user_message)
+
+    async def _run_session(self, user_message: str) -> str:
         from deadfall.agent.budget import BudgetReached
 
         self._prepare()
+        self._tool_query = user_message
+        await self._configure_compaction()
         try:
             try:
                 async with asyncio.timeout(self.run_timeout_seconds or None):
@@ -171,7 +222,8 @@ class AgentSession:
 
     async def _run(self, user_message: str) -> str:
         self.stop_reason = ""
-        self.messages.append({"role": "user", "content": user_message})
+        if user_message:
+            self._append_message({"role": "user", "content": user_message})
         final_text = ""
 
         for turn in range(self.max_turns) if self.max_turns > 0 else itertools.count():
@@ -183,7 +235,7 @@ class AgentSession:
                 break
 
             while self.pending_messages:
-                self.messages.append({"role": "user", "content": self.pending_messages.pop(0)})
+                self._append_message({"role": "user", "content": self.pending_messages.pop(0)})
 
             await self._compact()
 
@@ -191,11 +243,11 @@ class AgentSession:
             final_text = text
 
             if not tool_calls:
-                self.messages.append({"role": "assistant", "content": text})
+                self._append_message({"role": "assistant", "content": text})
                 if self.hooks:
                     prevent, errors, _ = self.hooks.stop(self.messages)
                     if prevent and errors:
-                        self.messages.append(
+                        self._append_message(
                             {
                                 "role": "user",
                                 "content": "\n".join(errors),
@@ -217,10 +269,10 @@ class AgentSession:
                         "input": tc["input"],
                     }
                 )
-            self.messages.append({"role": "assistant", "content": assistant_content})
+            self._append_message({"role": "assistant", "content": assistant_content})
 
             tool_results = await self._execute_tools(tool_calls)
-            self.messages.append(
+            self._append_message(
                 {
                     "role": "user",
                     "content": tool_results,
@@ -232,9 +284,19 @@ class AgentSession:
         return final_text
 
     async def run_stream(self, user_message: str) -> AsyncIterator[Chunk]:
+        import uuid
+        from contextlib import nullcontext
+        from deadfall.agent.run_context import scope, current
+        with scope(run_id=uuid.uuid4().hex) if current.get() else nullcontext():
+            async for chunk in self._stream_session(user_message):
+                yield chunk
+
+    async def _stream_session(self, user_message: str) -> AsyncIterator[Chunk]:
         from deadfall.agent.budget import BudgetReached
 
         self._prepare()
+        self._tool_query = user_message
+        await self._configure_compaction()
         try:
             try:
                 async with asyncio.timeout(self.run_timeout_seconds or None):
@@ -253,7 +315,8 @@ class AgentSession:
 
     async def _run_stream(self, user_message: str) -> AsyncIterator[Chunk]:
         self.stop_reason = ""
-        self.messages.append({"role": "user", "content": user_message})
+        if user_message:
+            self._append_message({"role": "user", "content": user_message})
 
         for turn in range(self.max_turns) if self.max_turns > 0 else itertools.count():
             if self._cancelled:
@@ -264,7 +327,7 @@ class AgentSession:
                 break
 
             while self.pending_messages:
-                self.messages.append({"role": "user", "content": self.pending_messages.pop(0)})
+                self._append_message({"role": "user", "content": self.pending_messages.pop(0)})
 
             await self._compact()
 
@@ -307,11 +370,11 @@ class AgentSession:
                 parsed_calls.append({"id": tc["id"], "name": tc["name"], "input": inp})
 
             if not parsed_calls:
-                self.messages.append({"role": "assistant", "content": text})
+                self._append_message({"role": "assistant", "content": text})
                 if self.hooks:
                     prevent, errors, _ = self.hooks.stop(self.messages)
                     if prevent and errors:
-                        self.messages.append(
+                        self._append_message(
                             {
                                 "role": "user",
                                 "content": "\n".join(errors),
@@ -333,10 +396,10 @@ class AgentSession:
                         "input": tc["input"],
                     }
                 )
-            self.messages.append({"role": "assistant", "content": assistant_content})
+            self._append_message({"role": "assistant", "content": assistant_content})
 
             tool_results = await self._execute_tools(parsed_calls)
-            self.messages.append({"role": "user", "content": tool_results})
+            self._append_message({"role": "user", "content": tool_results})
 
         if not self.stop_reason:
             self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"
@@ -377,6 +440,14 @@ class AgentSession:
         return text, parsed
 
     async def _execute_tools(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        from deadfall.agent.run_context import scope
+        results = []
+        for call in tool_calls:
+            with scope(tool_use_id=call["id"]):
+                results.extend(await self._execute_tools_inner([call]))
+        return results
+
+    async def _execute_tools_inner(self, tool_calls):
         results: list[dict[str, Any]] = []
         for tc in tool_calls:
             name = tc["name"]
@@ -476,7 +547,7 @@ class AgentSession:
                         }
                     )
                     if self.hooks:
-                        self.hooks.post_tool_use(name, inp, {"error": decision.message}, True)
+                        await self.hooks.post_tool_use_async(name, inp, {"error": decision.message}, True)
                     continue
 
             tool = resolved_tool or self.registry.get(name)
@@ -497,7 +568,13 @@ class AgentSession:
                             and (key not in inp or inp[key] is None or inp[key] == "")
                         ):
                             inp[key] = prop["default"]
-                    await tool_usage(name)
+                    try:
+                        await tool_usage(name)
+                    except Exception as exc:
+                        from deadfall.db.intent_leases import LeaseLost
+                        if isinstance(exc, LeaseLost):
+                            raise
+                        log.exception("tool usage recording failed for %s", name)
                     result_text = await asyncio.wait_for(
                         tool.execute(inp),
                         timeout=300,
@@ -506,12 +583,15 @@ class AgentSession:
                     result_text = f"error: tool {name} timed out"
                     is_error = True
                 except Exception as e:
+                    from deadfall.db.intent_leases import LeaseLost
+                    if isinstance(e, LeaseLost):
+                        raise
                     result_text = f"error: {e}"
                     is_error = True
 
             if self.hooks:
                 output = {"result": result_text}
-                self.hooks.post_tool_use(name, inp, output, is_error)
+                await self.hooks.post_tool_use_async(name, inp, output, is_error)
                 result_text = output["result"]
 
             await activity("tool_result", tool=name, tool_use_id=tc["id"], detail=result_text, is_error=is_error)

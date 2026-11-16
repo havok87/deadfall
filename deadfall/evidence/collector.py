@@ -156,10 +156,11 @@ async def capture_traffic_snapshot(
     from deadfall.evidence.store import EvidenceStore
 
     evidence = EvidenceStore(_get_store()._data_dir)
-    await evidence.store_blob(req_body)
-    await evidence.store_blob(resp_body)
-    p = pool()
-    await p.execute(
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
+        await evidence.store_blob(req_body)
+        await evidence.store_blob(resp_body)
+        await conn.execute(
         "INSERT INTO traffic_evidence_snapshots "
         "(id, source_traffic_id, captured_at, url, method, status, content_type, "
         "req_head, resp_head, req_hash, resp_hash, req_len, resp_len) "
@@ -187,36 +188,39 @@ async def bind_traffic_to_finding(
     role: str = "supporting",
     note: str = "",
 ) -> None:
-    p = pool()
-    max_pos = await p.fetchval(
-        "SELECT COALESCE(MAX(position), -1) FROM finding_traffic_bindings WHERE finding_id = $1",
-        finding_id,
-    )
-    await p.execute(
-        "INSERT INTO finding_traffic_bindings (finding_id, snapshot_id, role, note, position) "
-        "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (finding_id, snapshot_id) DO NOTHING",
-        finding_id,
-        snapshot_id,
-        role,
-        note,
-        max_pos + 1,
-    )
+    from deadfall.db.lifecycle import lock_finding
+
+    if role not in ROLES:
+        raise ValueError("invalid traffic role")
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
+        await lock_finding(conn, finding_id)
+        max_pos = await conn.fetchval(
+            "SELECT COALESCE(MAX(position), -1) FROM finding_traffic_bindings WHERE finding_id = $1",
+            finding_id,
+        )
+        added = await conn.fetchval(
+            "INSERT INTO finding_traffic_bindings (finding_id, snapshot_id, role, note, position) "
+            "VALUES ($1, $2, $3, $4, $5) ON CONFLICT (finding_id, snapshot_id) DO NOTHING RETURNING id",
+            finding_id, snapshot_id, role, note, max_pos + 1,
+        )
+        if added:
+            await conn.execute("UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1", finding_id)
+        await conn.execute("UPDATE traffic_evidence_snapshots SET unreferenced_at=NULL WHERE id=$1", snapshot_id)
 
 
 async def gc_unreferenced_snapshots(max_age_hours: int = 24) -> int:
-    p = pool()
-    await p.execute(
-        "UPDATE traffic_evidence_snapshots SET unreferenced_at = now() "
-        "WHERE unreferenced_at IS NULL AND id NOT IN "
-        "(SELECT snapshot_id FROM finding_traffic_bindings)"
-    )
-    result = await p.execute(
-        "DELETE FROM traffic_evidence_snapshots "
-        "WHERE unreferenced_at IS NOT NULL "
-        "AND unreferenced_at < now() - interval '1 hour' * $1",
-        max_age_hours,
-    )
-    count = int(result.split()[-1]) if result else 0
-    if count > 0:
-        log.info("GC'd %d unreferenced traffic snapshots", count)
-    return count
+    async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
+        await conn.execute(
+            "UPDATE traffic_evidence_snapshots SET unreferenced_at=now() "
+            "WHERE unreferenced_at IS NULL AND NOT EXISTS "
+            "(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=traffic_evidence_snapshots.id)"
+        )
+        result = await conn.execute(
+            "DELETE FROM traffic_evidence_snapshots WHERE unreferenced_at IS NOT NULL "
+            "AND unreferenced_at < now() - interval '1 hour' * $1 AND NOT EXISTS "
+            "(SELECT 1 FROM finding_traffic_bindings b WHERE b.snapshot_id=traffic_evidence_snapshots.id)",
+            max_age_hours,
+        )
+    return int(result.split()[-1]) if result else 0

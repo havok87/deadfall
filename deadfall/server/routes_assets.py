@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from deadfall.db.asset_query import compile_dsl
 from deadfall.db.asset_service import upsert_asset
 from deadfall.db.connection import pool
-from deadfall.db.records import decoded, get, update, delete
+from deadfall.db.records import decoded, get, delete
 from deadfall.server.auth import require_auth
 
 router = APIRouter(tags=["assets"], dependencies=[Depends(require_auth)])
@@ -98,10 +98,18 @@ async def get_asset(asset_id: int):
 
 @router.patch("/assets/{asset_id}")
 async def update_asset(asset_id: int, body: dict):
+    import asyncpg
+    from deadfall.db.asset_service import update_asset as persist
+
     await get_asset(asset_id)
     if set(body) - {"company_id", "domain", "ip", "url", "port", "service_name", "extra"}:
         raise HTTPException(400, "unsupported asset fields")
-    return await update("assets", asset_id, body)
+    try:
+        return await persist(asset_id, body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except asyncpg.UniqueViolationError as exc:
+        raise HTTPException(409, "asset identity already exists") from exc
 
 
 @router.delete("/assets/{asset_id}", status_code=204)

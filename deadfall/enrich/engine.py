@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 import time
@@ -87,23 +88,22 @@ class EnrichEngine:
             follow_redirects=False,
             headers={"User-Agent": "deadfall-enrich/1.0"},
         ) as client:
-            resp = await client.get(url, timeout=15.0)
+            async with client.stream("GET", url, timeout=15.0) as resp:
+                body = bytearray()
+                async for chunk in resp.aiter_bytes(chunk_size=65536):
+                    body.extend(chunk[: (1 << 20) - len(body)])
+                    if len(body) >= 1 << 20:
+                        break
+                status_code = resp.status_code
 
         title = ""
-        match = re.search(r"<title[^>]*>(.*?)</title>", resp.text, re.IGNORECASE | re.DOTALL)
+        match = re.search(r"<title[^>]*>(.*?)</title>", body.decode("utf-8", "replace"), re.IGNORECASE | re.DOTALL)
         if match:
-            title = match.group(1).strip()
-
-        content_length: int | None = None
-        if "content-length" in resp.headers:
-            try:
-                content_length = int(resp.headers["content-length"])
-            except ValueError:
-                pass
+            title = html.unescape(match.group(1)).strip()
 
         await upsert_http_service(
             url,
-            status_code=resp.status_code,
-            content_length=content_length,
+            status_code=status_code,
+            content_length=len(body),
             page_title=title,
         )

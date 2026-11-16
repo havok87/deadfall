@@ -15,7 +15,9 @@ async def generate_task_report(task_id: int) -> dict[str, Any]:
     if not task:
         raise ValueError(f"task {task_id} not found")
 
-    findings = await p.fetch("SELECT * FROM findings WHERE task_id = $1 ORDER BY created_at", task_id)
+    findings = await p.fetch(
+        "SELECT * FROM findings WHERE task_id=$1 ORDER BY CASE severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 "
+        "WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC,created_at DESC,id DESC", task_id)
 
     exploration = await p.fetchrow("SELECT * FROM explorations WHERE id = $1", task["exploration_id"])
 
@@ -25,7 +27,9 @@ async def generate_task_report(task_id: int) -> dict[str, Any]:
     )
 
     assets = await p.fetch(
-        "SELECT a.* FROM assets a JOIN task_asset_links l ON l.asset_id = a.id WHERE l.task_id = $1",
+        "SELECT DISTINCT a.* FROM assets a WHERE EXISTS(SELECT 1 FROM task_asset_links l WHERE l.asset_id=a.id AND l.task_id=$1) "
+        "OR EXISTS(SELECT 1 FROM exploration_anchors ea JOIN exploration_nodes n ON n.id=ea.node_id "
+        "JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND ea.asset_id=a.id) ORDER BY a.id",
         task_id,
     )
 
@@ -42,6 +46,7 @@ async def generate_task_report(task_id: int) -> dict[str, Any]:
         "finding_count": len(findings),
         "severity_counts": severity_counts,
         "assets": [dict(a) for a in assets],
+        "asset_counts": {kind: sum(a["type"] == kind for a in assets) for kind in sorted({a["type"] for a in assets})},
         "nodes": [dict(n) for n in nodes],
         "coverage": await load(task_id) if task["coverage_enabled"] else None,
     }

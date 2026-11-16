@@ -43,6 +43,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             stack.push_async_callback(close_pool)
             await ensure_schema()
         await ensure_defaults()
+        from deadfall.server.task_file_operations import recover as recover_task_files
+
+        await recover_task_files(app.state.data_dir)
         from deadfall.server.routes_side_questions import recover as recover_side_questions
 
         await recover_side_questions()

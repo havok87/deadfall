@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
-exec uv run python -m deadfall --addr 127.0.0.1:8787 "$@"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+exec python3 "$ROOT/scripts/manage.py" dev "$@"

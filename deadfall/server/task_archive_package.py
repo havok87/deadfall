@@ -19,7 +19,6 @@ OWNED = {
     "conversations": ("id", "conversations"),
     "conversation_activities": ("conversation_id", "conversations"),
     "traffic_evidence_snapshots": ("id", "snapshots"),
-    "task_asset_links": ("task_id", "task"),
     "task_llm_profiles": ("task_id", "task"),
     "task_relations": ("task_id", "task"),
     "llm_records": ("task_id", "text_task"),
@@ -28,6 +27,7 @@ OWNED = {
     "tool_usage": ("task_id", "task"),
     "skill_usage": ("task_id", "task"),
     "exploration_nodes": ("exploration_id", "exp"),
+    "task_asset_links": ("task_id", "task"),
     "exploration_edges": ("exploration_id", "exp"),
     "exploration_anchors": ("node_id", "nodes"),
     "task_constraints": ("exploration_id", "exp"),
@@ -52,9 +52,18 @@ def default(value):
 
 
 async def create_archive(task_id: int, data_dir: str) -> str:
+    from deadfall.server.task_file_operations import task_guard
+
+    async with task_guard(task_id):
+        return await _create_guarded(task_id, data_dir)
+
+
+async def _create_guarded(task_id: int, data_dir: str) -> str:
+    from deadfall.server.task_file_operations import settle_pending
     from deadfall.server.conversation_runtime import get_runtime
     from deadfall.server.routes_side_questions import drain_task
 
+    await settle_pending(task_id, Path(data_dir).resolve().parent)
     task = await pool().fetchrow("SELECT status,queued FROM tasks WHERE id=$1", task_id)
     if not task:
         raise ValueError("task not found")
@@ -76,15 +85,25 @@ async def create_archive(task_id: int, data_dir: str) -> str:
 
 
 async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
+    from deadfall.server import task_file_operations as files
+    from deadfall.evidence.collector import EVIDENCE_LOCK_KEY
+
     root = Path(data_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"task_{task_id}.tar.zst"
     async with pool().acquire() as conn, conn.transaction(isolation="repeatable_read"):
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
         task = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
         if not task:
             raise ValueError("task not found")
         if task["status"] == "running" or task["queued"]:
             raise ValueError("pause the task before archiving")
+        if task["deleting_at"] or (task["deleted_at"] and not task["archived_at"]):
+            raise ValueError("task is being deleted")
+        if task["archived_at"]:
+            saved = await conn.fetchval("SELECT archive_path FROM task_archives WHERE task_id=$1", task_id)
+            if saved:
+                return saved
         if await conn.fetchval(
             "SELECT r.task_id FROM task_relations r JOIN tasks t ON t.id=r.task_id WHERE r.source_task_id=$1 AND t.deleted_at IS NULL AND t.archived_at IS NULL LIMIT 1",
             task_id,
@@ -113,7 +132,10 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
                 counts[table] = count
                 continue
             if scope in ("task", "exp"):
-                rows = await conn.fetch(f"SELECT * FROM {table} WHERE {column}=$1", task_id if scope == "task" else eid)
+                if table in ("skill_usage", "tool_usage"):
+                    rows = await conn.fetch(f"SELECT * FROM {table} WHERE task_id=$1 OR exploration_id=$2", task_id, eid)
+                else:
+                    rows = await conn.fetch(f"SELECT * FROM {table} WHERE {column}=$1", task_id if scope == "task" else eid)
             elif scope == "text_task":
                 if table == "llm_usage":
                     rows = await conn.fetch("SELECT * FROM llm_usage WHERE task_id=$1 OR exploration_id=$2", str(task_id), eid)
@@ -191,7 +213,7 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
                 host = urlsplit(asset["url"]).hostname
                 if host:
                     hosts.add(host.lower())
-        counts["traffic"] = await export_traffic(root.parent, payload, sorted(hosts))
+        counts["traffic"] = await export_traffic(root.parent, payload, sorted(hosts), task_id=task_id)
         from collections import Counter
         from deadfall.db.records import update
 
@@ -212,6 +234,9 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
             "skills": dict(Counter(r["skill"] for r in package["tables"]["skill_usage"] if r["found"])),
             "tools": dict(Counter(r["tool_key"] for r in package["tables"]["tool_usage"])),
             "findings": dict(Counter(r["severity"] for r in package["tables"]["findings"])),
+            "finding_statuses": dict(Counter(r["status"] for r in package["tables"]["findings"])),
+            "finding_verifications": dict(Counter(r["verification_status"] for r in package["tables"]["findings"])),
+            "finding_vulnclasses": sorted({r["vulnclass"] for r in package["tables"]["findings"] if r["vulnclass"]}),
         }
         from deadfall.db.skill_stats import summarize as summarize_skills
 
@@ -241,7 +266,18 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
             "tables": package["tables"], "data_counts": counts, "aggregate_stats": aggregate,
             "streamed_tables": {"llm_records": LLM_RECORDS},
         }
+        exclusive_assets = await conn.fetch(
+            "SELECT a.id FROM assets a WHERE a.id=ANY($1::bigint[]) AND a.company_id IS NULL "
+            "AND NOT EXISTS(SELECT 1 FROM unnest(a.task_ids) owner WHERE owner<>$2) "
+            "AND NOT EXISTS(SELECT 1 FROM task_asset_links l WHERE l.asset_id=a.id AND l.task_id<>$2) "
+            "AND NOT EXISTS(SELECT 1 FROM exploration_anchors x JOIN exploration_nodes n ON n.id=x.node_id WHERE x.asset_id=a.id AND n.exploration_id<>$3) "
+            "AND NOT EXISTS(SELECT 1 FROM findings f WHERE f.task_id IS DISTINCT FROM $2 AND f.asset_ids @> to_jsonb(ARRAY[a.id]))",
+            [a["id"] for a in package["tables"]["assets"]], task_id, eid)
+        manifest["exclusive_asset_ids"] = [a["id"] for a in exclusive_assets]
         original_size, compressed_size, checksum = write_package(path, payload, manifest)
+        cleanup = [str(task_dir.relative_to(root.parent)), *[str(p.relative_to(root.parent)) for p in transcripts]]
+        operation = await files.prepare(task_id, "archive_cleanup",
+            {"cleanup": cleanup, "delete_traffic_task": task_id}, connection=conn)
         # Publish a durable package before removing any hot rows.
         await conn.execute(
             "INSERT INTO task_archives(task_id,state,phase,progress,archive_path,sha256,compressed_size,original_size,task_name,task_description,task_goal,original_status,archived_at) VALUES($1,'ready','ready',100,$2,$3,$4,$5,$6,$7,$8,$9,now()) ON CONFLICT(task_id) DO UPDATE SET state='ready',phase='ready',progress=100,archive_path=EXCLUDED.archive_path,sha256=EXCLUDED.sha256,compressed_size=EXCLUDED.compressed_size,original_size=EXCLUDED.original_size,archived_at=now()",
@@ -268,11 +304,12 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
             },
             connection=conn,
         )
-        for table in ("llm_records", "llm_usage", "intercept_pending"):
+        for table in ("llm_records", "intercept_pending"):
             await conn.execute(f"DELETE FROM {table} WHERE task_id=$1", str(task_id))
+        await conn.execute("DELETE FROM llm_usage WHERE task_id=$1 OR exploration_id=$2", str(task_id), eid)
+        for table in ("skill_usage", "tool_usage"):
+            await conn.execute(f"DELETE FROM {table} WHERE task_id=$1 OR exploration_id=$2", task_id, eid)
         for table in (
-            "skill_usage",
-            "tool_usage",
             "side_question_sessions",
             "findings",
             "task_asset_links",
@@ -288,17 +325,15 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
         await conn.execute("DELETE FROM activity WHERE exploration_id=$1", eid)
         await conn.execute("DELETE FROM task_constraints WHERE exploration_id=$1", eid)
         await conn.execute("DELETE FROM exploration_nodes WHERE exploration_id=$1", eid)
+        await conn.execute("DELETE FROM assets WHERE id=ANY($1::bigint[])", manifest["exclusive_asset_ids"])
         await conn.execute("UPDATE assets SET task_ids=array_remove(task_ids,$1) WHERE $1=ANY(task_ids)", task_id)
         await conn.execute(
-            "UPDATE tasks SET archived_at=now(),deleted_at=now(),paused=true,queued=false WHERE id=$1", task_id
+            "UPDATE tasks SET archived_at=now(),deleted_at=now(),paused=true,queued=false,run_token='' WHERE id=$1", task_id
         )
-    if task_dir.is_dir():
-        shutil.rmtree(task_dir)
-    for transcript in transcripts:
-        if transcript.is_dir():
-            shutil.rmtree(transcript)
-        else:
-            transcript.unlink(missing_ok=True)
+        await files.committed(conn, operation)
+    warning = await files.finish(operation, root.parent)
+    if warning:
+        await pool().execute("UPDATE task_archives SET warnings=coalesce(warnings,'[]'::jsonb)||$2::jsonb WHERE task_id=$1", task_id, json.dumps([warning]))
     return str(path)
 
 
@@ -312,10 +347,17 @@ async def restore_archive(archive_path: str, *, data_dir: str | None = None, exp
         task_id = int(manifest["task_id"])
         if expected_task_id is not None and task_id != expected_task_id:
             raise ValueError("archive task identity does not match its metadata")
-        return await _restore_manifest(manifest, payload, root)
+        from deadfall.server.task_file_operations import task_guard, restore_guard, settle_pending
+
+        async with task_guard(task_id):
+            await settle_pending(task_id, root)
+            async with restore_guard():
+                return await _restore_manifest(manifest, payload, root)
 
 
 async def _restore_manifest(manifest: dict, payload: Path, root: Path) -> int:
+    from deadfall.server import task_file_operations as files
+    from deadfall.evidence.collector import EVIDENCE_LOCK_KEY
     from deadfall.server.archive_restore import (
         insert_row, restore_stub, restore_assets, remap_assets, sanitize_row, synchronize_sequence,
     )
@@ -325,9 +367,10 @@ async def _restore_manifest(manifest: dict, payload: Path, root: Path) -> int:
     task, exploration = dict(tables["tasks"][0]), tables["explorations"][0]
     if task.get("exploration_id") != eid:
         raise ValueError("archive task exploration identity mismatch")
-    warnings, moves = [], []
+    warnings, operation = [], None
     try:
         async with pool().acquire() as conn, conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
             current = await conn.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
             if not current or current["exploration_id"] != eid:
                 raise ValueError("archive task/exploration stub is missing or mismatched")
@@ -340,8 +383,6 @@ async def _restore_manifest(manifest: dict, payload: Path, root: Path) -> int:
                 if task.get(key) and not await conn.fetchval(f"SELECT id FROM {target} WHERE id=$1", task[key]):
                     warnings.append(f"{key} {task[key]} is unavailable; association skipped")
                     task[key] = None
-            await install_evidence(root, payload, tables.get("traffic_evidence_snapshots", []))
-            await install_traffic(root, payload)
             candidates = [(payload / "files" / "tasks" / str(task_id), root / "tasks" / str(task_id))]
             transcript_root = payload / "files" / "transcripts"
             if transcript_root.is_dir():
@@ -350,21 +391,32 @@ async def _restore_manifest(manifest: dict, payload: Path, root: Path) -> int:
                         raise ValueError("archive transcript does not belong to this exploration")
                     candidates.append((source, root / "transcripts" / source.name))
             for source, destination in candidates:
+                files.managed(root, destination.relative_to(root))
                 if not source.exists():
                     continue
                 if destination.exists() or destination.is_symlink():
                     raise ValueError(f"archive restore destination already exists: {destination}")
+            operation = await files.prepare(task_id, "restore", {
+                "installed": [str(destination.relative_to(root)) for source, destination in candidates if source.exists()]})
+            await install_evidence(root, payload, tables.get("traffic_evidence_snapshots", []))
+            await install_traffic(root, payload, operation_id=operation)
             for source, destination in candidates:
                 if source.exists():
                     destination.parent.mkdir(parents=True, exist_ok=True)
                     shutil.move(str(source), str(destination))
-                    moves.append((source, destination))
             asset_map = await restore_assets(conn, tables.get("assets", []), task_id, warnings)
             remap_assets(tables, asset_map)
             await restore_stub(conn, "explorations", exploration, {})
-            overrides = {"archived_at": None, "deleted_at": None, "queued": False, "queued_at": None, "queue_mode": ""}
-            if task.get("paused") and archive and archive["remaining_timeout_seconds"] > 0:
-                overrides["deadline_at"] = datetime.now(timezone.utc) + timedelta(seconds=archive["remaining_timeout_seconds"])
+            overrides = {"archived_at": None, "deleted_at": None, "deleting_at": None, "run_token": "", "paused": True,
+                         "status": "paused", "queued": False, "queued_at": None, "queue_mode": ""}
+            if task.get("status") == "timeout":
+                # Admission normally clears these for timeout tasks, but the
+                # restored task deliberately presents as paused until started.
+                overrides.update(first_run_at=None, deadline_at=None, paused_at=None)
+            elif task.get("paused") and archive and task.get("timeout_seconds", 0) > 0:
+                paused_at = datetime.now(timezone.utc)
+                overrides["paused_at"] = paused_at
+                overrides["deadline_at"] = paused_at + timedelta(seconds=max(0, archive["remaining_timeout_seconds"]))
             await restore_stub(conn, "tasks", task, overrides)
             position = 0
             for table in OWNED:
@@ -400,10 +452,11 @@ async def _restore_manifest(manifest: dict, payload: Path, root: Path) -> int:
                 await synchronize_sequence(conn, table)
             if archive:
                 await conn.execute("UPDATE task_archives SET warnings=$2::jsonb,phase='database_restored',progress=85 WHERE id=$1", archive["id"], json.dumps(warnings))
+            await files.committed(conn, operation)
     except BaseException:
-        for source, destination in reversed(moves):
-            if destination.exists():
-                source.parent.mkdir(parents=True, exist_ok=True)
-                shutil.move(str(destination), str(source))
+        if operation:
+            await files.finish(operation, root, commit=False)
         raise
+    if operation:
+        await files.finish(operation, root)
     return task_id

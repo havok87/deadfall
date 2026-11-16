@@ -42,6 +42,9 @@ def persisted_payload(node: dict[str, Any]) -> dict[str, Any]:
         "delete_reason",
         "content_version",
         "cold_since_round",
+        "lease_token",
+        "lease_expires_at",
+        "lease_heartbeat_at",
     }
     result.update({k: v for k, v in node.items() if k not in metadata and not k.startswith("_")})
     return result

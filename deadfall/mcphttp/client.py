@@ -33,6 +33,17 @@ class MCPServer:
     _session: Any = field(default=None, init=False, repr=False)
     _closed: asyncio.Event | None = field(default=None, init=False, repr=False)
 
+    def __post_init__(self):
+        self.timeout_seconds = self.timeout_seconds if self.timeout_seconds > 0 else 120
+        if self.transport in ("http", "sse"):
+            normalized = {}
+            for name, value in self.env.items():
+                name = name.strip()
+                if not name or any(c in name for c in "\r\n") or any(c in str(value) for c in "\r\n"):
+                    raise ValueError("MCP HTTP headers require a nonblank name and cannot contain CR/LF")
+                normalized[name] = str(value)
+            self.env = normalized
+
     @property
     def tools(self):
         return list(self._tools)
@@ -56,6 +67,10 @@ class MCPServer:
         from mcp.client.sse import sse_client
         from mcp.client.streamable_http import streamablehttp_client
 
+        async def read_error(response):
+            if response.status_code >= 400:
+                await response.aread()
+
         def client_factory(headers=None, timeout=None, auth=None):
             return httpx.AsyncClient(
                 headers={**self.env, **(headers or {})},
@@ -63,52 +78,79 @@ class MCPServer:
                 auth=auth,
                 verify=not self.insecure,
                 follow_redirects=True,
+                trust_env=False,
+                event_hooks={"response": [read_error]},
             )
 
-        try:
-            async with AsyncExitStack() as stack:
-                if self.transport == "stdio":
-                    if not self.command:
-                        raise ValueError("stdio transport requires a command")
-                    streams = await stack.enter_async_context(
-                        stdio_client(
-                            StdioServerParameters(command=self.command, args=self.args, env={**os.environ, **self.env})
+        class CompatibleSession(ClientSession):
+            offered_version = None
+
+            async def send_request(session, request, *args, **kwargs):
+                if session.offered_version and getattr(request.root, "method", None) == "initialize":
+                    request.root.params.protocolVersion = session.offered_version
+                return await super().send_request(request, *args, **kwargs)
+
+        def version_rejection(exc):
+            if isinstance(exc, BaseExceptionGroup):
+                return any(version_rejection(child) for child in exc.exceptions)
+            if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+                return False
+            message = str(exc).lower()
+            if isinstance(exc, httpx.HTTPStatusError):
+                message += exc.response.text.lower()
+            return "unsupported protocol version" in message or "unsupported_protocol_version" in message
+
+        for offered in (None, "2025-06-18"):
+            try:
+                async with AsyncExitStack() as stack:
+                    if self.transport == "stdio":
+                        if not self.command:
+                            raise ValueError("stdio transport requires a command")
+                        streams = await stack.enter_async_context(
+                            stdio_client(
+                                StdioServerParameters(command=self.command, args=self.args, env={**os.environ, **self.env})
+                            )
                         )
+                    elif self.transport in ("http", "sse"):
+                        if not self.url:
+                            raise ValueError("HTTP/SSE transport requires a URL")
+                        transport = sse_client if self.transport == "sse" else streamablehttp_client
+                        streams = await stack.enter_async_context(
+                            transport(self.url, httpx_client_factory=client_factory, timeout=self.timeout_seconds)
+                        )
+                    else:
+                        raise ValueError("unsupported MCP transport")
+                    self._session = await stack.enter_async_context(
+                        CompatibleSession(streams[0], streams[1], read_timeout_seconds=timedelta(seconds=self.timeout_seconds))
                     )
-                elif self.transport in ("http", "sse"):
-                    if not self.url:
-                        raise ValueError("HTTP/SSE transport requires a URL")
-                    transport = sse_client if self.transport == "sse" else streamablehttp_client
-                    streams = await stack.enter_async_context(
-                        transport(self.url, httpx_client_factory=client_factory, timeout=self.timeout_seconds)
-                    )
-                else:
-                    raise ValueError("unsupported MCP transport")
-                self._session = await stack.enter_async_context(
-                    ClientSession(streams[0], streams[1], read_timeout_seconds=timedelta(seconds=self.timeout_seconds))
-                )
-                await self._session.initialize()
-                self._tools = []
-                cursor = None
-                while True:
-                    result = await self._session.list_tools(cursor=cursor)
-                    self._tools.extend(MCPTool(t.name, t.description or "", t.inputSchema) for t in result.tools)
-                    cursor = result.nextCursor
-                    if not cursor:
-                        break
+                    self._session.offered_version = offered
+                    await self._session.initialize()
+                    self._tools = []
+                    cursor = None
+                    while True:
+                        result = await self._session.list_tools(cursor=cursor)
+                        self._tools.extend(MCPTool(t.name, t.description or "", t.inputSchema) for t in result.tools)
+                        cursor = result.nextCursor
+                        if not cursor:
+                            break
+                    if not ready.done():
+                        ready.set_result(None)
+                    await self._closed.wait()
+                return
+            except BaseException as exc:
+                if self.transport == "http" and offered is None and not ready.done() and version_rejection(exc):
+                    continue
                 if not ready.done():
-                    ready.set_result(None)
-                await self._closed.wait()
-        except BaseException as exc:
-            if not ready.done():
-                ready.set_exception(exc)
-        finally:
-            self._session = None
+                    ready.set_exception(exc)
+                return
+            finally:
+                self._session = None
 
     async def call_tool(self, name, arguments):
         if self._session is None:
             raise RuntimeError("MCP server is not connected")
-        result = await self._session.call_tool(name, arguments)
+        async with asyncio.timeout(self.timeout_seconds):
+            result = await self._session.call_tool(name, arguments)
         contents = [b.model_dump(mode="json", exclude_none=True) for b in result.content]
         if result.isError:
             raise RuntimeError("\n".join(b.get("text", str(b)) for b in contents))

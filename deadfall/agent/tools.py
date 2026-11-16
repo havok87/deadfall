@@ -229,7 +229,7 @@ async def _insert_asset(params: dict[str, Any], *, exploration_id: str, company_
                 owner,
                 row["id"],
             )
-        if task_id and await conn.fetchval("SELECT coverage_enabled FROM tasks WHERE id=$1", task_id):
+        if task_id:
             import ipaddress
             from urllib.parse import urlparse
 
@@ -286,6 +286,8 @@ async def _insert_finding(
         evidence=params.get("evidence", ""),
         severity=params.get("severity", "info"),
         summary=params.get("summary") or params.get("recommendation", ""),
+        counterevidence=params.get("counterevidence", ""),
+        confidence_rationale=params.get("confidence_rationale", ""),
         asset_ids=params.get("asset_ids"),
         node_id=params.get("node_id"),
         intent_id=params.get("intent_id") or (ctx.intent_id if ctx else None),

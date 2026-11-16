@@ -1,16 +1,19 @@
 from __future__ import annotations
 
 import time
+import asyncio
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from deadfall.db.connection import pool
-from deadfall.db.records import columns, decoded, get, insert, update, delete
+from deadfall.db.records import columns, decoded, get, insert, update
 from deadfall.db.settings import get_setting, set_setting
 from deadfall.llmpool.pool import LLMProfile, LLMPool, ProviderKind
-from deadfall.llmpool.provider import ollama_base_url
+from deadfall.llmpool.provider import ollama_base_url, validate_user_agent
+from deadfall.llmpool.retry import RetryPolicy
 from deadfall.server.auth import require_auth
+from deadfall.server.secrets import mask_proxy, restore_proxy, masked
 
 router = APIRouter(prefix="/api/llm", tags=["llm"], dependencies=[Depends(require_auth)])
 DEFAULT_RETRY = {
@@ -23,6 +26,7 @@ def profile_dto(row):
     result = decoded(row)
     key = result.pop("api_key", "") or ""
     result["id"] = str(result["id"])
+    result["proxy"] = mask_proxy(result.get("proxy", ""))
     result["api_key_hint"] = result.get("api_key_hint") or ("***" + key[-4:] if key else "")
     result["retry"] = {
         group: {field: result.pop(f"retry_{group}_{field}") for field in ("attempts", "interval_ms")}
@@ -32,6 +36,8 @@ def profile_dto(row):
 
 
 def endpoint(format, url):
+    format = (format or "anthropic").strip()
+    url = (url or "").strip()
     if format == "ollama":
         return format, ollama_base_url(url)
     url = (
@@ -49,11 +55,17 @@ def endpoint(format, url):
     for suffix in ("/chat/completions", "/responses", "/v1/messages"):
         if url.endswith(suffix):
             url = url[: -len(suffix)]
-    return ("openai" if format == "openai-responses" else format, url)
+    if format == "anthropic" and url.endswith("/v1"):
+        url = url[:-3]
+    return format, url
 
 
 async def resolve_form(body):
     result = dict(body)
+    if masked(result.get("api_key")):
+        result["api_key"] = ""
+    elif "api_key" in result:
+        result["api_key"] = (result["api_key"] or "").strip()
     profile_id = result.pop("profile_id", None)
     saved = (
         await get("llm_profiles", int(profile_id))
@@ -62,13 +74,19 @@ async def resolve_form(body):
     )
     result["format"] = result.pop("provider", result.get("format") or (saved or {}).get("format", "openai"))
     if saved:
-        for key in ("base_url", "model", "streaming", "proxy", "max_tokens_field", "reasoning_effort", "thinking_type"):
+        if "proxy" in result:
+            result["proxy"] = restore_proxy(result["proxy"], saved.get("proxy"))
+        for key in ("base_url", "model", "streaming", "proxy", "max_tokens_field", "reasoning_effort", "thinking_type", "session_header_key", "user_agent", "max_tokens"):
             if key not in result:
-                result[key] = saved[key]
+                result[key] = saved.get(key)
         if not result.get("api_key") and endpoint(result["format"], result.get("base_url")) == endpoint(
             saved["format"], saved["base_url"]
         ):
             result["api_key"] = saved["api_key"]
+    for key in ("api_key", "base_url", "model", "proxy", "session_header_key"):
+        if key in result:
+            result[key] = (result[key] or "").strip()
+    result["user_agent"] = validate_user_agent(result.get("user_agent"))
     if result["format"] != "ollama" and not result.get("api_key"):
         raise ValueError("no API Key provided; saved keys are only sent to their saved endpoint")
     return result
@@ -100,12 +118,30 @@ async def save(body, request):
             if field in rule:
                 data[f"retry_{group}_{field}"] = int(rule[field])
     data.pop("api_key_hint", None)
+    try:
+        if "user_agent" in data:
+            data["user_agent"] = validate_user_agent(data["user_agent"])
+        for key in ("api_key", "base_url", "model", "name", "proxy", "session_header_key"):
+            if key in data:
+                data[key] = (data[key] or "").strip()
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
     for key in ("created_at", "updated_at"):
         data.pop(key, None)
     if set(data) - (await columns("llm_profiles")).keys():
         raise HTTPException(400, "unsupported profile fields")
+    if "proxy" in data:
+        data["proxy"] = restore_proxy(data["proxy"], (current or {}).get("proxy"))
+    if masked(data.get("api_key")):
+        data["api_key"] = ""
     if current and not data.get("api_key"):
-        data.pop("api_key", None)
+        proposed = {**current, **data}
+        if endpoint(proposed["format"], proposed.get("base_url")) != endpoint(current["format"], current.get("base_url")):
+            if proposed["format"] != "ollama":
+                raise HTTPException(400, "endpoint changed; provide an explicit API key")
+            data["api_key"] = ""
+        else:
+            data.pop("api_key", None)
     combined = {**(current or {}), **data}
     if (
         combined.get("format") not in {p.value for p in ProviderKind}
@@ -182,7 +218,13 @@ async def update_profile(profile_id: int, body: dict, request: Request):
 
 @router.delete("/profiles/{profile_id}")
 async def delete_profile(profile_id: int, request: Request):
-    if not await delete("llm_profiles", profile_id):
+    from deadfall.db.llm import delete_llm_profile
+
+    try:
+        deleted = await delete_llm_profile(profile_id)
+    except (ValueError, TimeoutError) as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not deleted:
         raise HTTPException(404, "profile not found")
     await request.app.state.llm_pool.reload_from_db()
     return {"ok": True}
@@ -248,13 +290,19 @@ async def models(body: dict):
         candidates = [base + "/models"]
         if fmt == "anthropic":
             headers = {"x-api-key": form["api_key"], "anthropic-version": "2023-06-01"}
-            candidates = [base.rstrip("/") + ("/models" if base.endswith("/v1") else "/v1/models")]
-        async with httpx.AsyncClient(proxy=form.get("proxy") or None, timeout=30) as client:
-            response = await client.get(candidates[0], headers=headers)
-            response.raise_for_status()
-            names = [r["id"] for r in response.json().get("data", []) if r.get("id")]
+            candidates = list(dict.fromkeys([base + "/v1/models", base + "/models"]))
+        if form.get("user_agent"):
+            headers["User-Agent"] = form["user_agent"]
+        async with asyncio.timeout(30), httpx.AsyncClient(proxy=form.get("proxy") or None, timeout=30, trust_env=False) as client:
+            for index, candidate in enumerate(candidates):
+                response = await client.get(candidate, headers=headers)
+                if response.status_code in (404, 405) and index + 1 < len(candidates):
+                    continue
+                response.raise_for_status()
+                names = [r["id"] for r in response.json().get("data", []) if r.get("id")]
+                break
         return {"ok": True, "models": names}
-    except (ValueError, httpx.HTTPError) as exc:
+    except (ValueError, httpx.HTTPError, TimeoutError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -276,14 +324,14 @@ async def test_llm(body: dict):
                 max_tokens_field=form.get("max_tokens_field", ""),
                 reasoning_effort=form.get("reasoning_effort", ""),
                 thinking_type=form.get("thinking_type", ""),
+                session_header_key=form.get("session_header_key", ""),
+                user_agent=form.get("user_agent", ""),
+                retry_policy=RetryPolicy(retry_connect=1, retry_empty=1, retry_stream=1),
             )
         )
-        text = "".join(
-            [
-                c.delta_text
-                async for c in test_pool.complete([{"role": "user", "content": "Reply with OK."}], max_tokens=64)
-            ]
-        )
+        async with asyncio.timeout(30):
+            text = "".join([c.delta_text async for c in test_pool.complete(
+                [{"role": "user", "content": "Reply with OK."}], max_tokens=64)])
         return {
             "ok": bool(text.strip()),
             "response": text,

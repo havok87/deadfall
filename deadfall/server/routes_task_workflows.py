@@ -16,14 +16,10 @@ router = APIRouter(prefix="/api", tags=["tasks"], dependencies=[Depends(require_
 
 async def revive(task_id):
     engine = get_engine()
-    state = await _task_or_404(task_id)
-    if state["archived_at"]:
-        raise HTTPException(409, "restore the archived task first")
-    if state["status"] == "running" or engine.get_state(task_id) in ("pending", "running"):
-        return
-    await pool().execute("UPDATE tasks SET status='created',paused=false,completed_at=NULL WHERE id=$1", task_id)
-    if engine._pool and engine._pool._profiles:
-        await engine.start_task(task_id)
+    try:
+        return await engine.start_task(task_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 async def node_for_task(task_id, node_id, kind):
@@ -68,28 +64,27 @@ async def control_batch(body: dict):
 
 @router.patch("/tasks/{task_id}/category")
 async def category(task_id: int, body: dict):
-    await _task_or_404(task_id)
-    ident = body.get("category_id")
-    ident = int(ident) if ident is not None else None
-    if ident and not await get("task_categories", ident):
-        raise HTTPException(400, "category not found")
-    row = await update("tasks", task_id, {"category_id": ident})
-    return await task_dto(row)
+    from deadfall.db.task_validation import category_id, set_categories
+
+    try:
+        result = await set_categories([task_id], category_id(body))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result["missing"]:
+        raise HTTPException(404, "task not found")
+    return await task_dto(await _task_or_404(task_id))
 
 
 @router.post("/tasks/category/batch")
 async def category_batch(body: dict):
-    items = []
-    for value in dict.fromkeys(body.get("task_ids", [])):
-        try:
-            await category(int(value), body)
-            items.append({"id": str(value), "ok": True})
-        except (ValueError, HTTPException) as exc:
-            items.append({"id": str(value), "ok": False, "error": getattr(exc, "detail", str(exc))})
-    return {
-        "items": items,
-        "category": await get("task_categories", int(body["category_id"])) if body.get("category_id") else None,
-    }
+    from deadfall.db.task_validation import category_id, set_categories
+
+    try:
+        selected = category_id(body)
+        result = await set_categories(body.get("task_ids"), selected)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"items": result["items"], "category": await get("task_categories", selected) if selected else None}
 
 
 @router.post("/tasks/{task_id}/goals")
@@ -160,23 +155,38 @@ async def delete_constraint(task_id: int, cid: int):
 @router.get("/tasks/{task_id}/credentials")
 async def credentials(task_id: int):
     await _task_or_404(task_id)
-    return [dict(r) for r in await pool().fetch("SELECT * FROM task_credentials WHERE task_id=$1 ORDER BY id", task_id)]
+    return [_credential_dto(r) for r in await pool().fetch("SELECT * FROM task_credentials WHERE task_id=$1 ORDER BY id", task_id)]
+
+
+def _credential_dto(row):
+    from deadfall.server.secrets import MASK
+    return {**dict(row), "password": MASK if row["password"] else ""}
 
 
 @router.post("/tasks/{task_id}/credentials")
 async def add_credential(task_id: int, body: dict):
     await _task_or_404(task_id)
-    if not body.get("domain") or not body.get("username"):
-        raise HTTPException(400, "domain and username required")
-    row = await pool().fetchrow(
-        "INSERT INTO task_credentials(task_id,domain,username,password,source,note) VALUES($1,$2,$3,$4,'user',$5) ON CONFLICT(task_id,domain,username) DO UPDATE SET password=EXCLUDED.password,note=EXCLUDED.note RETURNING *",
-        task_id,
-        body["domain"],
-        body["username"],
-        body.get("password", ""),
-        body.get("note", ""),
-    )
-    return dict(row)
+    from deadfall.db.task_credentials import upsert
+    from deadfall.db.lifecycle import lock_task
+    from deadfall.server.secrets import masked
+    try:
+        async with pool().acquire() as conn, conn.transaction():
+            await lock_task(conn, task_id)
+            data = dict(body)
+            if masked(data.get("password")):
+                if not isinstance(data.get("domain"), str) or not isinstance(data.get("username"), str):
+                    raise ValueError("credential domain and username are required")
+                old = await conn.fetchrow(
+                    "SELECT password FROM task_credentials WHERE task_id=$1 AND domain=$2 AND username=$3",
+                    task_id, data["domain"].strip(), data["username"].strip(),
+                )
+                if not old or not old["password"]:
+                    raise ValueError("masked password requires the same saved domain and username")
+                data["password"] = old["password"]
+            row = await upsert(task_id, data, source="user", keep_blank=True, connection=conn)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _credential_dto(row)
 
 
 @router.delete("/tasks/{task_id}/credentials/{cid}")
@@ -213,27 +223,27 @@ async def llm_chain(task_id: int, body: dict):
 
 @router.get("/tasks/{task_id}/llm/resolution")
 async def resolution(task_id: int):
-    task = await _task_or_404(task_id)
-    chain = await pool().fetch(
-        "SELECT p.* FROM task_llm_profiles t JOIN llm_profiles p ON p.id=t.profile_id WHERE t.task_id=$1 ORDER BY t.position",
-        task_id,
-    )
-    default = await pool().fetchrow("SELECT * FROM llm_profiles WHERE is_default ORDER BY id LIMIT 1")
+    from deadfall.db.task_context import task_chain_snapshot, model_chain_state
+
+    await _task_or_404(task_id)
+    task, chain = await task_chain_snapshot(task_id)
+    state = model_chain_state(task, chain)
+    model_pool = get_engine()._pool
     result = {}
     for key in ("mainagent", "planner", "worker"):
         agent = await get("agents", key, key_column="key")
-        bound = await get("llm_profiles", agent["llm_profile_id"]) if agent and agent["llm_profile_id"] else None
-        selected = bound or next(
-            (p for p in chain if p["id"] == task["active_llm_profile_id"]), chain[0] if chain else default
-        )
-        result[key] = {
-            "profile_id": selected["id"] if selected else None,
-            "name": selected["name"] if selected else "",
-            "model": selected["model"] if selected else "",
-            "format": selected["format"] if selected else "",
-            "source": "agent_binding" if bound else "task_chain" if chain else "global_profile",
-            "available": selected is not None,
-        }
+        preferred = str(agent["llm_profile_id"]) if agent and agent["llm_profile_id"] else None
+        selected, reason = None, state["failover_reason"]
+        try:
+            if model_pool:
+                candidates = await model_pool.candidates(preferred, task_id=task_id, rotate=False)
+                selected = candidates[0] if candidates else None
+        except (ValueError, RuntimeError) as exc:
+            reason = str(exc)
+        result[key] = {"profile_id": selected.id if selected else None, "name": selected.name if selected else "",
+                       "model": selected.model if selected else "", "format": selected.kind.value if selected else "",
+                       "source": "agent_binding" if preferred else "task_chain" if chain else "global_profile",
+                       "available": selected is not None, "failover_state": state["state"], "reason": reason}
     return result
 
 
@@ -347,51 +357,10 @@ async def coverage(task_id: int):
 
 @router.get("/tasks/{task_id}/coverage-graph")
 async def coverage_graph(task_id: int):
-    task = await _task_or_404(task_id)
-    from deadfall.db.task_views import coverage_assets
+    from deadfall.db.coverage_graph import build
 
-    assets = await coverage_assets(task_id) if task["coverage_enabled"] else []
-    nodes = []
-    edges = []
-    companies = {}
-    for row in assets:
-        a = decoded(row)
-        key = "a:" + str(a["id"])
-        nodes.append(
-            {
-                **a,
-                "key": key,
-                "kind": a["type"],
-                "label": a.get("url") or a.get("domain") or a.get("ip") or a.get("app_name") or key,
-                "asset_id": a["id"],
-                "tested": a["tested"],
-                "in_scope": True,
-            }
-        )
-        if a["company_id"]:
-            company = await get("companies", a["company_id"])
-            if company:
-                parent = "c:" + str(company["id"])
-                companies[parent] = {
-                    "key": parent,
-                    "kind": "company",
-                    "label": company["name"],
-                    "company_id": company["id"],
-                    "tested": False,
-                    "in_scope": False,
-                }
-                edges.append({"src": key, "dst": parent})
-        if a.get("root_domain") and a["type"] != "root_domain":
-            parent = "r:" + a["root_domain"]
-            companies[parent] = {
-                "key": parent,
-                "kind": "root_domain",
-                "label": a["root_domain"],
-                "tested": False,
-                "in_scope": False,
-            }
-            edges.append({"src": key, "dst": parent})
-    return {"nodes": [*companies.values(), *nodes], "edges": edges}
+    task = await _task_or_404(task_id)
+    return await build(task_id) if task["coverage_enabled"] else {"nodes": [], "edges": []}
 
 
 @router.post("/tasks/{task_id}/intents/{iid}/control")
@@ -469,8 +438,19 @@ async def worker_message(task_id: int, iid: int, body: dict):
     request_id = body.get("request_id", "").strip()
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", request_id):
         raise HTTPException(400, "invalid request_id")
+    from pathlib import Path
+    from deadfall.server.routes_conversations import prepare_message
+    expanded_message = await prepare_message(
+        message, body.get("attachments", []), Path(get_engine().data_dir) / "tasks" / str(task_id)
+    )
+    from deadfall.db.intent_leases import claim
+    from deadfall.db.lifecycle import lock_task
+
     async with pool().acquire() as conn, conn.transaction():
+        task = await lock_task(conn, task_id, shared=True)
         node = decoded(await conn.fetchrow("SELECT * FROM exploration_nodes WHERE id=$1 FOR UPDATE", iid))
+        if not node or node["exploration_id"] != task["exploration_id"] or node["kind"] != "intent":
+            raise HTTPException(404, "intent not found")
         if request_id:
             previous = await conn.fetchval(
                 "SELECT id FROM activity WHERE node_id=$1 AND metadata->>'request_id'=$2", iid, request_id
@@ -501,8 +481,10 @@ async def worker_message(task_id: int, iid: int, body: dict):
             },
             connection=conn,
         )
-        await update("exploration_nodes", iid, {"state": "running"}, connection=conn)
-    get_engine().continue_worker(task_id, iid, message)
+        leased = await claim(task["exploration_id"], iid, resume=True, connection=conn)
+        if not leased:
+            raise HTTPException(409, "worker is no longer available for continuation")
+    get_engine().continue_worker(task_id, iid, expanded_message, lease_token=leased["lease_token"])
     return {
         "id": iid,
         "state": "running",
@@ -539,7 +521,7 @@ async def register_scope(task_id, items):
             if kind == "domain":
                 asset = {"type": "root_domain", "domain": entry["domain"]}
                 kind = "root_domain"
-            elif kind == "cidr" and entry["net"].num_addresses == 1:
+            elif kind in ("cidr", "ip") and entry["net"].num_addresses == 1:
                 asset = {"type": "ip", "ip": str(entry["net"].network_address)}
                 kind = "ip"
             if asset:

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 import json
-import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, StrictInt, field_validator
 
 from deadfall.db.connection import pool
 from deadfall.db.records import decoded
@@ -35,8 +34,8 @@ class TaskCreate(BaseModel):
     timeout_seconds: Optional[int] = None
     llm_profile_id: int | None = None
     llm_profile_ids: list[int] = Field(default_factory=list)
-    source_task_ids: list[int] = Field(default_factory=list)
-    company_ids: list[int] = Field(default_factory=list)
+    source_task_ids: list[StrictInt] = Field(default_factory=list, max_length=8)
+    company_ids: list[StrictInt] = Field(default_factory=list)
     llm_rotate: bool = False
     plan_heartbeat_seconds: int = 600
     plan_quiet_mode: bool = True
@@ -44,6 +43,26 @@ class TaskCreate(BaseModel):
     seed_first_intent: bool = False
     intercept_rules: list[dict] = Field(default_factory=list)
     credentials: list[dict] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def task_name(cls, value):
+        value = value.strip()
+        if len(value) > 200:
+            raise ValueError("name must contain at most 200 characters")
+        return value
+
+    @field_validator("company_ids")
+    @classmethod
+    def companies(cls, value):
+        from deadfall.db.task_validation import company_ids
+        return company_ids(value)
+
+    @field_validator("source_task_ids", mode="before")
+    @classmethod
+    def sources(cls, value):
+        from deadfall.db.task_validation import source_ids
+        return source_ids(value)
 
 
 class TaskUpdate(BaseModel):
@@ -56,7 +75,13 @@ class TaskUpdate(BaseModel):
     llm_profile_id: Optional[int] = None
     plan_quiet_mode: Optional[bool] = None
     coverage_enabled: Optional[bool] = None
-    pinned: Optional[bool] = None
+    pinned: Optional[StrictBool] = None
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value):
+        from deadfall.db.task_validation import metadata
+        return metadata({"name": value})["name"]
 
 
 class ScopeCreate(BaseModel):
@@ -222,8 +247,17 @@ async def get_task(
 async def update_task(
     task_id: int,
     body: TaskUpdate,
+    request: Request = None,
     _auth: None = Depends(require_auth),
 ) -> dict:
+    from deadfall.db.task_validation import metadata
+    from deadfall.db.lifecycle import lock_task
+    if request is not None and len(await request.body()) > 16 * 1024:
+        raise HTTPException(413, "request body too large")
+    try:
+        metadata(body.model_dump(exclude_unset=True))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     await _task_or_404(task_id)
     allowed = {
         "name",
@@ -238,13 +272,14 @@ async def update_task(
     }
     sets, args = _patch_sets(body, allowed)
     if body.pinned is not None:
-        sets.append("pinned_at=now()" if body.pinned else "pinned_at=NULL")
+        sets.append("pinned_at=coalesce(pinned_at,now())" if body.pinned else "pinned_at=NULL")
     if not sets:
         return await task_dto(await _task_or_404(task_id))
     args.append(task_id)
     sets.append("updated_at = now()")
     sql = f"UPDATE tasks SET {', '.join(sets)} WHERE id = ${len(args)} AND deleted_at IS NULL RETURNING *"
     async with pool().acquire() as conn, conn.transaction():
+        await lock_task(conn, task_id)
         row = await conn.fetchrow(sql, *args)
         if not row:
             raise HTTPException(404, "task not found")
@@ -277,58 +312,12 @@ async def update_task(
 
 @router.delete("/tasks/{task_id}")
 async def delete_task(task_id: int, request: Request, body: dict | None = None, _auth: None = Depends(require_auth)):
-    from pathlib import Path
-    import shutil
+    from deadfall.server.task_deletion import delete_task as remove
 
-    task = await _task_or_404(task_id)
-    options = body or {}
-    await get_engine().stop_task(task_id)
-    result = {
-        "deleted": str(task_id),
-        "assets_deleted": 0,
-        "assets_detached": 0,
-        "traffic_deleted": 0,
-        "files_deleted": False,
-        "findings_deleted": 0,
-        "llm_records_deleted": 0,
-    }
-    assets = await pool().fetch("SELECT * FROM assets WHERE $1=ANY(task_ids)", task_id)
-    async with pool().acquire() as conn, conn.transaction():
-        await conn.execute("UPDATE tasks SET deleted_at=now(),queued=false,paused=true WHERE id=$1", task_id)
-        if options.get("delete_findings"):
-            status = await conn.execute("DELETE FROM findings WHERE task_id=$1", task_id)
-            result["findings_deleted"] = int(status.split()[-1])
-        if options.get("delete_llm_records"):
-            status = await conn.execute("DELETE FROM llm_records WHERE task_id=$1", str(task_id))
-            result["llm_records_deleted"] = int(status.split()[-1])
-        for asset in assets:
-            exclusive = not any(i != task_id for i in asset["task_ids"]) and asset["company_id"] is None
-            if options.get("delete_assets") and exclusive:
-                referenced = await conn.fetchval(
-                    "SELECT 1 FROM exploration_anchors x JOIN exploration_nodes n ON n.id=x.node_id WHERE x.asset_id=$1 AND n.exploration_id<>$2 LIMIT 1",
-                    asset["id"],
-                    task["exploration_id"],
-                )
-                if not referenced:
-                    await conn.execute("DELETE FROM assets WHERE id=$1", asset["id"])
-                    result["assets_deleted"] += 1
-                    continue
-            await conn.execute("UPDATE assets SET task_ids=array_remove(task_ids,$1) WHERE id=$2", task_id, asset["id"])
-            result["assets_detached"] += 1
-    if options.get("delete_traffic"):
-        from urllib.parse import urlsplit
-
-        hosts = {a["domain"] or a["ip"] or (urlsplit(a["url"]).hostname if a["url"] else "") for a in assets}
-        hosts.discard("")
-        hosts.discard(None)
-        if hosts:
-            result["traffic_deleted"], _ = await request.app.state.traffic_store.delete_matching(hosts=list(hosts))
-    if options.get("delete_files"):
-        directory = Path(request.app.state.data_dir).resolve() / "tasks" / str(task_id)
-        if directory.is_dir():
-            shutil.rmtree(directory)
-            result["files_deleted"] = True
-    return result
+    try:
+        return await remove(task_id, request.app.state.data_dir, body or {}, get_engine())
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +510,7 @@ async def add_constraint(
 @router.post("/tasks/batch")
 async def batch_tasks(
     body: BatchOp,
+    request: Request,
     _auth: None = Depends(require_auth),
 ) -> dict:
     engine = get_engine()
@@ -532,10 +522,8 @@ async def batch_tasks(
             elif body.action == "stop":
                 await engine.stop_task(tid)
             elif body.action == "delete":
-                await pool().execute(
-                    "UPDATE tasks SET deleted_at = now(), updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
-                    tid,
-                )
+                from deadfall.server.task_deletion import delete_task as remove
+                await remove(tid, request.app.state.data_dir, {}, engine)
             else:
                 raise HTTPException(400, f"unknown action: {body.action}")
             results["ok"].append(tid)
@@ -563,36 +551,40 @@ async def list_categories(_auth: None = Depends(require_auth)) -> dict:
 @router.post("/task-categories", status_code=201)
 async def create_category(
     body: CategoryCreate,
+    request: Request = None,
     _auth: None = Depends(require_auth),
 ) -> dict:
-    row = await pool().fetchrow(
-        """INSERT INTO task_categories (name, nkey, created_at, updated_at)
-           VALUES ($1, $2, now(), now()) RETURNING *""",
-        body.name,
-        body.nkey or uuid.uuid4().hex,
-    )
-    return dict(row)
+    return await _save_named("task_categories", body, request=request)
 
 
 @router.patch("/task-categories/{cat_id}")
 async def update_category(
     cat_id: int,
     body: CategoryUpdate,
+    request: Request = None,
     _auth: None = Depends(require_auth),
 ) -> dict:
-    sets, args = _patch_sets(body, {"name", "nkey"})
-    if not sets:
-        row = await pool().fetchrow("SELECT * FROM task_categories WHERE id = $1", cat_id)
-        if not row:
-            raise HTTPException(404, "category not found")
-        return dict(row)
-    args.append(cat_id)
-    sets.append("updated_at = now()")
-    sql = f"UPDATE task_categories SET {', '.join(sets)} WHERE id = ${len(args)} RETURNING *"
-    row = await pool().fetchrow(sql, *args)
-    if not row:
-        raise HTTPException(404, "category not found")
-    return dict(row)
+    return await _save_named("task_categories", body, ident=cat_id, request=request)
+
+
+async def _save_named(table, body, *, ident=None, request=None):
+    import asyncpg
+    from deadfall.db.task_validation import save_named
+    if request is not None and len(await request.body()) > (16 * 1024 if table == "task_categories" else 128 * 1024):
+        raise HTTPException(413, "request body too large")
+    data = body.model_dump(exclude_unset=True)
+    data.pop("nkey", None)
+    try:
+        row = await save_named(table, data, ident=ident)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except asyncpg.UniqueViolationError as exc:
+        raise HTTPException(409, "name already exists") from exc
+    except asyncpg.ForeignKeyViolationError as exc:
+        raise HTTPException(400, "category not found") from exc
+    if row is None:
+        raise HTTPException(404, "category not found" if table == "task_categories" else "template not found")
+    return row
 
 
 @router.delete("/task-categories/{cat_id}", status_code=204)
@@ -609,49 +601,27 @@ async def delete_category(cat_id: int, _auth: None = Depends(require_auth)) -> N
 
 @router.get("/task-templates")
 async def list_templates(_auth: None = Depends(require_auth)) -> dict:
-    rows = await pool().fetch("SELECT * FROM task_templates ORDER BY name")
+    rows = await pool().fetch("SELECT * FROM task_templates ORDER BY updated_at DESC,id DESC")
     return {"templates": [decoded(r) for r in rows]}
 
 
 @router.post("/task-templates", status_code=201)
 async def create_template(
     body: TemplateCreate,
+    request: Request = None,
     _auth: None = Depends(require_auth),
 ) -> dict:
-    row = await pool().fetchrow(
-        """INSERT INTO task_templates (name, nkey, description, goal, category_id,
-           intercept_rules, created_at, updated_at)
-           VALUES ($1, $2, $3, $4, $5, $6, now(), now()) RETURNING *""",
-        body.name,
-        body.nkey or uuid.uuid4().hex,
-        body.description or "",
-        body.goal or "",
-        body.category_id,
-        json.dumps(body.intercept_rules),
-    )
-    return dict(row)
+    return await _save_named("task_templates", body, request=request)
 
 
 @router.patch("/task-templates/{tmpl_id}")
 async def update_template(
     tmpl_id: int,
     body: TemplateUpdate,
+    request: Request = None,
     _auth: None = Depends(require_auth),
 ) -> dict:
-    allowed = {"name", "nkey", "description", "goal", "category_id", "intercept_rules"}
-    sets, args = _patch_sets(body, allowed)
-    if not sets:
-        row = await pool().fetchrow("SELECT * FROM task_templates WHERE id = $1", tmpl_id)
-        if not row:
-            raise HTTPException(404, "template not found")
-        return dict(row)
-    args.append(tmpl_id)
-    sets.append("updated_at = now()")
-    sql = f"UPDATE task_templates SET {', '.join(sets)} WHERE id = ${len(args)} RETURNING *"
-    row = await pool().fetchrow(sql, *args)
-    if not row:
-        raise HTTPException(404, "template not found")
-    return dict(row)
+    return await _save_named("task_templates", body, ident=tmpl_id, request=request)
 
 
 @router.delete("/task-templates/{tmpl_id}", status_code=204)

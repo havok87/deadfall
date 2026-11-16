@@ -159,7 +159,8 @@ class TrafficRecorder:
                 task_id=flow.metadata.get("deadfall_task"),
             )
             if self._recorder._store is not None:
-                job = asyncio.get_running_loop().create_task(self._recorder._store.record(entry))
+                from deadfall.traffic.lifecycle import record
+                job = asyncio.get_running_loop().create_task(record(self._recorder._store, entry))
                 self._recorder._writes.add(job)
 
                 def completed(task):

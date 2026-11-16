@@ -133,9 +133,14 @@ async def config(key: str, body: dict):
     await agent(key)
     if set(body) - CONFIG_FIELDS:
         raise HTTPException(400, "unsupported config fields")
+    if "trigger_run_mode" in body and body["trigger_run_mode"] not in ("serial", "parallel"):
+        raise HTTPException(400, "trigger_run_mode must be serial or parallel")
+    if "trigger_merge_mode" in body and body["trigger_merge_mode"] not in ("all", "by_task", "none"):
+        raise HTTPException(400, "trigger_merge_mode must be all, by_task or none")
     for name in ("max_turns", "run_seconds", "trigger_max_parallel"):
         if name in body:
-            body[name] = max(1 if name == "trigger_max_parallel" else 0, int(body[name]))
+            if type(body[name]) is not int or body[name] < 0:
+                raise HTTPException(400, f"{name} must be a nonnegative integer")
     if body.get("llm_profile_id") is not None:
         body["llm_profile_id"] = int(body["llm_profile_id"])
     await update("agents", key, body, key_column="key")
@@ -240,7 +245,10 @@ async def preview(key: str, body: dict):
     )
     samples = {v["name"]: v["example"] or "" for v in (await variables(key))["variables"]}
     samples.update(body.get("sample", {}))
-    return {"rendered": render(template, samples)}
+    try:
+        return {"rendered": render(template, samples, strict=True)}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.get("/agents/{key}/triggers")
@@ -248,27 +256,48 @@ async def triggers(key: str):
     await agent(key)
     return {
         "triggers": [
-            decoded(r) for r in await pool().fetch("SELECT * FROM agent_triggers WHERE agent_key=$1 ORDER BY id", key)
+            trigger_dto(r) for r in await pool().fetch("SELECT * FROM agent_triggers WHERE agent_key=$1 ORDER BY id", key)
         ]
     }
+
+def trigger_dto(row):
+    from deadfall.server.trigger_validation import tool_names
+    row = decoded(row)
+    row["tool_names"] = tool_names(row["tool_names"])
+    return row
 
 
 @router.post("/agents/{key}/triggers")
 async def create_trigger(key: str, body: dict):
-    await agent(key)
+    row = await agent(key)
+    if row["builtin"]:
+        raise HTTPException(400, "triggers are only supported for custom agents")
     data = {k: v for k, v in body.items() if k not in ("id", "created_at", "updated_at", "last_fire", "agent_key")}
-    if "interval_sec" in data and int(data["interval_sec"]) < 0:
-        raise HTTPException(400, "interval_sec must be nonnegative")
-    return await insert("agent_triggers", {**data, "agent_key": key})
+    from deadfall.server.trigger_validation import validate
+    try:
+        data = validate(data)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return trigger_dto(await insert("agent_triggers", {**data, "agent_key": key}))
 
 
 @router.patch("/triggers/{ident}")
 async def edit_trigger(ident: int, body: dict):
     body = {k: v for k, v in body.items() if k not in ("id", "agent_key", "created_at", "updated_at", "last_fire")}
+    existing = await get("agent_triggers", ident)
+    if not existing:
+        raise HTTPException(404, "trigger not found")
+    if (await agent(existing["agent_key"]))["builtin"]:
+        raise HTTPException(400, "triggers are only supported for custom agents")
+    from deadfall.server.trigger_validation import validate
+    try:
+        body = validate(body, existing)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     row = await update("agent_triggers", ident, body)
     if not row:
         raise HTTPException(404, "trigger not found")
-    return row
+    return trigger_dto(row)
 
 
 @router.delete("/triggers/{ident}")

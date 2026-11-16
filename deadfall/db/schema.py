@@ -30,8 +30,13 @@ async def ensure_schema() -> None:
     if sql is None:
         log.warning("schema.sql not found; skipping auto-migration")
         return
+    from deadfall.db.migrations import apply_migrations, schema_lock, validate_migrations
+
     async with pool().acquire() as conn:
-        await conn.execute(sql)
+        async with schema_lock(conn):
+            await validate_migrations(conn)
+            await conn.execute(sql)
+            await apply_migrations(conn)
     from deadfall.db.records import _columns
 
     _columns.clear()

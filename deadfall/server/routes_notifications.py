@@ -5,6 +5,7 @@ from deadfall.db.connection import pool
 from deadfall.db.records import decoded, insert, update, get
 from deadfall.db.settings import get_setting
 from deadfall.server.auth import require_auth
+from deadfall.notify.channels import validate_config
 
 router = APIRouter(prefix="/api/notify", dependencies=[Depends(require_auth)])
 SECRETS = {
@@ -17,6 +18,7 @@ SECRETS = {
     "slack": ["webhook_url"],
     "http": ["url", "headers"],
 }
+DEFAULT_RATES = {"webhook": 0, "http": 0, "email": 60, "feishu": 100}
 
 
 def masked(row):
@@ -38,7 +40,11 @@ def validate(data, previous=None):
         raise HTTPException(400, "channel name is required")
     if data.get("mode", "realtime") not in ("realtime", "digest"):
         raise HTTPException(400, "invalid delivery mode")
-    rate = data.get("rate_per_min", 20)
+    if "enabled" in data and type(data["enabled"]) is not bool:
+        raise HTTPException(400, "enabled must be boolean")
+    if not isinstance(data.get("config", {}), dict):
+        raise HTTPException(400, "channel config must be an object")
+    rate = data.get("rate_per_min", DEFAULT_RATES.get(kind, 20))
     if not isinstance(rate, int) or isinstance(rate, bool) or rate < 0:
         raise HTTPException(400, "invalid rate limit")
     incoming = dict(data.get("config") or {})
@@ -90,9 +96,26 @@ def validate(data, previous=None):
     }[kind]
     if any(not cfg.get(k) for k in required):
         raise HTTPException(400, "missing channel configuration: " + ", ".join(required))
+    try:
+        validate_config(kind, cfg)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not isinstance(data.get("filter", {}), dict):
+        raise HTTPException(400, "filter must be an object")
+    filters = data.get("filter", {})
+    for key in ("severities", "vulnclasses", "exclude_statuses", "vulnclass_include", "vulnclass_exclude"):
+        if key in filters and (not isinstance(filters[key], list) or any(not isinstance(v, str) for v in filters[key])):
+            raise HTTPException(400, key + " must be an array of strings")
+    for key in ("task_ids", "asset_ids"):
+        if key in filters and (not isinstance(filters[key], list) or any(type(v) is not int for v in filters[key])):
+            raise HTTPException(400, key + " must be an array of integers")
+    if "on_status_change" in filters and type(filters["on_status_change"]) is not bool:
+        raise HTTPException(400, "on_status_change must be boolean")
     if data.get("filter", {}).get("min_severity", "") not in ("", "low", "medium", "high", "critical", "info"):
         raise HTTPException(400, "invalid minimum severity")
     data["config"] = cfg
+    data["name"] = str(data["name"]).strip()
+    data["rate_per_min"] = rate
     return data
 
 
@@ -108,11 +131,15 @@ async def meta():
             AS backlog_age_ms FROM notification_deliveries"""
     )
     return {
-        "kinds": [{"kind": k, "default_rate_per_min": 20, "secret_keys": v} for k, v in SECRETS.items()],
+        "kinds": [
+            {"kind": k, "default_rate_per_min": DEFAULT_RATES.get(k, 20), "secret_keys": v} for k, v in SECRETS.items()
+        ],
         "enabled": await get_setting("notify.enabled", True),
         "public_base_url": await get_setting("notify.public_base_url", ""),
-        "digest_interval_min": await get_setting("notify.digest_interval_min", 5),
-        "defaults": {"digest_interval_min": 5},
+        "digest_interval_min": await get_setting("notify.digest_interval_min", 30),
+        "summary_max_runes": await get_setting("notify.summary_max_runes", 120),
+        "assets_max_shown": await get_setting("notify.assets_max_shown", 3),
+        "defaults": {"digest_interval_min": 30, "summary_max_runes": 120, "assets_max_shown": 3},
         "stats": dict(stats),
     }
 
@@ -136,16 +163,22 @@ async def create(body: dict):
 
 @router.patch("/channels/{ident}")
 async def patch(ident: int, body: dict):
-    old = await get("notification_channels", ident)
-    if old is None:
-        raise HTTPException(404, "channel not found")
-    keys = ("name", "kind", "enabled", "mode", "config", "filter", "rate_per_min")
-    data = {k: old[k] for k in keys}
-    data.update({k: v for k, v in body.items() if k in keys and v is not None})
-    # Validation needs the original partial update to distinguish omitted secrets
-    # from explicitly supplied credentials when the destination changes.
-    data["config"] = body.get("config") or {}
-    await update("notification_channels", ident, validate(data, old))
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT * FROM notification_channels WHERE id=$1 FOR UPDATE", ident)
+        if row is None:
+            raise HTTPException(404, "channel not found")
+        old = decoded(row)
+        keys = ("name", "kind", "enabled", "mode", "config", "filter", "rate_per_min")
+        data = {k: old[k] for k in keys}
+        data.update({k: v for k, v in body.items() if k in keys and v is not None})
+        data["config"] = body.get("config") or {}
+        await update("notification_channels", ident, validate(data, old), connection=conn)
+        if not data["enabled"]:
+            await conn.execute(
+                "UPDATE notification_deliveries SET state='skipped',last_error='channel disabled' "
+                "WHERE channel_id=$1 AND state IN ('pending','sending')",
+                ident,
+            )
     return {"ok": True}
 
 
@@ -168,15 +201,25 @@ async def test_channel(ident: int):
     from deadfall.notify.ssrf import is_safe_url
 
     config = row["config"]
+    try:
+        validate_config(row["kind"], config)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
     destination = config.get("url") or config.get("webhook") or config.get("webhook_url", "")
     if row["kind"] == "telegram":
         destination = config.get("base_url") or "https://api.telegram.org"
     if destination and not is_safe_url(destination):
         raise HTTPException(502, "blocked notification destination")
-    payload = _render_payload(row["kind"], {
-        "name": "DEADFALL notification test", "summary": "Notification channel test",
-        "severity": "info", "test": True, "home_url": await get_setting("notify.public_base_url", ""),
-    })
+    payload = _render_payload(
+        row["kind"],
+        {
+            "name": "DEADFALL notification test",
+            "summary": "Notification channel test",
+            "severity": "info",
+            "test": True,
+            "home_url": await get_setting("notify.public_base_url", ""),
+        },
+    )
     started = time.monotonic()
     try:
         await asyncio.wait_for(build_channel(row["kind"], config).send(payload), timeout=15)
@@ -187,21 +230,34 @@ async def test_channel(ident: int):
 
 @router.get("/deliveries")
 async def deliveries(
-    channel_id: int | None = None, state: str = "", page: int = Query(0, ge=0), size: int = Query(50, ge=1, le=500)
+    channel_id: int | None = None,
+    state: str = "",
+    event_kind: str = "",
+    page: int = Query(1, ge=0),
+    page_size: int = Query(50, ge=1, le=500),
+    size: int | None = Query(None, ge=1, le=500),
 ):
-    where = "($1::bigint IS NULL OR d.channel_id=$1) AND ($2='' OR d.state=$2)"
-    total = await pool().fetchval(f"SELECT count(*) FROM notification_deliveries d WHERE {where}", channel_id, state)
+    limit = size if size is not None else page_size
+    offset = page * limit if size is not None else max(0, page - 1) * limit
+    where = "($1::bigint IS NULL OR d.channel_id=$1) AND ($2='' OR d.state=$2) AND ($3='' OR e.kind=$3)"
+    total = await pool().fetchval(
+        f"SELECT count(*) FROM notification_deliveries d JOIN notification_events e ON e.id=d.event_id WHERE {where}",
+        channel_id,
+        state,
+        event_kind,
+    )
     rows = await pool().fetch(
         f"""SELECT d.*,e.kind AS event_kind,e.finding_id::text,c.name AS channel_name,c.kind AS channel_kind,
         coalesce(e.snapshot->>'name',e.snapshot->>'vulnclass','') AS title,coalesce(e.snapshot->>'severity','') AS severity
         FROM notification_deliveries d JOIN notification_events e ON e.id=d.event_id JOIN notification_channels c ON c.id=d.channel_id
-        WHERE {where} ORDER BY d.id DESC LIMIT $3 OFFSET $4""",
+        WHERE {where} ORDER BY d.id DESC LIMIT $4 OFFSET $5""",
         channel_id,
         state,
-        size,
-        page * size,
+        event_kind,
+        limit,
+        offset,
     )
-    return {"deliveries": [dict(r) for r in rows], "total": total}
+    return {"deliveries": [dict(r) for r in rows], "total": total, "page": page, "page_size": limit}
 
 
 @router.post("/deliveries/{ident}/retry")

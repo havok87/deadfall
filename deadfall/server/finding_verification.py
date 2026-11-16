@@ -1,6 +1,7 @@
 """Receipt verification against immutable bound response bodies."""
 
 import zlib
+from contextlib import AsyncExitStack
 
 from deadfall.db.connection import pool
 from deadfall.evidence.store import EvidenceStore
@@ -65,11 +66,19 @@ def decode_body(head, raw, limit=READ_CAP):
 
 
 async def assess(conn, finding_id, poe, quotes, store):
-    rows = await conn.fetch(
-        "SELECT s.* FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id "
-        "WHERE b.finding_id=$1 AND b.role IN ('proof','verification') ORDER BY b.position,b.id",
-        finding_id,
-    )
+    try:
+        async with AsyncExitStack() as stack:
+            if hasattr(conn, "transaction"):
+                # A failed PostgreSQL query aborts its transaction. Isolate this
+                # optional assessment read so the report can still be retained.
+                await stack.enter_async_context(conn.transaction())
+            rows = await conn.fetch(
+                "SELECT s.* FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id "
+                "WHERE b.finding_id=$1 AND b.role IN ('proof','verification') ORDER BY b.position,b.id",
+                finding_id,
+            )
+    except Exception as exc:
+        return "not_assessed", "evidence binding lookup failed: " + str(exc)
     if not rows:
         return "unverified", "no proof traffic bound"
     if poe < 3:
@@ -115,16 +124,16 @@ async def assess(conn, finding_id, poe, quotes, store):
 
 
 async def save_report(ident, params, data_dir):
+    from deadfall.db.lifecycle import lock_finding, evidence_version
+
     poe, quotes = params.get("poe_level", 0), params.get("evidence_quotes", [])
     validate(poe, quotes)
     async with pool().acquire() as conn, conn.transaction():
-        row = await conn.fetchrow("SELECT * FROM findings WHERE id=$1 FOR UPDATE", ident)
-        if not row:
-            raise ValueError("finding not found")
+        row = await lock_finding(conn, ident)
         version = params.get("evidence_version")
         if version is None and row["evidence_version"]:
             raise ValueError("evidence_version required for a finding with captured evidence")
-        if version is not None and int(version) != row["evidence_version"]:
+        if version is not None and evidence_version(version) != row["evidence_version"]:
             raise ValueError("evidence changed; read it before updating the report")
         # Hold the finding lock through assessment: bindings cannot change between
         # the version check and the verdict. A downgrade never discards the report.

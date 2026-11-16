@@ -4,7 +4,6 @@ import asyncio
 import json
 import logging
 import time
-from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -22,8 +21,6 @@ from deadfall.notify.channels import (
 )
 from deadfall.notify.filter import matches_filter
 from deadfall.notify.mask import redact
-from deadfall.notify.render import render_html, render_markdown, render_text
-from deadfall.notify.ssrf import is_safe_url
 
 log = logging.getLogger("deadfall.notify")
 
@@ -40,27 +37,31 @@ _RENDER_FORMAT: dict[str, str] = {
 
 
 def _render_payload(kind: str, snapshot: dict[str, Any]) -> dict[str, Any]:
-    fmt = _RENDER_FORMAT.get(kind, "text")
-    if fmt == "html":
-        snapshot["html"] = render_html(snapshot)
-        snapshot["text"] = render_text(snapshot)
-    elif fmt == "markdown":
-        snapshot["text"] = render_markdown(snapshot)
-    else:
-        snapshot["text"] = render_text(snapshot)
-    return snapshot
+    from deadfall.notify.render import pack_payload
+
+    limits = snapshot.get("_render_limits", {})
+    return pack_payload(kind, snapshot, limits.get("summary", 120), limits.get("assets", 3))[0]
 
 
 def build_channel(kind: str, config: dict[str, Any]) -> Channel:
+    from deadfall.notify.channels import validate_config
+
+    validate_config(kind, config)
     builders: dict[str, Any] = {
         "webhook": lambda c: WebhookChannel(
             url=c["url"],
             headers=c.get("headers"),
             body_template=c.get("body_template"),
             method=c.get("method", "POST"),
+            content_type=c.get("content_type", "application/json"),
         ),
         "slack": lambda c: SlackChannel(webhook_url=c.get("webhook") or c.get("webhook_url", "")),
-        "telegram": lambda c: TelegramChannel(bot_token=c["bot_token"], chat_id=c["chat_id"], base_url=c.get("base_url", "")),
+        "telegram": lambda c: TelegramChannel(
+            bot_token=c["bot_token"],
+            chat_id=c["chat_id"],
+            base_url=c.get("base_url", ""),
+            message_thread_id=c.get("message_thread_id"),
+        ),
         "dingtalk": lambda c: DingTalkChannel(
             webhook_url=c.get("webhook") or c.get("webhook_url", ""), secret=c.get("secret")
         ),
@@ -70,7 +71,7 @@ def build_channel(kind: str, config: dict[str, Any]) -> Channel:
         "wecom": lambda c: WeComChannel(webhook_url=c.get("webhook") or c.get("webhook_url", "")),
         "email": lambda c: EmailChannel(
             host=c["host"],
-            port=c.get("port", 587),
+            port=c.get("port", 465 if c.get("tls", c.get("use_tls", True)) else 25),
             username=c.get("username", ""),
             password=c.get("password", ""),
             from_addr=c.get("from") or c.get("from_addr", ""),
@@ -99,7 +100,7 @@ def _parse_json(val: Any) -> Any:
 @dataclass
 class Notifier:
     _task: asyncio.Task | None = None
-    _rate_tracker: dict[int, list[float]] = field(default_factory=lambda: defaultdict(list))
+    _rate_tracker: dict[int, tuple[float, float]] = field(default_factory=dict)
 
     async def start(self) -> None:
         self._task = asyncio.create_task(self._loop())
@@ -131,13 +132,24 @@ class Notifier:
             return
         async with pool().acquire() as conn, conn.transaction():
             events = await conn.fetch(
-                "SELECT * FROM notification_events WHERE NOT fanned_out ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED"
+                "SELECT * FROM notification_events WHERE NOT fanned_out ORDER BY id LIMIT 200 FOR UPDATE SKIP LOCKED"
             )
             channels = await conn.fetch("SELECT * FROM notification_channels WHERE enabled")
             for event in events:
-                snapshot = _parse_json(event["snapshot"])
+                try:
+                    snapshot = _parse_json(event["snapshot"])
+                    if not isinstance(snapshot, dict):
+                        raise ValueError("snapshot must be object")
+                except (ValueError, TypeError):
+                    snapshot = {}
+                snapshot["kind"] = event["kind"]
                 for channel in channels:
-                    filters = _parse_json(channel["filter"])
+                    try:
+                        filters = _parse_json(channel["filter"])
+                        if not isinstance(filters, dict):
+                            filters = {}
+                    except (ValueError, TypeError):
+                        filters = {}
                     if event["kind"] == "finding_status_changed" and (
                         channel["mode"] == "digest" or not filters.get("on_status_change")
                     ):
@@ -155,96 +167,139 @@ class Notifier:
         if rate_per_min <= 0:
             return True
         now = time.monotonic()
-        window = [t for t in self._rate_tracker[channel_id] if t > now - 60]
-        self._rate_tracker[channel_id] = window
-        if len(window) >= rate_per_min:
-            return False
-        window.append(now)
-        return True
+        tokens, last = self._rate_tracker.get(channel_id, (float(rate_per_min), now))
+        tokens = min(float(rate_per_min), tokens + max(0, now - last) * rate_per_min / 60)
+        allowed = tokens + 1e-9 >= 1
+        self._rate_tracker[channel_id] = (tokens - 1 if allowed else tokens, now)
+        return allowed
+
+    async def _settle(self, delivery, state, error="", delay=0, undo_attempt=False):
+        from deadfall.notify.transport import safe_error
+
+        await pool().execute(
+            """UPDATE notification_deliveries SET state=$1,last_error=$2,
+            next_attempt_at=now()+$3::int*interval '1 second',
+            sent_at=CASE WHEN $1='sent' THEN now() ELSE sent_at END,
+            attempts=attempts-$4::int
+            WHERE id=$5 AND state='sending' AND attempts=$6""",
+            state,
+            safe_error(error),
+            delay,
+            int(undo_attempt),
+            delivery["id"],
+            delivery["attempts"] + 1,
+        )
 
     async def _deliver_pending(self):
         from deadfall.db.settings import get_setting
+        from deadfall.notify.transport import DeliveryError
 
         if not await get_setting("notify.enabled", True):
             return
         p = pool()
         await p.execute(
-            "UPDATE notification_deliveries d SET state='skipped',last_error='channel disabled' FROM notification_channels c WHERE c.id=d.channel_id AND NOT c.enabled AND d.state='pending'"
+            "UPDATE notification_deliveries d SET state='skipped',last_error='channel disabled' FROM notification_channels c WHERE c.id=d.channel_id AND NOT c.enabled AND d.state IN ('pending','sending')"
+        )
+        await p.execute(
+            "UPDATE notification_deliveries SET state='failed',last_error='delivery retry budget exhausted' WHERE state IN ('pending','sending') AND attempts>=3 AND next_attempt_at<=now()"
         )
         channels = await p.fetch("SELECT * FROM notification_channels WHERE enabled")
-        for channel in channels:
-            digest = channel["mode"] == "digest"
-            minutes = int(await get_setting("notify.digest_interval_min", 5)) if digest else 0
-            count = await p.fetchval(
-                "SELECT count(*) FROM notification_deliveries WHERE channel_id=$1 AND state IN ('pending','sending') AND next_attempt_at<=now() AND created_at<=now()-$2::int*interval '1 minute'",
-                channel["id"],
-                minutes,
-            )
-            if not count or not self._check_rate(channel["id"], channel["rate_per_min"]):
-                continue
-            async with p.acquire() as conn, conn.transaction():
-                rows = await conn.fetch(
-                    "SELECT * FROM notification_deliveries WHERE channel_id=$1 AND state IN ('pending','sending') AND next_attempt_at<=now() AND created_at<=now()-$2::int*interval '1 minute' ORDER BY id LIMIT $3 FOR UPDATE SKIP LOCKED",
+        for initial_channel in channels:
+            for _ in range(1 if initial_channel["mode"] == "digest" else 5):
+                channel = initial_channel
+                digest = channel["mode"] == "digest"
+                minutes = int(await get_setting("notify.digest_interval_min", 30)) if digest else 0
+                due = await p.fetchval(
+                    """SELECT min(created_at)<=now()-$2::int*interval '1 minute' FROM notification_deliveries
+                    WHERE channel_id=$1 AND state IN ('pending','sending') AND attempts<3 AND next_attempt_at<=now()""",
                     channel["id"],
                     minutes,
-                    50 if digest else 1,
                 )
-                ids = [r["id"] for r in rows]
-                if not ids:
-                    continue
-                await conn.execute(
-                    "UPDATE notification_deliveries SET state='sending',attempts=attempts+1,next_attempt_at=now()+interval '2 minutes',batch_id=$2 WHERE id=ANY($1::bigint[])",
-                    ids,
-                    ids[0] if digest else None,
-                )
-            try:
-                cfg = _parse_json(channel["config"])
-                destination = cfg.get("url") or cfg.get("webhook") or cfg.get("webhook_url", "")
-                if channel["kind"] == "telegram":
-                    destination = cfg.get("base_url") or "https://api.telegram.org"
-                if destination and not is_safe_url(destination):
-                    raise ValueError("blocked notification destination")
-                snapshots = []
-                for delivery in rows:
-                    event = await p.fetchrow("SELECT * FROM notification_events WHERE id=$1", delivery["event_id"])
-                    snapshot = _parse_json(event["snapshot"])
-                    base = await get_setting("notify.public_base_url", "")
-                    if base and event["finding_id"]:
-                        snapshot["url"] = base.rstrip("/") + "/function/findings?finding=" + str(event["finding_id"])
-                    snapshot["home_url"] = base
-                    snapshots.append(snapshot)
-                snapshot = (
-                    snapshots[0]
-                    if not digest
-                    else {
-                        "name": f"{len(snapshots)} findings",
-                        "summary": "\n\n".join(render_text(v) for v in snapshots),
-                        "findings": snapshots,
-                    }
-                )
-                payload = _render_payload(channel["kind"], snapshot)
-                for key in ("text", "html", "summary", "evidence"):
-                    if isinstance(payload.get(key), str):
-                        payload[key] = redact(payload[key])
-                await asyncio.wait_for(build_channel(channel["kind"], cfg).send(payload), timeout=30)
-                await p.execute(
-                    "UPDATE notification_deliveries SET state='sent',sent_at=now(),last_error='' WHERE id=ANY($1::bigint[])",
-                    ids,
-                )
-            except asyncio.CancelledError:
-                await p.execute(
-                    "UPDATE notification_deliveries SET state='pending',next_attempt_at=now() WHERE id=ANY($1::bigint[])",
-                    ids,
-                )
-                raise
-            except Exception as exc:
-                for delivery in rows:
-                    attempts = delivery["attempts"] + 1
-                    delay = (1, 2, 5, 10, 30)[min(attempts - 1, 4)]
-                    await p.execute(
-                        "UPDATE notification_deliveries SET state=$1,last_error=$2,next_attempt_at=now()+$3::int*interval '1 minute' WHERE id=$4",
-                        "failed" if attempts >= 6 else "pending",
-                        str(exc)[:2000],
-                        delay,
-                        delivery["id"],
+                if not due or not self._check_rate(channel["id"], channel["rate_per_min"]):
+                    break
+                async with p.acquire() as conn, conn.transaction():
+                    channel = await conn.fetchrow(
+                        "SELECT * FROM notification_channels WHERE id=$1 FOR UPDATE", channel["id"]
                     )
+                    if not channel or not channel["enabled"]:
+                        break
+                    rows = await conn.fetch(
+                        """SELECT * FROM notification_deliveries WHERE channel_id=$1 AND state IN ('pending','sending')
+                        AND attempts<3 AND next_attempt_at<=now() ORDER BY id LIMIT $2 FOR UPDATE SKIP LOCKED""",
+                        channel["id"],
+                        500 if digest else 1,
+                    )
+                    if not rows:
+                        break
+                    ids = [row["id"] for row in rows]
+                    await conn.execute(
+                        """UPDATE notification_deliveries SET state='sending',attempts=attempts+1,
+                        next_attempt_at=now()+interval '3 minutes',batch_id=COALESCE(batch_id,$2)
+                        WHERE id=ANY($1::bigint[])""",
+                        ids,
+                        ids[0] if digest else None,
+                    )
+                active_rows, snapshots = [], []
+                try:
+                    cfg = _parse_json(channel["config"])
+                    base = await get_setting("notify.public_base_url", "")
+                    for delivery in rows:
+                        event = await p.fetchrow("SELECT * FROM notification_events WHERE id=$1", delivery["event_id"])
+                        try:
+                            snapshot = _parse_json(event["snapshot"])
+                            if not isinstance(snapshot, dict):
+                                raise ValueError("snapshot must be object")
+                            snapshot = dict(snapshot)
+                        except (ValueError, TypeError):
+                            await self._settle(delivery, "failed", "event snapshot could not be parsed")
+                            continue
+                        snapshot["kind"] = event["kind"]
+                        snapshot["finding_id"] = event["finding_id"]
+                        if base and event["finding_id"]:
+                            snapshot["url"] = (
+                                base.rstrip("/") + "/function/findings?finding=" + str(event["finding_id"])
+                            )
+                        if snapshot.get("asset_ids") and not snapshot.get("assets"):
+                            assets = await p.fetch(
+                                "SELECT * FROM assets WHERE id=ANY($1::bigint[])",
+                                [int(v) for v in snapshot["asset_ids"]],
+                            )
+                            snapshot["assets"] = [dict(asset) for asset in assets]
+                        snapshot["home_url"] = base
+                        snapshots.append(snapshot)
+                        active_rows.append(delivery)
+                    if not snapshots:
+                        continue
+                    snapshot = (
+                        snapshots[0] if not digest else {"name": f"{len(snapshots)} findings", "findings": snapshots}
+                    )
+                    snapshot["_render_limits"] = {
+                        "summary": int(await get_setting("notify.summary_max_runes", 120)),
+                        "assets": int(await get_setting("notify.assets_max_shown", 3)),
+                    }
+                    payload = _render_payload(channel["kind"], snapshot)
+                    for key in ("text", "html", "summary", "evidence"):
+                        if isinstance(payload.get(key), str):
+                            payload[key] = redact(payload[key])
+                    result = await asyncio.wait_for(build_channel(channel["kind"], cfg).send(payload), timeout=30)
+                    kept = payload["count"] if result is None else int(result)
+                    if kept <= 0:
+                        raise DeliveryError("channel did not deliver any items")
+                    for delivery in active_rows[:kept]:
+                        await self._settle(delivery, "sent")
+                    for delivery in active_rows[kept:]:
+                        await self._settle(delivery, "pending", undo_attempt=True)
+                except asyncio.CancelledError:
+                    for delivery in rows:
+                        await self._settle(delivery, "pending", undo_attempt=True)
+                    raise
+                except Exception as exc:
+                    for delivery in active_rows or rows:
+                        attempts = delivery["attempts"] + 1
+                        delay = max((1, 5, 30)[min(attempts - 1, 2)], getattr(exc, "retry_after", 0))
+                        await self._settle(
+                            delivery,
+                            "failed" if attempts >= 3 or getattr(exc, "permanent", False) else "pending",
+                            str(exc),
+                            delay,
+                        )

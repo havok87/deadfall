@@ -1,0 +1,5 @@
+# Explicit recording-proxy exposure for external clients; loopback by default.
+services:
+  deadfall:
+    ports:
+      - "${DEADFALL_PROXY_BIND_ADDRESS:-127.0.0.1}:${DEADFALL_PROXY_PORT:-8788}:8788"

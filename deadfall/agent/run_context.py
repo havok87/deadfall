@@ -14,11 +14,14 @@ class RunContext:
     intent_id: int | None = None
     agent_key: str = ""
     session_id: str = ""
+    run_id: str = ""
     work_dir: str = ""
     main_seg: int | None = None
     budget_ledger: object | None = None
     budget_meter: object | None = None
     budget_wrapup: bool = False
+    lease_token: str = ""
+    tool_use_id: str = ""
 
 
 current: ContextVar[RunContext | None] = ContextVar("deadfall_run", default=None)
@@ -40,6 +43,8 @@ async def activity(kind, **fields):
     from deadfall.db.records import insert
 
     data = {"worker": ctx.agent_key, "kind": kind, **fields}
+    if kind in ("tool_use", "tool_result") and (ctx.run_id or ctx.session_id):
+        data["metadata"] = {**(data.get("metadata") or {}), "run_id": ctx.run_id or ctx.session_id}
     if ctx.conversation_id:
         data["conversation_id"] = ctx.conversation_id
         await insert("conversation_activities", data)

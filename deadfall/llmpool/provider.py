@@ -54,7 +54,37 @@ def _extra_headers(options):
 
     ctx = current.get()
     key = options.get("session_header_key")
-    return {"extra_headers": {key: ctx.session_id}} if key and ctx and ctx.session_id else {}
+    headers = {}
+    if key and ctx and ctx.session_id:
+        headers[key] = ctx.session_id
+    user_agent = validate_user_agent(options.get("user_agent", ""))
+    if user_agent:
+        headers["User-Agent"] = user_agent
+    return {"extra_headers": headers} if headers else {}
+
+
+def validate_user_agent(value):
+    value = value or ""
+    if not isinstance(value, str):
+        raise ValueError("User-Agent must be text")
+    value = value.strip()
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError("User-Agent cannot contain control characters")
+    if len(value.encode("utf-8")) > 256:
+        raise ValueError("User-Agent must be at most 256 UTF-8 bytes")
+    return value
+
+
+def _anthropic_http_client(proxy=""):
+    # Some SDK releases add environment proxy mounts even with trust_env=False.
+    # Supplying a native transport bypasses that SDK default-construction branch.
+    import importlib
+    wire = importlib.import_module(next(
+        cls.__module__.split(".")[0] for cls in anthropic.DefaultAsyncHttpxClient.__mro__
+        if cls.__module__.startswith("httpx")
+    ))
+    return anthropic.DefaultAsyncHttpxClient(
+        transport=wire.AsyncHTTPTransport(trust_env=False), proxy=proxy or None, trust_env=False)
 
 
 def _usage(usage, *, chat=False, anthropic_api=False, **fields):
@@ -94,10 +124,10 @@ class AnthropicProvider(LLMProvider):
         self.options = options
         kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
         if options.get("proxy"):
-            kwargs["http_client"] = anthropic.DefaultAsyncHttpxClient(proxy=options["proxy"])
+            kwargs["http_client"] = _anthropic_http_client(options["proxy"])
         if options.get("http_client"):
             kwargs["http_client"] = options["http_client"]
-        kwargs["http_client"] = instrument(kwargs.get("http_client") or anthropic.DefaultAsyncHttpxClient())
+        kwargs["http_client"] = instrument(kwargs.get("http_client") or _anthropic_http_client())
         if base_url:
             kwargs["base_url"] = _base_url(base_url, anthropic_api=True)
         self._client = anthropic.AsyncAnthropic(**kwargs)
@@ -131,6 +161,8 @@ class AnthropicProvider(LLMProvider):
             ]
 
         thinking = self.options.get("thinking_type")
+        if effort := self.options.get("reasoning_effort"):
+            kwargs["output_config"] = {"effort": effort}
         if thinking:
             kwargs["thinking"] = {"type": thinking}
             if thinking == "enabled":
@@ -215,12 +247,10 @@ class OpenAIProvider(LLMProvider):
         self.options = options
         kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
         if options.get("proxy"):
-            import httpx
-
-            kwargs["http_client"] = httpx.AsyncClient(proxy=options["proxy"])
+            kwargs["http_client"] = openai.DefaultAsyncHttpxClient(proxy=options["proxy"], trust_env=False)
         if options.get("http_client"):
             kwargs["http_client"] = options["http_client"]
-        kwargs["http_client"] = instrument(kwargs.get("http_client") or openai.DefaultAsyncHttpxClient())
+        kwargs["http_client"] = instrument(kwargs.get("http_client") or openai.DefaultAsyncHttpxClient(trust_env=False))
         if base_url:
             kwargs["base_url"] = _base_url(base_url)
         self._client = openai.AsyncOpenAI(**kwargs)

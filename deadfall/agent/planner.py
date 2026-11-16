@@ -33,9 +33,23 @@ class ExplorationGraph:
     intents: list[dict[str, Any]] = field(default_factory=list)
     facts: list[dict[str, Any]] = field(default_factory=list)
     assets: list[dict[str, Any]] = field(default_factory=list)
+    hints: list[dict[str, Any]] = field(default_factory=list)
+    findings: list[dict[str, Any]] = field(default_factory=list)
+    edges: list[dict[str, Any]] = field(default_factory=list)
+    source_context: list[dict[str, Any]] = field(default_factory=list)
 
     def pending_intents(self) -> list[dict[str, Any]]:
-        return [i for i in self.intents if not i.get("inherited") and i.get("state", "open") in ("open", "pending")]
+        from datetime import datetime, timezone
+
+        now = datetime.now(timezone.utc)
+        return [
+            i for i in self.intents if not i.get("inherited") and (
+                i.get("state", "open") in ("open", "pending")
+                or i.get("state") == "running" and (
+                    i.get("lease_expires_at") is None or i["lease_expires_at"] <= now
+                )
+            )
+        ]
 
     def add_fact(self, fact: dict[str, Any]) -> None:
         self.facts.append(fact)
@@ -135,6 +149,14 @@ class PlannerAgent:
                         intent.update(claimed)
                     else:
                         intent["state"] = "running"
+                    if persistent:
+                        from deadfall.db.intent_leases import heartbeat
+                        from deadfall.agent.run_context import scope
+
+                        # Worker finalizers run after its inner scope exits too.
+                        with scope(intent_id=int(intent["id"]), lease_token=intent["lease_token"]):
+                            async with heartbeat(int(intent["id"]), intent["lease_token"]):
+                                return await worker.execute_intent(hydrate(intent), prompt)
                     return await worker.execute_intent(hydrate(intent), prompt)
                 finally:
                     if worker.budget_meter:
@@ -173,10 +195,10 @@ class PlannerAgent:
                     from deadfall.db.connection import pool
 
                     persisted = await pool().fetchrow(
-                        "SELECT state,blocked_reason FROM exploration_nodes WHERE id=$1", int(intent["id"])
+                        "SELECT state,blocked_reason,lease_token FROM exploration_nodes WHERE id=$1", int(intent["id"])
                     )
-                    if not persisted or persisted["state"] == "stopped":
-                        intent["state"] = "stopped"
+                    if not persisted or persisted["state"] in ("stopped", "paused") or persisted["lease_token"] != intent.get("lease_token"):
+                        intent["state"] = persisted["state"] if persisted else "deleted"
                         if persisted:
                             intent["blocked_reason"] = persisted["blocked_reason"]
                         continue

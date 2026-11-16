@@ -44,6 +44,9 @@ set -euo pipefail
 : "${ASTGREP_VERSION:=latest}"
 : "${KITERUNNER_VERSION:=latest}"
 : "${SQLMAP_VERSION:=latest}"   # git tag; "latest" => default branch
+: "${DALFOX_VERSION:=3.3.0}"
+: "${BBOT_VERSION:=3.1.0}"
+: "${PLAYWRIGHT_VERSION:=1.65.2}"
 
 # ---------------------------------------------------------------------------
 # Flags
@@ -109,6 +112,8 @@ attempt() {
 # macOS host path: Homebrew handles download + integrity + PATH.
 # =====================================================================
 install_macos() {
+  : "${BINDIR:=$HOME/.local/bin}"
+  mkdir -p "$BINDIR"
   command -v brew >/dev/null 2>&1 || {
     err "Homebrew not found. Install it from https://brew.sh then re-run."; exit 1; }
   log "macOS detected — using Homebrew (ProjectDiscovery tap for the PD suite)."
@@ -131,6 +136,10 @@ install_macos() {
   brew_install exiftool 0 exiftool
   brew_install ast-grep 0 ast-grep
   brew_install masscan 0 masscan
+  brew_install nmap 1 nmap
+  brew_install dalfox 1 dalfox
+  attempt bbot 1 install_bbot
+  attempt playwright 1 install_playwright
   attempt wafw00f 0 install_wafw00f   # pip (cross-platform; no brew formula)
   # kiterunner / protoscope: not reliably in brew; best-effort via tap/go.
   attempt kiterunner 0 brew_do kiterunner || true
@@ -272,16 +281,44 @@ install_wafw00f() {
   command -v wafw00f >/dev/null 2>&1
 }
 
+python_tool_env() {
+  : "${DEADFALL_TOOLS_ENV:=$BINDIR/../lib/deadfall-tools}"
+  if [ ! -x "$DEADFALL_TOOLS_ENV/bin/python" ]; then
+    python3 -m venv "$DEADFALL_TOOLS_ENV"
+  fi
+}
+
+install_bbot() {
+  python_tool_env
+  "$DEADFALL_TOOLS_ENV/bin/python" -m pip install --no-cache-dir "bbot==$BBOT_VERSION"
+  ln -sf "$DEADFALL_TOOLS_ENV/bin/bbot" "$BINDIR/bbot"
+}
+
+install_playwright() {
+  python_tool_env
+  "$DEADFALL_TOOLS_ENV/bin/python" -m pip install --no-cache-dir "playwright==$PLAYWRIGHT_VERSION"
+  ln -sf "$DEADFALL_TOOLS_ENV/bin/playwright" "$BINDIR/playwright"
+  if [ "$CONTAINER" = 1 ]; then
+    "$BINDIR/playwright" install --with-deps chromium
+  else
+    "$BINDIR/playwright" install chromium
+  fi
+}
+
 install_linux() {
   OSN=linux
   : "${BINDIR:=/usr/local/bin}"
   log "Linux/Debian detected — apt + GitHub releases (arch=$ARCH_GO) -> $BINDIR"
 
   # System packages: runtime libs + tools best served by the distro.
-  attempt apt-base 1 apt_install ca-certificates curl wget git unzip tar gzip perl python3
+  attempt apt-base 1 apt_install ca-certificates curl wget git unzip tar gzip perl python3 python3-venv libatomic1
   attempt exiftool  0 apt_install libimage-exiftool-perl
   attempt libpcap   0 apt_install libpcap0.8         # naabu runtime dep
   attempt masscan   0 apt_install masscan            # needs CAP_NET_RAW at runtime
+  attempt nmap      1 apt_install nmap
+  attempt dalfox    1 gh_install hahwul/dalfox dalfox "$DALFOX_VERSION"
+  attempt bbot      1 install_bbot
+  attempt playwright 1 install_playwright
 
   # ProjectDiscovery suite (uniform release layout + checksums.txt).
   attempt nuclei    0 gh_install projectdiscovery/nuclei    nuclei    "$NUCLEI_VERSION"

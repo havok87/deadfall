@@ -3,6 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
+import tempfile
+import weakref
+from urllib.parse import urlsplit
 import re
 from pathlib import Path
 
@@ -14,6 +18,7 @@ log = logging.getLogger("deadfall.traffic.store")
 
 _BLOB_THRESHOLD = 256 * 1024
 _BLOB_PREFIX = "blob:"
+_LOOP_LOCKS = weakref.WeakKeyDictionary()
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS exchanges (
@@ -34,8 +39,13 @@ CREATE TABLE IF NOT EXISTS exchanges (
 );
 CREATE INDEX IF NOT EXISTS idx_exch_host ON exchanges(host);
 CREATE INDEX IF NOT EXISTS idx_exch_time ON exchanges(captured_at DESC);
+CREATE TABLE IF NOT EXISTS import_receipts (
+    operation_id INTEGER NOT NULL,
+    exchange_id TEXT NOT NULL,
+    PRIMARY KEY(operation_id,exchange_id)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS exchanges_fts USING fts5(
-    id, url, req_body, resp_body
+    id UNINDEXED, content, tokenize='trigram'
 );
 """
 
@@ -46,13 +56,21 @@ class TrafficStore:
         self._blob_dir = self._data_dir / "traffic_blobs"
         self._db_path = self._data_dir / "traffic.db"
         self._db: aiosqlite.Connection | None = None
-        self._write_lock = asyncio.Lock()
+
+    @property
+    def _write_lock(self):
+        locks = _LOOP_LOCKS.setdefault(asyncio.get_running_loop(), {})
+        return locks.setdefault(str(self._db_path.resolve()), asyncio.Lock())
 
     async def open(self) -> None:
         self._data_dir.mkdir(parents=True, exist_ok=True)
         self._blob_dir.mkdir(parents=True, exist_ok=True)
         self._db = await aiosqlite.connect(str(self._db_path))
+        await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         await self._db.execute("PRAGMA journal_mode=WAL")
+        await self._db.create_function(
+            "traffic_port", 1, lambda url: urlsplit(url).port or (443 if urlsplit(url).scheme == "https" else 80)
+        )
         await self._db.executescript(_SCHEMA)
         async with self._db.execute("PRAGMA table_info(exchanges)") as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
@@ -60,17 +78,22 @@ class TrafficStore:
             await self._db.execute("ALTER TABLE exchanges ADD COLUMN task_id INTEGER")
         async with self._db.execute("PRAGMA user_version") as cursor:
             version = (await cursor.fetchone())[0]
-        if version < 2:
+        if version < 3:
             await self._db.execute("BEGIN IMMEDIATE")
             try:
                 await self._db.execute("DROP TABLE IF EXISTS exchanges_fts")
-                await self._db.execute("CREATE VIRTUAL TABLE exchanges_fts USING fts5(id,url,req_body,resp_body)")
                 await self._db.execute(
-                    "INSERT INTO exchanges_fts(id,url,req_body,resp_body) "
-                    "SELECT id,url,CASE WHEN req_body_ref LIKE 'blob:%' THEN '' ELSE req_body_ref END,"
-                    "CASE WHEN resp_body_ref LIKE 'blob:%' THEN '' ELSE resp_body_ref END FROM exchanges"
+                    "CREATE VIRTUAL TABLE exchanges_fts USING fts5(id UNINDEXED,content,tokenize='trigram')"
                 )
-                await self._db.execute("PRAGMA user_version=2")
+                async with self._db.execute(
+                    "SELECT id,req_head,resp_head,req_body_ref,resp_body_ref,content_type FROM exchanges"
+                ) as cur:
+                    rows = await cur.fetchall()
+                for ident, reqhead, resphead, reqref, respref, ct in rows:
+                    req = self._resolve_ref(reqref).encode()
+                    resp = self._resolve_ref(respref).encode()
+                    await self._index(ident, reqhead, resphead, req, resp, ct)
+                await self._db.execute("PRAGMA user_version=3")
             except BaseException:
                 await self._db.rollback()
                 raise
@@ -94,7 +117,16 @@ class TrafficStore:
         digest = hashlib.sha256(raw).hexdigest()
         blob_path = self._blob_dir / digest
         if not blob_path.exists():
-            blob_path.write_bytes(raw)
+            # Readers must never observe a partially written content-addressed blob.
+            fd, temporary = tempfile.mkstemp(prefix=".blob-", dir=self._blob_dir)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(raw)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(temporary, blob_path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
         return f"{_BLOB_PREFIX}{digest}"
 
     def _resolve_ref(self, ref: str) -> str:
@@ -110,13 +142,13 @@ class TrafficStore:
 
     async def record(self, entry: TrafficEntry) -> str:
         assert self._db is not None
-        req_ref = self._store_body(entry.req_body)
-        resp_ref = self._store_body(entry.resp_body)
         ts = entry.captured_at.timestamp()
 
         async with self._write_lock:
             await self._db.execute("BEGIN IMMEDIATE")
             try:
+                req_ref = self._store_body(entry.req_body)
+                resp_ref = self._store_body(entry.resp_body)
                 await self._db.execute(
                     "INSERT INTO exchanges "
                     "(id, host, url, method, status, content_type, req_head, resp_head, "
@@ -140,11 +172,8 @@ class TrafficStore:
                     ),
                 )
 
-                req_text = req_ref if not req_ref.startswith(_BLOB_PREFIX) else ""
-                resp_text = resp_ref if not resp_ref.startswith(_BLOB_PREFIX) else ""
-                await self._db.execute(
-                    "INSERT INTO exchanges_fts (id, url, req_body, resp_body) VALUES (?, ?, ?, ?)",
-                    (entry.id, entry.url, req_text, resp_text),
+                await self._index(
+                    entry.id, entry.req_header, entry.resp_header, entry.req_body, entry.resp_body, entry.content_type
                 )
 
                 await self._db.commit()
@@ -153,79 +182,44 @@ class TrafficStore:
                 raise
         return entry.id
 
-    async def search(
-        self,
-        *,
-        host: str = "",
-        method: str = "",
-        status: int | None = None,
-        path: str = "",
-        body_text: str = "",
-        task_id: int | None = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[dict]:
-        assert self._db is not None
-
-        if body_text:
-            fts_ids = set()
-            async with self._db.execute(
-                "SELECT id FROM exchanges_fts WHERE exchanges_fts MATCH ?",
-                (body_text,),
-            ) as cur:
-                async for row in cur:
-                    fts_ids.add(row[0])
-            if not fts_ids:
-                return []
-
-        conditions: list[str] = []
-        params: list = []
-        if host:
-            conditions.append("host LIKE ?")
-            params.append(f"%{host}%")
-        if method:
-            conditions.append("method = ?")
-            params.append(method.upper())
-        if status is not None:
-            conditions.append("status = ?")
-            params.append(status)
-        if path:
-            conditions.append("url LIKE ?")
-            params.append(f"%{path}%")
-        if task_id is not None:
-            conditions.append("task_id = ?")
-            params.append(task_id)
-        if body_text:
-            placeholders = ",".join("?" for _ in fts_ids)
-            conditions.append(f"id IN ({placeholders})")
-            params.extend(fts_ids)
-
-        where = ("WHERE " + " AND ".join(conditions)) if conditions else ""
-        sql = (
-            f"SELECT id, host, url, method, status, content_type, "
-            f"req_len, resp_len, captured_at, task_id "
-            f"FROM exchanges {where} ORDER BY captured_at DESC LIMIT ? OFFSET ?"
-        )
-        params.extend([limit, offset])
-
-        results = []
-        async with self._db.execute(sql, params) as cur:
-            async for row in cur:
-                results.append(
-                    {
-                        "id": row[0],
-                        "host": row[1],
-                        "url": row[2],
-                        "method": row[3],
-                        "status": row[4],
-                        "content_type": row[5],
-                        "req_len": row[6],
-                        "resp_len": row[7],
-                        "captured_at": row[8],
-                        "task_id": row[9],
-                    }
+    async def _index(self, ident, reqhead, resphead, req, resp, content_type):
+        def readable(raw, ct):
+            binary = (
+                ct.lower().startswith(
+                    (
+                        "image/",
+                        "audio/",
+                        "video/",
+                        "font/",
+                        "application/octet-stream",
+                        "application/zip",
+                        "application/pdf",
+                        "application/gzip",
+                        "application/x-",
+                    )
                 )
-        return results
+                or b"\x00" in raw[:512]
+            )
+            return "" if binary else raw[: 4 * 1024 * 1024].decode("utf-8", "replace")
+
+        text = "\n".join((reqhead, readable(req, ""), resphead, readable(resp, content_type)))
+        await self._db.execute("INSERT INTO exchanges_fts(id,content) VALUES(?,?)", (ident, text))
+
+    async def search(self, *, host="", method="", status=None, path="", body_text="", task_id=None, limit=50, offset=0):
+        if body_text.strip() and len(body_text.strip()) < 3:
+            raise ValueError("body search keyword needs at least 3 characters")
+        result = await self.query(
+            host=host,
+            method=method,
+            status=status,
+            path=path,
+            body=body_text,
+            task_id=task_id,
+            size=limit,
+            page=1,
+            offset=offset,
+        )
+        return result["exchanges"]
 
     async def get(self, entry_id: str) -> dict | None:
         assert self._db is not None
@@ -275,29 +269,22 @@ class TrafficStore:
                 results.append({"host": row[0], "count": row[1]})
         return results
 
-    async def delete_host(self, host: str) -> int:
-        assert self._db is not None
-        async with self._db.execute(
-            "SELECT COUNT(*) FROM exchanges WHERE host = ?",
-            (host,),
-        ) as cur:
-            row = await cur.fetchone()
-            count = row[0] if row else 0
-        if not count:
-            return 0
-        await self._db.execute("DELETE FROM exchanges WHERE host = ?", (host,))
-        await self._db.execute("DELETE FROM exchanges_fts")
-        await self._db.execute(
-            "INSERT INTO exchanges_fts(id, url, req_body, resp_body) "
-            "SELECT id, url, "
-            "CASE WHEN req_body_ref NOT LIKE 'blob:%' THEN req_body_ref ELSE '' END, "
-            "CASE WHEN resp_body_ref NOT LIKE 'blob:%' THEN resp_body_ref ELSE '' END "
-            "FROM exchanges"
-        )
-        await self._db.commit()
-        return count
+    async def delete_host(self, host):
+        deleted, _ = await self.delete_matching(hosts=[host])
+        return deleted
 
     async def gc_blobs(self) -> int:
+        async with self._write_lock:
+            await self._db.execute("BEGIN IMMEDIATE")
+            try:
+                removed = await self._gc_blobs()
+                await self._db.commit()
+                return removed
+            except BaseException:
+                await self._db.rollback()
+                raise
+
+    async def _gc_blobs(self) -> int:
         assert self._db is not None
         referenced: set[str] = set()
         for col in ("req_body_ref", "resp_body_ref"):
@@ -330,13 +317,15 @@ class TrafficStore:
         order="desc",
         page=1,
         size=50,
+        offset=None,
+        exact_host=False,
+        port=None,
     ):
         assert self._db is not None
         conditions, args = [], []
         for column, value, op in [
-            ("host", host, "LIKE"),
+            ("host", host, "=" if exact_host else "LIKE"),
             ("method", method.upper(), "="),
-            ("status", status, "="),
             ("url", path, "LIKE"),
             ("task_id", task_id, "="),
             ("resp_len", resp_min, ">="),
@@ -345,11 +334,29 @@ class TrafficStore:
             if value is not None and value != "":
                 conditions.append(f"{column} {op} ?")
                 args.append("%" + str(value) + "%" if op == "LIKE" else value)
-        if q or body:
-            # Quoted FTS terms keep user text from becoming FTS syntax/operators.
-            term = '"' + (body or q).replace('"', '""') + '"'
+        if status is not None and str(status).strip():
+            st = str(status).strip().lower()
+            if re.fullmatch("[1-5]xx", st):
+                conditions.append("status >= ? AND status < ?")
+                args.extend([int(st[0]) * 100, (int(st[0]) + 1) * 100])
+            elif st.isdigit():
+                conditions.append("status = ?")
+                args.append(int(st))
+        if port is not None:
+            conditions.append("traffic_port(url)=?")
+            args.append(port)
+        q, body = q.strip(), body.strip()
+        if q:
+            meta = "host LIKE ? OR url LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
+            vals = ["%" + q + "%"] * 5
+            if len(q) >= 3:
+                meta += " OR id IN (SELECT id FROM exchanges_fts WHERE exchanges_fts MATCH ?)"
+                vals.append('"' + q.replace('"', '""') + '"')
+            conditions.append("(" + meta + ")")
+            args.extend(vals)
+        if len(body) >= 3:
             conditions.append("id IN (SELECT id FROM exchanges_fts WHERE exchanges_fts MATCH ?)")
-            args.append(term)
+            args.append('"' + body.replace('"', '""') + '"')
         where = " AND ".join(conditions) or "1=1"
         sorts = {
             "ts": "captured_at",
@@ -369,8 +376,8 @@ class TrafficStore:
         async with self._db.execute(f"SELECT count(*) FROM exchanges WHERE {where}", args) as cursor:
             total = (await cursor.fetchone())[0]
         async with self._db.execute(
-            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at,task_id FROM exchanges WHERE {where} ORDER BY {column} {direction},id LIMIT ? OFFSET ?",
-            [*args, size, (page - 1) * size],
+            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at,task_id FROM exchanges WHERE {where} ORDER BY {column} {direction},id DESC LIMIT ? OFFSET ?",
+            [*args, size, max(0, offset if offset is not None else (page - 1) * size)],
         ) as cursor:
             columns = [d[0] for d in cursor.description]
             rows = [dict(zip(columns, row)) for row in await cursor.fetchall()]
@@ -380,9 +387,11 @@ class TrafficStore:
             row["ts"] = datetime.fromtimestamp(row["captured_at"], timezone.utc).isoformat()
         return {"count": count, "total": total, "page": page, "size": size, "exchanges": rows}
 
-    async def delete_matching(self, *, host=None, hosts=None, all_entries=False):
+    async def delete_matching(self, *, host=None, hosts=None, all_entries=False, task_id=None):
         assert self._db is not None
-        if all_entries:
+        if task_id is not None:
+            where, args = "task_id=?", [task_id]
+        elif all_entries:
             where, args = "1=1", []
         elif hosts:
             where, args = "host IN (" + ",".join("?" for _ in hosts) + ")", hosts
@@ -403,11 +412,33 @@ class TrafficStore:
             except BaseException:
                 await self._db.rollback()
                 raise
-            async with self._db.execute("SELECT req_body_ref,resp_body_ref FROM exchanges") as cursor:
-                live = {value[5:] for row in await cursor.fetchall() for value in row if value.startswith("blob:")}
-            reclaimed = 0
-            for path in self._blob_dir.iterdir():
-                if path.name not in live and path.is_file():
-                    reclaimed += path.stat().st_size
-                    path.unlink()
+            # Deletion is durable before collecting blobs. Reserve the writer
+            # while scanning so a separate recorder cannot publish an as-yet
+            # unreferenced blob between this scan and unlink.
+            await self._db.execute("BEGIN IMMEDIATE")
+            try:
+                reclaimed = await self._gc_blobs_bytes()
+                await self._db.commit()
+            except BaseException:
+                await self._db.rollback()
+                raise
+            before = sum(p.stat().st_size for p in self._data_dir.glob("traffic.db*") if p.is_file())
+            await self._db.execute("INSERT INTO exchanges_fts(exchanges_fts) VALUES('optimize')")
+            await self._db.commit()
+            if all_entries:
+                await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+                await self._db.execute("VACUUM")
+            else:
+                async with self._db.execute("PRAGMA incremental_vacuum(8192)") as cursor:
+                    await cursor.fetchall()
+            async with self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)") as cursor:
+                await cursor.fetchall()
+            after = sum(p.stat().st_size for p in self._data_dir.glob("traffic.db*") if p.is_file())
+            reclaimed += max(0, before - after)
         return count, reclaimed
+
+    async def _gc_blobs_bytes(self):
+        before = sum(p.stat().st_size for p in self._blob_dir.iterdir() if p.is_file())
+        await self._gc_blobs()
+        after = sum(p.stat().st_size for p in self._blob_dir.iterdir() if p.is_file())
+        return max(0, before - after)

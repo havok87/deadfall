@@ -24,6 +24,8 @@ dependencies = [
     "mcp>=1.26,<2",
     "zstandard>=0.23",
     "pyyaml>=6",
+    "publicsuffix2>=2.20191221",
+    "idna>=3",
 ]
 
 [dependency-groups]

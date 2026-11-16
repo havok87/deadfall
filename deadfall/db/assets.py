@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 
 from deadfall.db.connection import pool
 
@@ -35,49 +34,21 @@ async def list_assets(
     return [dict(r) for r in rows]
 
 
-async def create_asset(
-    *,
-    type: str,
-    company_id: int | None = None,
-    domain: str | None = None,
-    ip: str | None = None,
-    url: str | None = None,
-    extra: dict | None = None,
-) -> dict | None:
-    row = await pool().fetchrow(
-        """INSERT INTO assets (type, company_id, domain, ip, url, extra)
-           VALUES ($1, $2, $3, $4, $5, $6)
-           RETURNING *""",
-        type,
-        company_id,
-        domain,
-        ip,
-        url,
-        json.dumps(extra or {}),
-    )
-    return dict(row) if row else None
+async def create_asset(*, type, company_id=None, domain=None, ip=None, url=None, extra=None):
+    from deadfall.db.asset_service import upsert_asset
+
+    data = {
+        k: v
+        for k, v in dict(type=type, company_id=company_id, domain=domain, ip=ip, url=url, extra=extra).items()
+        if v is not None
+    }
+    return await upsert_asset(data)
 
 
 async def update_asset(asset_id: int, **fields: object) -> dict | None:
-    allowed = ("type", "domain", "ip", "url", "extra")
-    sets = []
-    args: list[object] = []
-    idx = 1
-    for col in allowed:
-        if col in fields:
-            val = fields[col]
-            if col == "extra" and val is not None:
-                val = json.dumps(val)
-            sets.append(f"{col} = ${idx}")
-            args.append(val)
-            idx += 1
-    if not sets:
-        return await get_asset(asset_id)
-    sets.append("updated_at = now()")
-    args.append(asset_id)
-    sql = f"UPDATE assets SET {', '.join(sets)} WHERE id = ${idx} RETURNING *"
-    row = await pool().fetchrow(sql, *args)
-    return dict(row) if row else None
+    from deadfall.db.asset_service import update_asset as persist
+
+    return await persist(asset_id, fields)
 
 
 async def delete_asset(asset_id: int) -> bool:
@@ -85,57 +56,24 @@ async def delete_asset(asset_id: int) -> bool:
     return result == "DELETE 1"
 
 
-async def upsert_ip(ip: str, bound_domains: list[str] | None = None) -> dict:
-    row = await pool().fetchrow(
-        """INSERT INTO assets (type, ip, bound_domains)
-           VALUES ('ip', $1, $2)
-           ON CONFLICT (ip) WHERE type = 'ip'
-           DO UPDATE SET bound_domains = array_cat(assets.bound_domains, $2),
-                         updated_at = now()
-           RETURNING *""",
-        ip,
-        bound_domains or [],
+async def upsert_ip(ip, bound_domains=None):
+    from deadfall.db.asset_service import upsert_asset
+
+    return await upsert_asset(dict(type="ip", ip=ip, bound_domains=bound_domains or []))
+
+
+async def upsert_subdomain(domain, record_type, record_value):
+    from deadfall.db.asset_service import upsert_asset
+
+    return await upsert_asset(dict(type="subdomain", domain=domain, record_type=record_type, record_value=record_value))
+
+
+async def upsert_http_service(url, *, status_code=None, content_length=None, page_title=""):
+    from deadfall.db.asset_service import upsert_asset
+
+    return await upsert_asset(
+        dict(type="service", url=url, status_code=status_code, content_length=content_length, page_title=page_title)
     )
-    return dict(row) if row else {}
-
-
-async def upsert_subdomain(domain: str, record_type: str, record_value: list[str]) -> dict:
-    row = await pool().fetchrow(
-        """INSERT INTO assets (type, domain, record_type, record_value)
-           VALUES ('subdomain', $1, $2, $3)
-           ON CONFLICT (domain, COALESCE(record_type, '')) WHERE type = 'subdomain'
-           DO UPDATE SET record_value = $3,
-                         updated_at = now()
-           RETURNING *""",
-        domain,
-        record_type,
-        record_value,
-    )
-    return dict(row) if row else {}
-
-
-async def upsert_http_service(
-    url: str,
-    *,
-    status_code: int | None = None,
-    content_length: int | None = None,
-    page_title: str = "",
-) -> dict:
-    row = await pool().fetchrow(
-        """INSERT INTO assets (type, service_type, url, status_code, content_length, page_title)
-           VALUES ('service', 'http', $1, $2, $3, $4)
-           ON CONFLICT (url) WHERE type = 'service' AND service_type = 'http'
-           DO UPDATE SET status_code = COALESCE($2, assets.status_code),
-                         content_length = COALESCE($3, assets.content_length),
-                         page_title = COALESCE(NULLIF($4, ''), assets.page_title),
-                         updated_at = now()
-           RETURNING *""",
-        url,
-        status_code,
-        content_length,
-        page_title,
-    )
-    return dict(row) if row else {}
 
 
 async def search_assets(pattern: str, *, company_id: int | None = None, limit: int = 50, offset: int = 0) -> list[dict]:

@@ -33,7 +33,7 @@ async def list_traffic(
     request: Request,
     host: str = "",
     method: str = "",
-    status: int | None = None,
+    status: str | None = None,
     path: str = "",
     q: str = "",
     body: str = "",
@@ -58,7 +58,12 @@ async def list_traffic(
         page=page + 1,
         size=size,
     )
-    return {"enabled": bool(request.app.state.proxy_addr), "proxy": request.app.state.proxy_addr, **result, "page": page}
+    return {
+        "enabled": bool(request.app.state.proxy_addr),
+        "proxy": request.app.state.proxy_addr,
+        **result,
+        "page": page,
+    }
 
 
 @router.get("/hosts")
@@ -112,7 +117,9 @@ async def blob(hash: str):
 
 
 @router.post("/ingest")
-async def ingest(body: dict):
+async def ingest(body: dict, request: Request = None):
+    if request is not None and len(await request.body()) > 32 * 1024 * 1024:
+        raise HTTPException(413, "traffic ingest body is too large")
     task_id = body.get("task_id")
     if task_id is not None:
         try:
@@ -120,11 +127,12 @@ async def ingest(body: dict):
         except (ValueError, TypeError):
             raise HTTPException(400, "invalid task_id")
         from deadfall.db.connection import pool
+
         if not await pool().fetchval("SELECT id FROM tasks WHERE id=$1 AND deleted_at IS NULL", task_id):
             raise HTTPException(404, "task not found")
     exchanges = body.get("exchanges", [])
-    if not isinstance(exchanges, list) or len(exchanges) > 200:
-        raise HTTPException(400, "at most 200 exchanges per batch")
+    if not isinstance(exchanges, list) or len(exchanges) > 50:
+        raise HTTPException(400, "at most 50 exchanges per batch")
     ingested = failed = 0
     for item in exchanges:
         try:
@@ -145,6 +153,13 @@ async def ingest(body: dict):
             req_headers = {k.lower(): v for k, v in item.get("requestHeaders", {}).items()}
             resp_headers = {k.lower(): v for k, v in item.get("responseHeaders", {}).items()}
             method = item["method"].strip().upper()
+            if not method:
+                raise ValueError("method required")
+
+            def bounded(value):
+                raw = value.encode()
+                return raw[: 256 * 1024] + b"\n... [truncated by ingest]" if len(raw) > 256 * 1024 else raw
+
             status = int(item.get("status") or 200)
             entry = TrafficEntry(
                 id=uuid.uuid4().hex,
@@ -156,11 +171,12 @@ async def ingest(body: dict):
                 req_header=f"{method} {parsed.path or '/'}{'?' + parsed.query if parsed.query else ''} HTTP/1.1\n"
                 + "\n".join(f"{k}: {v}" for k, v in req_headers.items()),
                 resp_header=f"HTTP/1.1 {status}\n" + "\n".join(f"{k}: {v}" for k, v in resp_headers.items()),
-                req_body=item.get("requestBody", "").encode()[:256 * 1024],
-                resp_body=item.get("responseBody", "").encode()[:256 * 1024],
+                req_body=bounded(item.get("requestBody", "")),
+                resp_body=bounded(item.get("responseBody", "")),
                 task_id=task_id,
             )
-            await _get_store().record(entry)
+            from deadfall.traffic.lifecycle import record
+            await record(_get_store(), entry)
             ingested += 1
         except (ValueError, KeyError, TypeError):
             failed += 1

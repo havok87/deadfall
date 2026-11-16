@@ -195,6 +195,9 @@ async def fold(eid, provider, *, major=False):
                 await conn.execute(
                     "UPDATE exploration_nodes SET state='superseded' WHERE id=ANY($1::bigint[])", list(prior)
                 )
+                await conn.execute(
+                    "DELETE FROM exploration_edges WHERE src_id=ANY($1::bigint[]) AND rel='covers'", list(prior)
+                )
 
 
 async def expand_digest(eid, ident):
@@ -223,12 +226,14 @@ async def planning_view(graph):
     by_id = {n["id"]: n for n in nodes}
     valid, covered = [], set()
     for row in rows:
-        members = sorted(ident for values in payload(dict(row)).get("member_ids", {}).values() for ident in values)
+        members = sorted({edge["dst_id"] for edge in edges if edge["src_id"] == row["id"] and edge["rel"] == "covers"})
         signature = hashlib.sha256(
             json.dumps([(i, by_id[i]["content_version"]) for i in members if i in by_id]).encode()
         ).hexdigest()
         if not set(members) <= cold or signature != payload(dict(row)).get("signature"):
-            await pool().execute("UPDATE exploration_nodes SET state='superseded' WHERE id=$1", row["id"])
+            async with pool().acquire() as conn, conn.transaction():
+                await conn.execute("UPDATE exploration_nodes SET state='superseded' WHERE id=$1", row["id"])
+                await conn.execute("DELETE FROM exploration_edges WHERE src_id=$1 AND rel='covers'", row["id"])
             continue
         valid.append(row)
         covered.update(members)
@@ -240,13 +245,16 @@ async def planning_view(graph):
     if task and task["coverage_enabled"]:
         ctx = current.get()
         coverage["coverage_ledger"] = planner_view(await load_coverage(task["id"]), wrapup=bool(ctx and ctx.budget_wrapup))
-    return {
+    view = {
         **vars(graph),
         **coverage,
         "facts": [n for n in graph.facts if n.get("id") not in covered],
         "intents": [n for n in graph.intents if n.get("id") not in covered],
         "digests": [hydrate(dict(r)) for r in valid],
     }
+    from deadfall.agent.planner_context import bounded
+
+    return bounded(view)
 
 
 async def shutdown():

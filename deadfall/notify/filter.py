@@ -44,6 +44,24 @@ _legacy_matches_filter = matches_filter
 
 
 def matches_filter(event, filter_config):
+    if not isinstance(filter_config, dict):
+        filter_config = {}
+    wrong = any(key in filter_config and not isinstance(filter_config[key], str) for key in ("min_severity",))
+    wrong = wrong or any(
+        key in filter_config
+        and (not isinstance(filter_config[key], list) or any(not isinstance(v, str) for v in filter_config[key]))
+        for key in ("severities", "vulnclasses", "exclude_statuses", "vulnclass_include", "vulnclass_exclude")
+    )
+    wrong = wrong or any(
+        key in filter_config
+        and (not isinstance(filter_config[key], list) or any(type(v) is not int for v in filter_config[key]))
+        for key in ("task_ids", "asset_ids")
+    )
+    wrong = wrong or ("on_status_change" in filter_config and type(filter_config["on_status_change"]) is not bool)
+    if wrong:
+        filter_config = {}
+    if event.get("kind") == "finding_status_changed" and not filter_config.get("on_status_change"):
+        return False
     if not _legacy_matches_filter(event, filter_config):
         return False
     for key in ("task_ids", "asset_ids"):
@@ -55,8 +73,8 @@ def matches_filter(event, filter_config):
             return False
     value = str(event.get("vulnclass", "")).lower()
     include = filter_config.get("vulnclass_include", [])
-    if include and not any(str(v).lower() in value for v in include):
+    if include and not any(str(v).strip().lower() in value for v in include if str(v).strip()):
         return False
-    if any(str(v).lower() in value for v in filter_config.get("vulnclass_exclude", [])):
+    if any(str(v).strip().lower() in value for v in filter_config.get("vulnclass_exclude", []) if str(v).strip()):
         return False
     return True

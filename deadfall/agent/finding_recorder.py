@@ -100,6 +100,8 @@ async def record_finding(
     severity: str = "info",
     asset_ids: list[int] | None = None,
     summary: str = "",
+    counterevidence: str = "",
+    confidence_rationale: str = "",
     node_id: int | None = None,
     intent_id: int | None = None,
     worker: str = "",
@@ -108,12 +110,14 @@ async def record_finding(
 ) -> int | None:
     """Commit the finding, graph node, anchors and delivery event together."""
     from deadfall.evidence.collector import EVIDENCE_LOCK_KEY, prepare_traffic_evidence, persist_prepared_evidence
+    from deadfall.db.lifecycle import lock_task
 
     async with pool().acquire() as db, db.transaction():
         await db.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
-        task = await db.fetchrow("SELECT * FROM tasks WHERE id=$1 FOR UPDATE", task_id)
-        if task is None or task["deleted_at"]:
-            raise ValueError(f"task {task_id} not found")
+        task = await lock_task(db, task_id)
+        from deadfall.db.intent_leases import assert_owner
+
+        await assert_owner(db)
         refs = list(traffic_refs or [])
         if evidence_hint_id is not None:
             if int(evidence_hint_id) <= 0:
@@ -146,6 +150,8 @@ async def record_finding(
             "name": name,
             "severity": severity,
             "summary": summary,
+            "counterevidence": counterevidence,
+            "confidence_rationale": confidence_rationale,
             "evidence": evidence,
             "asset_ids": asset_ids or [],
         }
@@ -179,8 +185,8 @@ async def record_finding(
                 asset_id,
             )
         finding = await db.fetchrow(
-            "INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb) RETURNING *",
+            "INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11) RETURNING *",
             task_id,
             node_id,
             vulnclass,
@@ -190,6 +196,8 @@ async def record_finding(
             evidence,
             worker,
             json.dumps(asset_ids or []),
+            counterevidence,
+            confidence_rationale,
         )
         await persist_prepared_evidence(db, finding["id"], prepared)
         snapshot = {

@@ -4,12 +4,10 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 
 from deadfall.db.connection import pool
-from deadfall.db.records import insert
+from deadfall.db.lifecycle import LifecycleConflict, evidence_version, lock_finding
 from deadfall.evidence.store import EvidenceStore
-from deadfall.evidence.identity import normalize_snapshot, snapshot_id
 from deadfall.server.auth import require_auth
 from deadfall.server.routes_explorations import finding
-from deadfall.server.routes_traffic import _get_store
 
 async def finding_access(request: Request, ident: int, context_task: str = ""):
     row = await finding(ident)
@@ -67,17 +65,19 @@ def binding_dto(row):
     }
 
 
-async def locked(conn, ident, version=None):
-    row = await conn.fetchrow("SELECT * FROM findings WHERE id=$1 FOR UPDATE", ident)
-    if not row:
-        raise HTTPException(404, "finding not found")
-    if version is not None and int(version) != row["evidence_version"]:
-        raise HTTPException(409, "evidence version changed; reload before editing")
-    return row
+async def locked(conn, ident, version=None, *, required=False):
+    try:
+        if required or version is not None:
+            version = evidence_version(version)
+        return await lock_finding(conn, ident, version=version)
+    except LifecycleConflict as exc:
+        raise HTTPException(404 if str(exc) == "finding not found" else 409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
-async def binding(ident, bid):
-    row = await pool().fetchrow(
+async def binding(ident, bid, conn=None):
+    row = await (conn or pool()).fetchrow(
         "SELECT b.*,s.source_traffic_id,s.captured_at,s.url,s.method,s.status,s.content_type,s.req_head,s.resp_head,s.req_hash,s.resp_hash,s.req_len,s.resp_len FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.id=$1 AND b.finding_id=$2",
         bid,
         ident,
@@ -106,85 +106,19 @@ async def traffic(ident: int):
 
 @router.post("/{ident}/traffic")
 async def attach(ident: int, body: dict, request: Request):
+    from deadfall.evidence.collector import EVIDENCE_LOCK_KEY, prepare_traffic_evidence, persist_prepared_evidence
+
     refs = body.get("traffic_refs", [])
-    if not refs:
+    if not isinstance(refs, list) or not refs or len(refs) > 100:
         raise HTTPException(400, "no traffic selected")
-    snapshots = []
-    store = _get_store()
-    evidence = EvidenceStore(request.app.state.data_dir)
-    for ref in refs:
-        traffic_id = str(ref.get("traffic_id") or ref.get("id") or "")
-        role = ref.get("role") or "supporting"
-        if role not in ROLES:
-            raise HTTPException(400, "invalid traffic role")
-        row = await store.get(traffic_id)
-        if not row:
-            raise HTTPException(400, f"traffic record {traffic_id} not found")
-        req = await store.body(traffic_id, "req")
-        resp = await store.body(traffic_id, "resp")
-        if req is None or resp is None:
-            raise HTTPException(409, "traffic body is no longer available")
-        snapshots.append(
-            (
-                ref,
-                role,
-                {
-                    "source_traffic_id": traffic_id,
-                    "captured_at": int(row["captured_at"]),
-                    "url": row["url"],
-                    "method": row["method"],
-                    "status": row["status"],
-                    "content_type": row["content_type"],
-                    "req_head": row["req_head"],
-                    "resp_head": row["resp_head"],
-                    "req_hash": await evidence.store_blob(req),
-                    "resp_hash": await evidence.store_blob(resp),
-                    "req_len": len(req),
-                    "resp_len": len(resp),
-                },
-            )
-        )
-        snapshot = normalize_snapshot(snapshots[-1][2])
-        snapshot["id"] = snapshot_id(snapshot)
-        snapshots[-1] = (ref, role, snapshot)
     async with pool().acquire() as conn, conn.transaction():
+        await conn.execute("SELECT pg_advisory_xact_lock($1)", EVIDENCE_LOCK_KEY)
         await locked(conn, ident, body.get("version"))
-        position = await conn.fetchval(
-            "SELECT coalesce(max(position),-1)+1 FROM finding_traffic_bindings WHERE finding_id=$1", ident
-        )
-        changed = False
-        for ref, role, snapshot in snapshots:
-            if await conn.fetchval(
-                "SELECT b.id FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snapshot_id WHERE b.finding_id=$1 AND s.source_traffic_id=$2",
-                ident,
-                snapshot["source_traffic_id"],
-            ):
-                continue
-            await conn.execute(
-                "INSERT INTO traffic_evidence_snapshots "
-                "(id,source_traffic_id,captured_at,url,method,status,content_type,req_head,resp_head,"
-                "req_hash,resp_hash,req_len,resp_len) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) "
-                "ON CONFLICT(id) DO UPDATE SET unreferenced_at=NULL",
-                *(snapshot[key] for key in (
-                    "id", "source_traffic_id", "captured_at", "url", "method", "status", "content_type",
-                    "req_head", "resp_head", "req_hash", "resp_hash", "req_len", "resp_len",
-                )),
-            )
-            await insert(
-                "finding_traffic_bindings",
-                {
-                    "finding_id": ident,
-                    "snapshot_id": snapshot["id"],
-                    "role": role,
-                    "note": ref.get("note", ""),
-                    "position": position,
-                },
-                connection=conn,
-            )
-            position += 1
-            changed = True
-        if changed:
-            await conn.execute("UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1", ident)
+        try:
+            prepared = await prepare_traffic_evidence(refs)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        await persist_prepared_evidence(conn, ident, prepared)
     return await traffic(ident)
 
 
@@ -192,9 +126,12 @@ async def attach(ident: int, body: dict, request: Request):
 async def reorder(ident: int, body: dict):
     if "version" not in body or "binding_ids" not in body:
         raise HTTPException(400, "version and binding_ids required")
-    ids = [int(i) for i in body.get("binding_ids", [])]
+    try:
+        ids = [evidence_version(i) for i in body.get("binding_ids", [])]
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "invalid binding_ids") from exc
     async with pool().acquire() as conn, conn.transaction():
-        await locked(conn, ident, body.get("version"))
+        await locked(conn, ident, body.get("version"), required=True)
         current = await conn.fetch("SELECT id FROM finding_traffic_bindings WHERE finding_id=$1", ident)
         if len(ids) != len(set(ids)) or set(ids) != {r["id"] for r in current}:
             raise HTTPException(400, "binding_ids must contain every binding exactly once")
@@ -209,8 +146,8 @@ async def edit(ident: int, bid: int, body: dict):
     if "version" not in body:
         raise HTTPException(400, "version required")
     async with pool().acquire() as conn, conn.transaction():
-        await locked(conn, ident, body.get("version"))
-        current = await binding(ident, bid)
+        await locked(conn, ident, body.get("version"), required=True)
+        current = await binding(ident, bid, conn)
         role = body.get("role", current["role"])
         if role not in ROLES:
             raise HTTPException(400, "invalid role")
@@ -231,8 +168,8 @@ async def detach(ident: int, bid: int, body: dict | None = None, version: int | 
     if version is None:
         raise HTTPException(400, "version required")
     async with pool().acquire() as conn, conn.transaction():
-        await locked(conn, ident, version)
-        current = await binding(ident, bid)
+        await locked(conn, ident, version, required=True)
+        current = await binding(ident, bid, conn)
         await conn.execute("DELETE FROM finding_traffic_bindings WHERE id=$1 AND finding_id=$2", bid, ident)
         await conn.execute(
             "UPDATE traffic_evidence_snapshots SET unreferenced_at=now() WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM finding_traffic_bindings WHERE snapshot_id=$1)",
@@ -262,11 +199,14 @@ async def body(
     limit: int = 65536,
     download: str = "",
 ):
-    if side not in ("request", "response", "req", "resp") or offset < 0 or limit < 1:
+    if side not in ("request", "response", "req", "resp") or offset < 0 or limit < 0:
         raise HTTPException(400, "invalid body range or side")
     row = await binding(ident, bid)
     key = "req_hash" if side in ("request", "req") else "resp_hash"
-    data = await EvidenceStore(request.app.state.data_dir).get_blob(row[key])
+    try:
+        data = await EvidenceStore(request.app.state.data_dir).get_blob(row[key])
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     if data is None:
         raise HTTPException(404, "evidence blob not found")
     if download == "1":
@@ -277,8 +217,24 @@ async def body(
         )
     if offset > len(data):
         raise HTTPException(400, "offset exceeds body length")
-    length = int(request.query_params.get("length", limit))
-    selected = data[offset : offset + min(length, 8192)]
+    try:
+        length = int(request.query_params.get("length", limit))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(400, "invalid body length") from exc
+    if length < 0:
+        raise HTTPException(400, "invalid body length")
+    selected = data[offset : offset + min(length or 8192, 8192)]
+    if offset + len(selected) < len(data) and len(selected) >= 4:
+        import codecs
+
+        try:
+            decoder = codecs.getincrementaldecoder("utf-8")()
+            decoder.decode(selected, final=False)
+            tail = decoder.getstate()[0]
+            if tail:
+                selected = selected[:-len(tail)]
+        except UnicodeError:
+            pass
     try:
         text, binary = selected.decode(), False
         binary = "\x00" in text
