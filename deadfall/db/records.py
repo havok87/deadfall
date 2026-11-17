@@ -66,6 +66,7 @@ TABLES = frozenset(
         "task_relations",
         "task_scope",
         "task_templates",
+        "target_pins",
         "tasks",
         "tool_usage",
         "tools",

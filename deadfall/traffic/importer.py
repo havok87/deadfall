@@ -71,8 +71,46 @@ def read_entries(source):
                 resp_body=resolved["resp"],
                 captured_at=datetime.fromtimestamp(item["ts"], timezone.utc),
                 task_id=item.get("task_id"),
+                stream_state={key: item[key] for key in ("stream_kind", "stream_complete", "stream_error", "stream_req_bytes",
+                    "stream_resp_bytes", "stream_dropped_messages", "stream_dropped_bytes") if key in item},
             )
         )
+    from deadfall.traffic.streams import MAX_PAYLOAD, MAX_MESSAGES, MAX_BYTES, PREVIEW
+    indexed = {entry.id: entry for entry in entries}
+    counts, sizes, sequences = {}, {}, set()
+    messages = data.get("stream_messages", [])
+    if not isinstance(messages, list):
+        raise ValueError("invalid stream message archive")
+    for value in messages:
+        row = dict(value)
+        ident, seq = row.get("exchange_id"), row.get("seq")
+        if ident not in indexed or type(seq) is not int or seq < 1 or (ident, seq) in sequences:
+            raise ValueError("invalid stream message identity")
+        sequences.add((ident, seq))
+        if row.get("direction") not in ("c2s", "s2c", "meta") or row.get("kind") not in (0, 1, 2):
+            raise ValueError("invalid stream message type")
+        digest = row.get("payload_blob")
+        if digest and digest not in bodies:
+            raise ValueError("archive stream blob is missing")
+        raw = bodies[digest] if digest else base64.b64decode(row.get("payload") or "", validate=True)
+        if len(raw) > MAX_PAYLOAD or type(row.get("size")) is not int or row["size"] < len(raw):
+            raise ValueError("invalid archived stream size")
+        counts[ident] = counts.get(ident, 0) + 1
+        sizes[ident] = sizes.get(ident, 0) + len(raw) + (min(PREVIEW, len(raw)) if digest else 0)
+        if counts[ident] > MAX_MESSAGES + 1 or sizes[ident] > MAX_BYTES + PREVIEW:
+            raise ValueError("archived stream exceeds capture limits")
+        if not isinstance(row.get("ts"), (int, float)) or not math.isfinite(row["ts"]):
+            raise ValueError("invalid stream timestamp")
+        row["payload"] = raw
+        indexed[ident].stream_messages.append(row)
+    for entry in entries:
+        entry.stream_messages.sort(key=lambda row: row["seq"])
+        if entry.stream_state.get("stream_kind", "") not in ("", "sse", "websocket"):
+            raise ValueError("invalid stream kind")
+        if not isinstance(entry.stream_state.get("stream_error", ""), str) or len(entry.stream_state.get("stream_error", "")) > 1000:
+            raise ValueError("invalid stream error")
+        if any(type(v) is not int or v < 0 for k, v in entry.stream_state.items() if k not in ("stream_kind", "stream_error")):
+            raise ValueError("invalid stream counters")
     return entries
 
 
@@ -127,6 +165,12 @@ async def install(data_dir, source, operation_id=None):
                         entry.resp_body,
                         entry.content_type,
                     )
+                    for message in entry.stream_messages:
+                        await store._insert_stream_message(entry.id, message)
+                    if entry.stream_state:
+                        sets = ",".join(key + "=?" for key in entry.stream_state)
+                        await store._db.execute(f"UPDATE exchanges SET {sets} WHERE id=?",
+                                                (*entry.stream_state.values(), entry.id))
                     if operation_id is not None:
                         await store._db.execute(
                             "INSERT INTO import_receipts(operation_id,exchange_id) VALUES(?,?)",
@@ -137,6 +181,10 @@ async def install(data_dir, source, operation_id=None):
                 await store._db.rollback()
                 for path in created:
                     path.unlink(missing_ok=True)
+                # Includes newly published stream blobs from the failed import.
+                await store._db.execute("BEGIN IMMEDIATE")
+                await store._gc_blobs()
+                await store._db.commit()
                 raise
     finally:
         await store.close()

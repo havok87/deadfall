@@ -17,6 +17,7 @@ from deadfall.server.auth import require_auth
 router = APIRouter(prefix="/api", dependencies=[Depends(require_auth)])
 public_router = APIRouter(prefix="/api")
 DEFAULTS = {
+    "noise_profile": "off",
     "traffic_capture": True,
     "agent_traffic_binding": AGENT_TRAFFIC_BINDING_DEFAULT,
     "noa_compaction": False,
@@ -142,11 +143,19 @@ async def settings():
     from deadfall.server.secrets import mask_proxy
 
     result = {key: await get_setting(KEYS[key], default) for key, default in DEFAULTS.items()}
+    from deadfall.egress import current
+    result["noise_profile"] = current().profile.name
     for key in ("global_proxy", "web_search_proxy"):
         result[key] = mask_proxy(result[key])
     result["brave_key_set"] = bool(await get_setting("brave_search_api_key", ""))
     result["tavily_key_set"] = bool(await get_setting("tavily_search_api_key", ""))
     return result
+
+
+@router.get("/settings/noise")
+async def noise_status():
+    from deadfall.egress import status
+    return status()
 
 
 @router.put("/settings")
@@ -158,6 +167,12 @@ async def put_settings(body: dict, request: Request):
         for k, v in body.items()
         if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}
     }
+    if "noise_profile" in updates:
+        from deadfall.egress import profile_name
+        try:
+            updates["noise_profile"] = profile_name(updates["noise_profile"])
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
     for key in ("global_proxy", "web_search_proxy"):
         if key in updates:
             try:
@@ -195,6 +210,9 @@ async def put_settings(body: dict, request: Request):
     await request.app.state.llm_pool.reload_from_db()
     await request.app.state.engine.reload_limits()
     request.app.state.proxy.capture_enabled = await get_setting("traffic_capture", True)
+    if "noise_profile" in updates:
+        from deadfall.egress import set_profile
+        set_profile(updates["noise_profile"])
     return await settings()
 
 
@@ -297,17 +315,20 @@ async def conversation_tokens():
 @router.get("/tokens/usage")
 async def usage(days: int = Query(365, ge=1, le=3660)):
     from datetime import timedelta
-    from deadfall.db.usage_views import archived_buckets, merge, TOKEN_FIELDS
+    from deadfall.db.usage_views import archived_buckets, merge, TOKEN_FIELDS, priced_input
 
     fields = "count(*) AS calls,count(DISTINCT task_id) AS tasks,coalesce(sum(input_tokens),0) AS input_tokens,coalesce(sum(output_tokens),0) AS output_tokens,coalesce(sum(cache_read),0) AS cache_read_tokens,coalesce(sum(cache_write),0) AS cache_write_tokens"
-    profiles = await pool().fetch(f"SELECT profile_name,{fields} FROM llm_usage GROUP BY 1 ORDER BY 1")
+    pricing = "coalesce(sum(greatest(0,input_tokens-cache_read-CASE WHEN usage_semantics='normalized_v1' THEN cache_write ELSE 0 END)),0) AS priced_input_tokens"
+    profiles = await pool().fetch(f"SELECT profile_name,{fields},{pricing} FROM llm_usage GROUP BY 1 ORDER BY 1")
     daily = await pool().fetch(
         f"SELECT profile_name,to_char(ts AT TIME ZONE 'UTC','YYYY-MM-DD') AS date,{fields} FROM llm_usage WHERE ts>now()-$1::int*interval '1 day' GROUP BY 1,2 ORDER BY 2",
         days,
     )
-    profiles = merge(
-        profiles, await archived_buckets("token_profiles"), ("profile_name",), (*TOKEN_FIELDS, "calls", "tasks")
-    )
+    cold_profiles = await archived_buckets("token_profiles")
+    for row in cold_profiles:
+        row["priced_input_tokens"] = priced_input(row)
+    profiles = merge(profiles, cold_profiles, ("profile_name",),
+                     (*TOKEN_FIELDS, "calls", "tasks", "priced_input_tokens"))
     daily = merge(
         daily, await archived_buckets("token_daily"), ("profile_name", "date"), (*TOKEN_FIELDS, "calls", "tasks")
     )
@@ -325,7 +346,7 @@ async def usage(days: int = Query(365, ge=1, le=3660)):
         price = prices.get(row["profile_name"], [])
         if any(price):
             tokens = [
-                max(0, row["input_tokens"] - row["cache_read_tokens"]),
+                row["priced_input_tokens"],
                 row["output_tokens"],
                 row["cache_read_tokens"],
                 row["cache_write_tokens"],

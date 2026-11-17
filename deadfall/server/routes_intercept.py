@@ -10,6 +10,7 @@ from deadfall.db.connection import pool
 from deadfall.db.records import decoded, get, insert, update, delete
 from deadfall.db.settings import get_setting, set_setting
 from deadfall.intercept.engine import get_interceptor
+from deadfall.intercept.risk import with_risk
 from deadfall.server.auth import require_auth
 
 router = APIRouter(prefix="/api", tags=["intercept"], dependencies=[Depends(require_auth)])
@@ -135,7 +136,7 @@ async def toggle_rule(request: Request, body: dict):
 async def pending():
     return {
         "pending": [
-            {k: v for k, v in decoded(r).items() if k != "audit"}
+            with_risk({k: v for k, v in decoded(r).items() if k != "audit"})
             for r in await pool().fetch("SELECT * FROM intercept_pending WHERE status='pending' ORDER BY id")
         ]
     }
@@ -154,7 +155,7 @@ async def detail(ident: int):
             row["always_allow_prefix"] = " ".join(always_allow_prefix(row["tool_name"], row["tool_input"]))
         except (ValueError, TypeError):
             pass
-    return row
+    return with_risk(row)
 
 
 @router.post("/intercept/pending/{ident}/always-allow")
@@ -225,6 +226,34 @@ async def decide(ident: int, body: dict, request: Request, actor: dict = Depends
     return {"ok": True}
 
 
+@router.post("/intercept/pending/batch-decide")
+async def batch_decide(body: dict, request: Request, actor: dict = Depends(require_auth)):
+    ids, decision = body.get("ids"), body.get("decision")
+    if decision not in ("allowed", "denied"):
+        raise HTTPException(400, "decision must be allowed or denied")
+    if not isinstance(ids, list) or not 1 <= len(ids) <= 100:
+        raise HTTPException(400, "ids must list between 1 and 100 pending ids")
+    if any(not isinstance(ident, int) or isinstance(ident, bool) or ident <= 0 for ident in ids):
+        raise HTTPException(400, "ids must contain positive integers")
+    results = []
+    for ident in dict.fromkeys(ids):
+        try:
+            if not await get("intercept_pending", ident):
+                raise HTTPException(404, "approval not found")
+            await resolve(ident, decision, "", request, actor)
+            results.append({"id": ident, "ok": True})
+        except HTTPException as exc:
+            results.append({"id": ident, "ok": False, "error": str(exc.detail)})
+        except ValueError as exc:
+            results.append({"id": ident, "ok": False, "error": str(exc)})
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("batch approval %s failed", ident)
+            results.append({"id": ident, "ok": False, "error": "decision could not be saved; reload and retry"})
+    decided = sum(item["ok"] for item in results)
+    return {"decided": decided, "failed": len(results) - decided, "results": results}
+
+
 @router.post("/intercept/pending/{ident}/allow")
 async def allow(ident: int, body: dict, request: Request, actor: dict = Depends(require_auth)):
     return await resolve(ident, "allowed", body.get("reason", ""), request, actor)
@@ -276,7 +305,7 @@ async def history(
         (page - 1) * size,
     )
     return {
-        "items": [{k: v for k, v in decoded(r).items() if k != "audit"} for r in rows],
+        "items": [with_risk({k: v for k, v in decoded(r).items() if k != "audit"}) for r in rows],
         "total": total,
         "page": page,
         "page_size": size,

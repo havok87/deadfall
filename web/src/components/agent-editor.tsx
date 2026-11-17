@@ -49,6 +49,9 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   const [prompt, setPrompt] = React.useState("");
   const [mcpVisible, setMcpVisible] = React.useState<number[]>([]);
   const [skillVisible, setSkillVisible] = React.useState<string[]>([]);
+  const [skillsConfigured, setSkillsConfigured] = React.useState(false);
+  const [visibilitySaving, setVisibilitySaving] = React.useState(false);
+  const visibilityPending = React.useRef(false);
   const [preview, setPreview] = React.useState("");
   const [maxTurns, setMaxTurns] = React.useState("0");
   const [runSecs, setRunSecs] = React.useState("600");
@@ -89,6 +92,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         setVersions(d.versions ?? []);
         setMcpVisible(d.visibility?.mcp ?? []);
         setSkillVisible(d.visibility?.skill ?? []);
+        setSkillsConfigured(d.visibility?.skills_configured ?? false);
         setMaxTurns(String(d.agent?.max_turns ?? 0));
         setRunSecs(String(d.agent?.run_seconds ?? 600));
         setLlmProfileId(d.agent?.llm_profile_id != null ? String(d.agent.llm_profile_id) : "");
@@ -198,35 +202,45 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
   }
   // applyVis optimistically updates, persists, and toasts success/failure. On
   // failure it reverts to the prior selection so the UI never lies about state.
-  async function applyVis(nextMcp: number[], nextSkill: string[], okMsg: string) {
+  const effectiveSkills = skillsConfigured ? skillVisible : skills.map((s) => s.name);
+  async function applyVis(patch: { mcp?: number[]; skill?: string[] }, okMsg: string) {
+    if (visibilityPending.current) return;
+    visibilityPending.current = true;
+    setVisibilitySaving(true);
     const prevMcp = mcpVisible;
     const prevSkill = skillVisible;
-    setMcpVisible(nextMcp);
-    setSkillVisible(nextSkill);
+    const prevConfigured = skillsConfigured;
+    if (patch.mcp) setMcpVisible(patch.mcp);
+    if (patch.skill) {
+      setSkillVisible(patch.skill);
+      setSkillsConfigured(true);
+    }
     try {
-      await api.setAgentVisibility(agentKey, nextMcp, nextSkill);
+      await api.setAgentVisibility(agentKey, patch);
       toast.success(okMsg);
       onSaved?.(); // refresh the list so the card's MCP/Skill counts stay in sync
     } catch (e) {
       setMcpVisible(prevMcp);
       setSkillVisible(prevSkill);
+      setSkillsConfigured(prevConfigured);
       toast.error("Save failed: " + (e as Error).message);
+    } finally {
+      visibilityPending.current = false;
+      setVisibilitySaving(false);
     }
   }
   function toggleMcp(id: number) {
     const on = mcpVisible.includes(id);
     const name = mcp.find((m) => m.id === id)?.name ?? String(id);
     applyVis(
-      on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id],
-      skillVisible,
+      { mcp: on ? mcpVisible.filter((x) => x !== id) : [...mcpVisible, id] },
       `${on ? "Revoked" : "Granted"} MCP "${name}" visibility`,
     );
   }
   function toggleSkill(name: string) {
-    const on = skillVisible.includes(name);
+    const on = effectiveSkills.includes(name);
     applyVis(
-      mcpVisible,
-      on ? skillVisible.filter((x) => x !== name) : [...skillVisible, name],
+      { skill: on ? effectiveSkills.filter((x) => x !== name) : [...effectiveSkills, name] },
       `${on ? "Revoked" : "Granted"} Skill "${name}" visibility`,
     );
   }
@@ -596,7 +610,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         <div className="grid gap-2">
           {mcp.map((m) => (
             <label key={m.id} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={mcpVisible.includes(m.id)} onCheckedChange={() => toggleMcp(m.id)} />
+              <Checkbox disabled={visibilitySaving || !detail} checked={mcpVisible.includes(m.id)} onCheckedChange={() => toggleMcp(m.id)} />
               {m.name}
               <span className="text-muted-foreground ml-auto text-xs">{m.transport}</span>
             </label>
@@ -611,7 +625,7 @@ export function AgentEditor({ agentKey, onSaved }: { agentKey: string; onSaved?:
         <div className="grid gap-2">
           {skills.map((s) => (
             <label key={s.name} className="flex items-center gap-2 rounded-md border p-2 text-sm">
-              <Checkbox checked={skillVisible.includes(s.name)} onCheckedChange={() => toggleSkill(s.name)} />
+              <Checkbox disabled={visibilitySaving || !detail} checked={effectiveSkills.includes(s.name)} onCheckedChange={() => toggleSkill(s.name)} />
               <span className="font-mono text-xs">{s.name}</span>
               {s.description && <span className="text-muted-foreground ml-auto truncate text-xs">{s.description}</span>}
             </label>

@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import { Card, CardContent } from "@/components/ui/card";
@@ -18,7 +19,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
     let cancelled = false;
     sigRef.current = ""; // task switch: force the next refresh
     const load = () => {
-      api
+      return api
         .explorationGraph(taskId)
         .then((g) => {
           if (cancelled) return;
@@ -37,11 +38,10 @@ export function GraphTab({ taskId }: { taskId: string }) {
           /* keep last good data */
         });
     };
-    load();
-    const timer = setInterval(load, 20000);
+    const timer = setVisibleInterval(load, 20000, true);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId]);
 

@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import {
@@ -26,6 +27,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api } from "@/lib/api";
+import { decideInBatches } from "@/lib/approval-batch";
 import type {
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -106,6 +108,16 @@ function StatusBadge({ status }: { status: string }) {
   if (status === "denied") variant = "destructive";
   if (status === "pending") variant = "secondary";
   return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
+}
+
+function RiskBadge({ row }: { row: InterceptApprovalRow }) {
+  if (!row.risk) return null;
+  return (
+    <Badge variant={row.risk.level === "high" ? "destructive" : row.risk.level === "medium" ? "secondary" : "outline"}
+      title={row.risk.reasons.join("; ")}>
+      {row.risk.level} risk · {row.risk.score}
+    </Badge>
+  );
 }
 
 const decidedByLabels: Record<string, string> = { human: "Human", rule: "Rule", model: "Model", system: "System" };
@@ -354,7 +366,7 @@ export function ApprovalDetail({
   // biome-ignore lint/correctness/useExhaustiveDependencies: Status, refresh and retry invalidate details without closing the panel.
   React.useEffect(() => {
     let cancelled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stop = () => {};
     async function load() {
       try {
         const next = await api.interceptDetail(row.id);
@@ -362,16 +374,15 @@ export function ApprovalDetail({
         setDetail(next);
         setError("");
         if (next.status !== "pending") onResolved?.(next.status);
-        if (next.status === "pending" || next.audit?.execution_status === "awaiting_result")
-          timer = setTimeout(() => void load(), 5000);
+        if (next.status !== "pending" && next.audit?.execution_status !== "awaiting_result") stop();
       } catch (e) {
         if (!cancelled) setError((e as Error).message || "Failed to load details");
       }
     }
-    void load();
+    stop = setVisibleInterval(load, 5000, true);
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      stop();
     };
   }, [row.id, row.status, revision, retry, onResolved]);
 
@@ -416,12 +427,18 @@ export function ApprovalDetail({
           </h3>
           <div className="flex flex-wrap items-center gap-2">
             <StatusBadge status={current.status} />
+            <RiskBadge row={current} />
             <MatchCell row={current} showReason={false} />
           </div>
           <p className="whitespace-pre-wrap break-words text-sm leading-7 [overflow-wrap:anywhere]">
             {current.reason?.replace(/^\[model\]\s*/, "") || "No approval reason recorded"}
           </p>
           {audit?.decision_reason ? <p className="text-sm">{audit.decision_reason}</p> : null}
+          {current.risk?.reasons.length ? (
+            <ul className="list-disc space-y-1 pl-5 text-sm">
+              {current.risk.reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
+          ) : null}
           {audit?.effective_action ? <p className="text-sm">Final action: {actionLabels[audit.effective_action]}</p> : null}
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-xs">
             <dt className="text-muted-foreground">Source</dt>
@@ -601,12 +618,16 @@ function ApprovalTable({
   decide,
   revision,
   label,
+  selected,
+  onSelect,
 }: {
   rows: InterceptApprovalRow[];
   busy: boolean;
   decide: Decide;
   revision: number;
   label: string;
+  selected?: Set<number>;
+  onSelect?: (ids: number[], checked: boolean) => void;
 }) {
   const [expanded, setExpanded] = React.useState<Set<number>>(() => new Set());
   const columns = React.useSyncExternalStore(subscribeColumns, visibleColumnCount, serverColumnCount);
@@ -624,7 +645,10 @@ function ApprovalTable({
       <TableHeader>
         <TableRow>
           <TableHead className="w-10">
-            <span className="sr-only">Expand details</span>
+            {onSelect ? <input type="checkbox" aria-label="Select all pending approvals" disabled={busy}
+              checked={rows.length > 0 && rows.every((row) => selected?.has(row.id))}
+              onChange={(event) => onSelect(rows.map((row) => row.id), event.target.checked)} />
+              : <span className="sr-only">Expand details</span>}
           </TableHead>
           <TableHead className="hidden w-14 sm:table-cell">#</TableHead>
           <TableHead className="w-28">Tool</TableHead>
@@ -649,6 +673,10 @@ function ApprovalTable({
                 onClick={() => toggle(row.id)}
               >
                 <TableCell>
+                  {onSelect ? <input type="checkbox" aria-label={`Select approval #${row.id}`}
+                    disabled={busy} checked={selected?.has(row.id) ?? false}
+                    onClick={(event) => event.stopPropagation()}
+                    onChange={(event) => onSelect([row.id], event.target.checked)} /> : null}
                   <Button
                     variant="ghost"
                     size="icon-sm"
@@ -666,6 +694,7 @@ function ApprovalTable({
                 <TableCell className="hidden text-muted-foreground sm:table-cell">{row.id}</TableCell>
                 <TableCell>
                   <code className="block truncate text-xs">{row.tool_name}</code>
+                  <RiskBadge row={row} />
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex flex-col gap-1">
@@ -726,6 +755,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   const [pendingError, setPendingError] = React.useState("");
   const [deciding, setDeciding] = React.useState(false);
   const [revision, setRevision] = React.useState(0);
+  const [selected, setSelected] = React.useState<Set<number>>(() => new Set());
   const request = React.useRef(0);
   const decisionLock = React.useRef(false);
   const filterID = React.useId();
@@ -736,6 +766,7 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: taskId intentionally resets pagination when scope changes.
   React.useEffect(() => {
     setPage(1);
+    setSelected(new Set());
   }, [taskId]);
 
   const load = React.useCallback(
@@ -780,11 +811,10 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   latestLoad.current = load;
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 5000);
+    const timer = setVisibleInterval(load, 5000, true);
     return () => {
       request.current++;
-      clearInterval(timer);
+      timer?.();
     };
   }, [load]);
 
@@ -843,6 +873,33 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ...historyById.get(row.id),
       ...row,
     }));
+  const selectedPending = pending.filter((row) => selected.has(row.id));
+  const select = (ids: number[], checked: boolean) => setSelected((previous) => {
+    const next = new Set(previous);
+    for (const id of ids) checked ? next.add(id) : next.delete(id);
+    return next;
+  });
+  const decideSelected = async (decision: "allowed" | "denied") => {
+    if (decisionLock.current || !selectedPending.length) return;
+    const highRisk = selectedPending.filter((row) => row.risk?.level === "high").length;
+    if (!window.confirm(`${decision === "allowed" ? "Allow" : "Deny"} ${selectedPending.length} requests, including ${highRisk} high-risk requests?`)) return;
+    decisionLock.current = true;
+    setDeciding(true);
+    try {
+      const results = await decideInBatches(selectedPending.map((row) => row.id), decision, api.interceptBatchDecide);
+      const succeeded = new Set(results.filter((item) => item.ok).map((item) => item.id));
+      const failed = results.filter((item) => !item.ok);
+      request.current++;
+      setPendingRows((previous) => previous.filter((row) => !succeeded.has(row.id)));
+      setSelected((previous) => new Set([...previous].filter((id) => !succeeded.has(id))));
+      if (succeeded.size) toast.success(`${succeeded.size} approvals ${decision}`);
+      if (failed.length) toast.error(`${failed.length} failed: ${failed.map((item) => `#${item.id}: ${item.error}`).join("; ")}`);
+      await latestLoad.current(true);
+    } finally {
+      decisionLock.current = false;
+      setDeciding(false);
+    }
+  };
   const title = taskId ? "Interception approval" : "Approval records";
   return (
     <div className="flex min-w-0 flex-col gap-5">
@@ -955,7 +1012,13 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
             <ShieldAlertIcon className="size-4" />
             Pending ({pending.length})<span className="text-muted-foreground text-xs">expand to allow or deny</span>
           </div>
-          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="Pending approvals" />
+          <div className="flex flex-wrap items-center gap-2 px-4 py-2">
+            <span className="text-sm">{selectedPending.length} selected</span>
+            <Button size="sm" disabled={deciding || !selectedPending.length} onClick={() => void decideSelected("allowed")}>Allow selected</Button>
+            <Button size="sm" variant="outline" disabled={deciding || !selectedPending.length} onClick={() => void decideSelected("denied")}>Deny selected</Button>
+          </div>
+          <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="Pending approvals"
+            selected={selected} onSelect={select} />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">

@@ -41,11 +41,9 @@ async def worker_skills(request):
     config = await get_agent_config("worker")
     visibility = await get_agent_visibility(config["id"]) if config else {}
     allowed = visibility.get("skills", [])
-    return {
-        name: skill
-        for name, skill in load_skills(request.app.state.skill_dir or skill_dir()).items()
-        if not allowed or name in allowed
-    }
+    from deadfall.skills.visibility import visible_skills
+    return visible_skills(load_skills(request.app.state.skill_dir or skill_dir()), allowed,
+                          visibility.get("skills_configured", False))
 
 
 @router.get("/{task_id}/skills")

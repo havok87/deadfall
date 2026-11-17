@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import {
@@ -459,8 +460,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(t);
+    const t = setVisibleInterval(() => setNow(Date.now()), 30000);
+    return () => t?.();
   }, []);
 
   // Input debounce: the query fires 300ms after typing stops, and returns to page 1.
@@ -513,16 +514,16 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         .catch(() => {
           // Polling is best-effort: keep the last successful broadcast content and retry automatically next round.
         });
-    void load();
     if (!live) {
+      void load();
       return () => {
         alive = false;
       };
     }
-    const timer = setInterval(load, POLL_MS);
+    const timer = setVisibleInterval(load, POLL_MS, true);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId, page, size, kinds, query, order, live, atLive]);
 

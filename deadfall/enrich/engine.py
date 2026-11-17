@@ -81,10 +81,12 @@ class EnrichEngine:
             await upsert_subdomain(host, r.record_type, r.values)
 
     async def _do_http(self, asset_id: int, url: str) -> None:
-        proxy = self._proxy_addr or None
+        from deadfall.agent.egress import execution_proxy
+        from deadfall.egress import transport
+        proxy = await execution_proxy() or None
         async with httpx.AsyncClient(
-            proxy=proxy,
-            verify=False,
+            transport=transport("enrich", proxy=proxy, verify=False),
+            trust_env=False,
             follow_redirects=False,
             headers={"User-Agent": "deadfall-enrich/1.0"},
         ) as client:

@@ -80,6 +80,8 @@ async def _render_task_prompt(
     system_prompt = render(template_text, variables) if template_text else ""
 
     sections: list[str] = []
+    from deadfall.egress import prompt as noise_prompt
+    sections.append(noise_prompt())
 
     if constraints:
         lines = []
@@ -136,14 +138,12 @@ async def assemble_agent(
     visibility = await get_agent_visibility(agent_id)
 
     from deadfall.skills.loader import load_skills
+    from deadfall.skills.visibility import visible_skills
 
     _skill_allow = visibility.get("skills", [])
-    visible_skills = {
-        name: skill
-        for name, skill in (load_skills(skill_dir) if skill_dir else {}).items()
-        if not _skill_allow or name in _skill_allow or skill.path.parent.name in _skill_allow
-    }
-    gated_servers = sorted({server for skill in visible_skills.values() for server in skill.mcp_names})
+    selected = visible_skills(load_skills(skill_dir) if skill_dir else {}, _skill_allow,
+                              visibility.get("skills_configured", False))
+    gated_servers = sorted({server for skill in selected.values() for server in skill.mcp_names})
     mcp_rows = await db.fetch(
         "SELECT m.* FROM mcp_servers m WHERE m.enabled AND (m.name=ANY($2::text[]) OR EXISTS(SELECT 1 FROM agent_visibility v WHERE v.agent_id=$1 AND v.resource_kind='mcp' AND v.resource_id=m.id AND v.enabled)) ORDER BY m.id",
         agent_id,

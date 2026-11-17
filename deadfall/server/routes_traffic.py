@@ -116,6 +116,13 @@ async def blob(hash: str):
     return FileResponse(path, media_type="application/octet-stream", filename=hash)
 
 
+@router.get("/stream")
+async def stream_messages(exchange: str, offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=200)):
+    if not await _get_store().get(exchange):
+        raise HTTPException(404, "traffic exchange not found")
+    return await _get_store().stream_messages(exchange, offset=offset, limit=limit)
+
+
 @router.post("/ingest")
 async def ingest(body: dict, request: Request = None):
     if request is not None and len(await request.body()) > 32 * 1024 * 1024:

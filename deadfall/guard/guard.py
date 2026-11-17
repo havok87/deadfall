@@ -189,6 +189,20 @@ class Guard:
                     message=system_block_message(decision.message or "blocked: approval denied or timed out"),
                 )
 
+        if decision.action != InterceptDecision.DENY:
+            from deadfall.intercept.targets import check, TargetError
+            from deadfall.agent.run_context import scope
+
+            try:
+                owners = {}
+                if self._task_id is not None:
+                    owners["task_id"] = self._task_id
+                if self._conversation_id is not None:
+                    owners["conversation_id"] = self._conversation_id
+                with scope(**owners):
+                    await check(event.tool_name, event.input)
+            except TargetError as exc:
+                return HookResult(decision="block", message=str(exc))
         return HookResult()
 
     def _apply_intercept(self, event: HookEvent) -> InterceptDecision:

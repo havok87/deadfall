@@ -1,6 +1,10 @@
 "use client";
 
+import { TargetApprovals } from "@/components/target-approvals";
+
 import * as React from "react";
+import { setVisibleInterval } from "@/lib/polling";
+import { Switch } from "@/components/ui/switch";
 
 import {
   ArrowUpIcon,
@@ -375,6 +379,7 @@ function DraftChat({
 }) {
   const [agentKey, setAgentKey] = React.useState("");
   const [llmProfileId, setLlmProfileId] = React.useState<number | null>(null);
+  const [targetGate, setTargetGate] = React.useState(false);
   const [input, setInput] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [uploading, setUploading] = React.useState(false);
@@ -391,7 +396,7 @@ function DraftChat({
     if (!msg || !agentKey || sending) return;
     setSending(true);
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, targetGate);
       await api.sendConversationMessage(c.id, msg);
       onStarted(c);
     } catch (e) {
@@ -409,7 +414,7 @@ function DraftChat({
     if (files.length === 0 || !agentKey || uploading || sending) return;
     setUploading(true);
     try {
-      const c = await api.createConversation(agentKey, "", llmProfileId);
+      const c = await api.createConversation(agentKey, "", llmProfileId, targetGate);
       const r = await api.chatUpload("session", `conv-${c.id}`, files);
       onStarted(c, { input, attachments: r.attachments });
     } catch (e) {
@@ -454,6 +459,10 @@ function DraftChat({
         {agent?.description && <p className="text-muted-foreground max-w-md text-xs">{agent.description}</p>}
       </div>
 
+      <label className="mx-4 mb-2 flex items-center gap-2 text-xs">
+        <Switch checked={targetGate} onCheckedChange={setTargetGate} disabled={sending || uploading} />
+        Require approval for new targets
+      </label>
       <Composer
         value={input}
         onChange={setInput}
@@ -580,9 +589,7 @@ function ChatView({
   React.useEffect(() => {
     if (!running) return;
     let live = true;
-    let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
-      let keepPolling = true;
       try {
         const r = await api.conversationMessages(conv.id, cursorRef.current);
         if (!live) return;
@@ -590,20 +597,16 @@ function ChatView({
           setMessages((prev) => mergeActivities(prev, r.items));
         }
         cursorRef.current = Math.max(cursorRef.current, r.cursor);
-        keepPolling = r.running;
         setRunning(r.running);
         if (!r.running) onTitleMaybeChanged(); // first-turn auto-title landed
       } catch {
         /* transient — keep polling */
-      } finally {
-        // Slow responses must not overlap another poll with the same cursor.
-        if (live && keepPolling) timer = setTimeout(() => void tick(), 1000);
       }
     };
-    void tick();
+    const stop = setVisibleInterval(tick, 1000, true);
     return () => {
       live = false;
-      clearTimeout(timer);
+      stop();
     };
   }, [running, conv.id, onTitleMaybeChanged]);
 
@@ -791,6 +794,7 @@ function ChatView({
       </div>
 
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
+      <TargetApprovals key={conv.id} kind="conversations" id={String(conv.id)} />
 
       {/* messages */}
       <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
@@ -1108,17 +1112,10 @@ export default function ChatPage() {
   // One list poll supplies runtime state for all sidebar rows, including the
   // unselected ones. Await completion so slow requests do not overlap.
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
-    }
-    void poll();
+    const stop = setVisibleInterval(reloadConvs, 2000, true);
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
+      stop();
     };
   }, [reloadConvs]);
 

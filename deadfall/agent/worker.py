@@ -53,19 +53,17 @@ class WorkerAgent:
         start = time.monotonic()
 
         if context_messages is None and str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
-            import json
             from deadfall.db.connection import pool
+            from deadfall.agent.transcript import load_transcript
             previous = await pool().fetchval(
                 "SELECT detail FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind='transcript' ORDER BY id DESC LIMIT 1",
                 int(self.exploration_id), int(intent["id"]),
             )
-            if previous:
-                try:
-                    restored = json.loads(previous)
-                    if isinstance(restored, list) and all(isinstance(m, dict) and m.get("role") in ("user", "assistant", "system") for m in restored):
-                        context_messages = restored
-                except (TypeError, ValueError):
-                    log.warning("Ignoring malformed worker transcript for intent %s", intent["id"])
+            if previous is not None:
+                context_messages = load_transcript(previous)
+        if context_messages is not None:
+            from deadfall.agent.transcript import validate_messages
+            context_messages = validate_messages(context_messages)
         mandate = (
             f"\n\nCurrent intent mandate (retain throughout this run): {intent.get('description', intent['id'])}\n"
             f"Goal: {intent.get('goal', 'unspecified')}\nScope: {intent.get('scope', 'unspecified')}"

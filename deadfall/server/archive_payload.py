@@ -50,7 +50,7 @@ async def export_traffic(data_dir: Path, payload: Path, hosts: list[str], task_i
         return 0
     destination = payload / "traffic"
     (destination / "blobs").mkdir(parents=True, exist_ok=True)
-    exchanges, blobs = [], set()
+    exchanges, blobs, messages = [], set(), []
     async with aiosqlite.connect(database) as conn:
         conn.row_factory = aiosqlite.Row
         await conn.execute("BEGIN")
@@ -73,7 +73,25 @@ async def export_traffic(data_dir: Path, payload: Path, hosts: list[str], task_i
                     elif reference:
                         item[side + "_body"] = base64.b64encode(reference.encode()).decode()
                 exchanges.append(item)
-    (destination / "traffic.json").write_text(json.dumps({"version": 1, "exchanges": exchanges, "blobs": sorted(blobs)}))
+                item.update({key: row[key] for key in row.keys() if key.startswith("stream_")})
+        async with conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='stream_messages'") as cursor:
+            has_streams = await cursor.fetchone()
+        if has_streams:
+            for item in exchanges:
+                async with conn.execute("SELECT * FROM stream_messages WHERE exchange_id=? ORDER BY seq", (item["id"],)) as cursor:
+                    async for row in cursor:
+                        message = dict(row)
+                        message["payload"] = base64.b64encode(message["payload"]).decode()
+                        digest = message["payload_blob"]
+                        if digest and digest not in blobs:
+                            content = (data_dir / "traffic_blobs" / digest).read_bytes()
+                            if hashlib.sha256(content).hexdigest() != digest:
+                                raise ValueError("stream blob checksum mismatch")
+                            (destination / "blobs" / (digest + ".bin")).write_bytes(content)
+                            blobs.add(digest)
+                        messages.append(message)
+    (destination / "traffic.json").write_text(json.dumps({"version": 1, "exchanges": exchanges,
+                                                        "stream_messages": messages, "blobs": sorted(blobs)}))
     return len(exchanges)
 
 

@@ -129,6 +129,11 @@ def build_tools():
         validate_goal(goal)
         data = dict(p)
         parent = await _task(p["parent_ref"]) if p.get("parent_ref") else None
+        from deadfall.intercept.targets import enabled as target_gate_enabled
+        data["target_gate"] = bool((parent and parent.get("target_gate")) or await target_gate_enabled())
+        if parent:
+            data["intercept_rules"] = [dict(r) for r in await pool().fetch(
+                "SELECT enabled,action,kind,pattern,note FROM task_intercept_rules WHERE task_id=$1 ORDER BY id", parent["id"])]
         if not data.get("llm_profile_id") and parent:
             data["llm_profile_id"] = parent["llm_profile_id"]
         if data.get("llm_profile_id"):

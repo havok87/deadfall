@@ -1,5 +1,8 @@
 "use client";
 
+import { NoiseProfileCard } from "./noise-profile-card";
+import { TargetExemptionsCard } from "@/components/target-approvals";
+
 import * as React from "react";
 
 import { CpuIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
@@ -304,6 +307,8 @@ export default function SystemSettingsPage() {
           balance-fill by content height. Card spacing uses mb rather than gap — in a multi-column layout
           column-gap only covers the gaps between columns; row spacing must come from the children. */}
       <div className="columns-1 gap-4 md:gap-6 lg:columns-2">
+        <NoiseProfileCard />
+        <TargetExemptionsCard />
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">

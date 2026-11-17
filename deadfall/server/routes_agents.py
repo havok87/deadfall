@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from deadfall.agent.prompt import clear_cache, render
 from deadfall.agent.defaults import GLOBAL_VARIABLES, WRAPUP, GENERIC_WRAPUP, TASK_TIMEOUT_WRAPUP, WRAPUP_TURNS
@@ -317,23 +317,35 @@ async def get_visibility(key: str):
     skills = await pool().fetch(
         "SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled ORDER BY skill_name", row["id"]
     )
-    return {"mcp": [r["resource_id"] for r in mcp], "skill": [r["skill_name"] for r in skills]}
+    from deadfall.db.task_context import get_agent_visibility
+    visibility = await get_agent_visibility(row["id"])
+    return {"mcp": [r["resource_id"] for r in mcp], "skill": [r["skill_name"] for r in skills],
+            "skills_configured": visibility["skills_configured"]}
 
 
 @router.put("/agents/{key}/visibility")
 async def set_visibility(key: str, body: dict):
     row = await agent(key)
+    if "skill" in body and (not isinstance(body["skill"], list) or
+                           any(not isinstance(name, str) or not name.strip() for name in body["skill"])):
+        raise HTTPException(400, "skill must be a list of names")
     async with pool().acquire() as conn, conn.transaction():
-        await conn.execute("DELETE FROM agent_visibility WHERE agent_id=$1", row["id"])
-        await conn.execute("DELETE FROM agent_skill_visibility WHERE agent_id=$1", row["id"])
-        for ident in set(int(i) for i in body.get("mcp", [])):
-            if not await conn.fetchval("SELECT id FROM mcp_servers WHERE id=$1", ident):
-                raise HTTPException(400, "MCP server not found")
-            await conn.execute(
-                "INSERT INTO agent_visibility(agent_id,resource_kind,resource_id) VALUES($1,'mcp',$2)", row["id"], ident
-            )
-        for name in set(body.get("skill", [])):
-            await conn.execute("INSERT INTO agent_skill_visibility(agent_id,skill_name) VALUES($1,$2)", row["id"], name)
+        await conn.execute("SELECT id FROM agents WHERE id=$1 FOR UPDATE", row["id"])
+        if "mcp" in body:
+            await conn.execute("DELETE FROM agent_visibility WHERE agent_id=$1 AND resource_kind='mcp'", row["id"])
+            for ident in set(int(i) for i in body["mcp"]):
+                if not await conn.fetchval("SELECT id FROM mcp_servers WHERE id=$1", ident):
+                    raise HTTPException(400, "MCP server not found")
+                await conn.execute(
+                    "INSERT INTO agent_visibility(agent_id,resource_kind,resource_id) VALUES($1,'mcp',$2)", row["id"], ident
+                )
+        if "skill" in body:
+            await conn.execute("UPDATE agents SET skill_visibility_configured=true WHERE id=$1", row["id"])
+            await conn.execute("UPDATE agent_skill_visibility SET enabled=false WHERE agent_id=$1", row["id"])
+            for name in set(body["skill"]):
+                await conn.execute(
+                    "INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES($1,$2,true) "
+                    "ON CONFLICT(agent_id,skill_name) DO UPDATE SET enabled=true", row["id"], name)
     return {"ok": True}
 
 
@@ -350,13 +362,33 @@ async def skill_visibility(name: str):
 
 
 @router.post("/visibility/skill/toggle")
-async def toggle_skill(body: dict):
-    await pool().execute(
-        "INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES($1,$2,$3) ON CONFLICT(agent_id,skill_name) DO UPDATE SET enabled=EXCLUDED.enabled",
-        int(body["agent_id"]),
-        body["skill_name"],
-        bool(body.get("visible")),
-    )
+async def toggle_skill(body: dict, request: Request):
+    if not isinstance(body.get("visible"), bool) or not isinstance(body.get("skill_name"), str) or not body["skill_name"].strip():
+        raise HTTPException(400, "skill_name and boolean visible are required")
+    try:
+        ident = int(body["agent_id"])
+    except (ValueError, TypeError, KeyError):
+        raise HTTPException(400, "agent_id is required") from None
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT * FROM agents WHERE id=$1 FOR UPDATE", ident)
+        if not row:
+            raise HTTPException(404, "agent not found")
+        exists = await conn.fetchval("SELECT 1 FROM agent_skill_visibility WHERE agent_id=$1", ident)
+        if not row["skill_visibility_configured"] and not exists:
+            # Freeze the current all-visible default before applying one toggle.
+            # Other installed skills remain available; later additions require an
+            # explicit decision once the operator has configured this allowlist.
+            from deadfall.skills.loader import load_skills
+            from deadfall.config.config import skill_dir
+            for name in load_skills(request.app.state.skill_dir or skill_dir()):
+                await conn.execute(
+                    "INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES($1,$2,true)",
+                    ident, name)
+        await conn.execute("UPDATE agents SET skill_visibility_configured=true WHERE id=$1", ident)
+        await conn.execute(
+            "INSERT INTO agent_skill_visibility(agent_id,skill_name,enabled) VALUES($1,$2,$3) "
+            "ON CONFLICT(agent_id,skill_name) DO UPDATE SET enabled=EXCLUDED.enabled",
+            ident, body["skill_name"], body["visible"])
     return {"ok": True}
 
 

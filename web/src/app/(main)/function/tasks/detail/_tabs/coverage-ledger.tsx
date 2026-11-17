@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 import { api } from "@/lib/api";
 import type { CoverageLedger } from "@/lib/types";
@@ -23,9 +24,8 @@ export function RiskCoverage({ taskId, enabled }: { taskId: string; enabled: boo
         if (active) setError(e instanceof Error ? e.message : "Unable to load coverage");
       }
     };
-    if (enabled) void load();
-    const timer = enabled ? setInterval(() => void load(), 10000) : undefined;
-    return () => { active = false; clearInterval(timer); };
+    const timer = enabled ? setVisibleInterval(load, 10000, true) : undefined;
+    return () => { active = false; timer?.(); };
   }, [taskId, enabled]);
   if (!enabled) return null;
   return (

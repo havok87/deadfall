@@ -920,6 +920,10 @@ export interface TrafficResp {
 
 // Full raw request/response of one exchange (lazy-loaded on row select).
 export interface TrafficDetail {
+  stream_count?: number;
+  stream_kind?: "websocket" | "sse" | "";
+  stream_complete?: number;
+  stream_dropped_messages?: number;
   req: string;
   resp: string;
 }
@@ -955,6 +959,7 @@ export interface TrafficHost {
 export type PacingMode = "off" | "fixed" | "jitter" | "increment";
 
 export interface Settings {
+  noise_profile?: NoiseProfileName;
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // agents auto-bind traffic evidence, on by default; does not affect manual binding
   llm_record: boolean; // LLM recording switch (off by default); when off no LLM calls are recorded
@@ -1213,7 +1218,7 @@ export interface AgentDetail {
   prompt: string;
   variables: PromptVar[];
   versions: PromptVersion[];
-  visibility: { mcp: number[]; skill: string[] };
+  visibility: { mcp: number[]; skill: string[]; skills_configured: boolean };
   // Bindable LLM profile candidates (for the "default model" dropdown); the current binding is agent.llm_profile_id
   llm_profiles?: { id: number; name: string; model: string; is_default: boolean }[];
   wrapup_prompt?: string; // saved wrap-up prompt (empty = built-in default)
@@ -1436,6 +1441,7 @@ export interface AssetInterceptRule {
 }
 
 export interface InterceptPending {
+  risk?: { score: number; level: "low" | "medium" | "high"; reasons: string[] };
   decision_source?: "rule" | "model" | "unknown" | "";
   // Actor that settled the request, exactly as stored: "" while pending and on
   // rows decided before the column existed (shown as "Legacy").
@@ -1705,3 +1711,36 @@ export interface InterceptExecution {
   seq: number;
   items: Activity[];
 }
+
+export interface TrafficStreamMessage {
+  seq: number;
+  ts: number;
+  direction: "c2s" | "s2c" | "meta" | (string & {});
+  kind: number;
+  type: "text" | "binary" | "event" | "meta" | (string & {});
+  event?: string;
+  event_id?: string;
+  retry?: number;
+  size: number;
+  payload: string;
+  encoding?: string;
+  blob?: string;
+  truncated?: boolean;
+}
+
+export interface TrafficStreamPage {
+  items: TrafficStreamMessage[];
+  total: number;
+}
+
+
+export type NoiseProfileName = "off" | "quiet" | "balanced" | "aggressive";
+export interface NoiseStatus {
+  profile: NoiseProfileName;
+  hosts: { host: string; rpm: number; peak_rpm: number; inflight: number; peak_inflight: number; duplicates_avoided: number }[];
+}
+export interface TargetPin {
+  id: number; host: string; port: number; pinned_ips: string[]; version: number;
+  state: string; name_only: boolean; approved_by: string;
+}
+export interface TargetExemption { host: string; port: number; note?: string }

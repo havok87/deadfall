@@ -201,7 +201,10 @@ class Scheduler:
             existing = await pool().fetchval(
                 "SELECT conversation_id FROM agent_trigger_fires WHERE id=ANY($1::bigint[]) AND conversation_id IS NOT NULL ORDER BY id LIMIT 1",
                 durable_ids) if durable_ids else None
-            conv = {"id": existing} if existing else await insert("conversations", {"agent_key": agent_key, "title": group[0]["title"]})
+            gated = any([bool(await pool().fetchval("SELECT target_gate FROM tasks WHERE id=$1", int(item["task_id"])))
+                         for item in group if item.get("task_id")])
+            conv = {"id": existing} if existing else await insert("conversations", {
+                "agent_key": agent_key, "title": group[0]["title"], "target_gate": gated})
             if durable_ids:
                 await pool().execute(
                     "UPDATE agent_trigger_fires SET conversation_id=$3 WHERE id=ANY($1::bigint[]) AND lease_token=$2",

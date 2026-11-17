@@ -23,6 +23,7 @@ dependencies = [
     "aiofiles>=24",
     "mcp>=1.26,<2",
     "zstandard>=0.23",
+    "backports.zstd>=1.0; python_version < '3.14'",
     "pyyaml>=6",
     "publicsuffix2>=2.20191221",
     "idna>=3",

@@ -2,11 +2,29 @@
 
 from pathlib import Path
 import ssl
+from urllib.parse import urlsplit, urlunsplit
+import base64
 
 from deadfall.db.settings import get_setting
 
 _recording_proxy = ""
 _ca_cert = ""
+PACE_USER = "deadfall-pace"
+
+
+def mark_proxy(proxy):
+    parsed = urlsplit(proxy)
+    if parsed.hostname and parsed.username is None:
+        return urlunsplit(parsed._replace(netloc=f"{PACE_USER}:{PACE_USER}@" + parsed.netloc))
+    return proxy
+
+
+def is_pace_marker(value):
+    try:
+        scheme, encoded = (value or "").strip().split(None, 1)
+        return scheme.lower() == "basic" and base64.b64decode(encoded, validate=True).decode().split(":")[0] in (PACE_USER, "artex-pace")
+    except (ValueError, UnicodeError):
+        return False
 
 
 def configure(recording_proxy: str = "", ca_cert: str = "") -> None:
@@ -29,10 +47,12 @@ async def bash_proxy_env(task_id=None, work_dir=None) -> dict[str, str]:
     proxy = await execution_proxy(task_id, work_dir)
     if not proxy:
         return {}
-    result = {name: proxy for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    captured = _uses_recording(proxy) and _ca_cert and Path(_ca_cert).is_file()
+    selected = mark_proxy(proxy) if captured else proxy
+    result = {name: selected for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
                                       "http_proxy", "https_proxy", "all_proxy")}
     result["NODE_USE_ENV_PROXY"] = "1"
-    if _uses_recording(proxy) and _ca_cert and Path(_ca_cert).is_file():
+    if captured:
         result.update({name: _ca_cert for name in (
             "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "GIT_SSL_CAINFO", "NODE_EXTRA_CA_CERTS",
         )})

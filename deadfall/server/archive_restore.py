@@ -11,6 +11,10 @@ from deadfall.server.archive_codec import json_default
 
 async def insert_row(conn, table, row, *, shared=False):
     schema = await columns(table)
+    if table in ("llm_usage", "llm_records"):
+        # Portable archives created before normalization must retain legacy
+        # pricing, even though new writes now default to normalized_v1.
+        row = {"usage_semantics": "legacy", **row}
     fields = {key: value for key, value in row.items() if key in schema}
     if not fields:
         return

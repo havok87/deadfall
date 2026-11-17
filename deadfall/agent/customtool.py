@@ -48,8 +48,10 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
         verify = await execution_ssl_context(task_id, work_dir, proxy=proxy)
         headers = {k: render(v, params) for k, v in spec.get("headers", {}).items()}
         headers.update(await execution_headers(task_id, work_dir, proxy=proxy))
+        from deadfall.egress import transport
         async with httpx.AsyncClient(
-            proxy=proxy or None, timeout=timeout, follow_redirects=True, verify=verify
+            transport=transport("custom:" + json.dumps(spec, sort_keys=True), proxy=proxy or None, verify=verify),
+            timeout=timeout, follow_redirects=True, trust_env=False,
         ) as client:
             try:
                 resp = await client.request(
@@ -74,6 +76,9 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
         env.update(await bash_proxy_env(work_dir=work_dir))
         if recording_proxy:
             proxy = recording_proxy if "://" in recording_proxy else "http://" + recording_proxy
+            from deadfall.agent.egress import _uses_recording, _ca_cert, mark_proxy
+            if _uses_recording(proxy) and _ca_cert and Path(_ca_cert).is_file():
+                proxy = mark_proxy(proxy)
             env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy, http_proxy=proxy, https_proxy=proxy)
         if kind == "script":
             import sys
@@ -98,7 +103,10 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
             command = spec.get("command", "")
             if not command.strip():
                 return {"output": "command is empty", "is_error": True}
-            argv = ["/bin/sh", "-c", render(command, params, shlex.quote)]
+            rendered = render(command, params, shlex.quote)
+            from deadfall.intercept.targets import check
+            await check("bash", {"command": rendered})
+            argv = ["/bin/sh", "-c", rendered]
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=directory,

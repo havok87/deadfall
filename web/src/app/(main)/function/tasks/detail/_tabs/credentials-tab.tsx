@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import { CopyIcon, EyeIcon, EyeOffIcon, PlusIcon, TrashIcon } from "lucide-react";
@@ -27,7 +28,7 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   const [adding, setAdding] = React.useState(false);
 
   const load = React.useCallback(() => {
-    api
+    return api
       .taskCredentials(taskId)
       .then((r) => {
         setItems(r);
@@ -37,10 +38,9 @@ export function CredentialsTab({ taskId }: { taskId: string }) {
   }, [taskId]);
 
   React.useEffect(() => {
-    load();
     // Agent runs can record credentials mid-task; a light poll keeps the tab current.
-    const timer = setInterval(load, 15000);
-    return () => clearInterval(timer);
+    const timer = setVisibleInterval(load, 15000, true);
+    return () => timer?.();
   }, [load]);
 
   async function add() {

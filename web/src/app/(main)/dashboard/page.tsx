@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import Link from "next/link";
@@ -171,11 +172,10 @@ export default function DashboardPage() {
         loading = false;
       }
     };
-    void load();
-    const t = setInterval(load, 5000);
+    const t = setVisibleInterval(load, 5000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, []);
 
@@ -210,11 +210,10 @@ export default function DashboardPage() {
         loading = false;
       }
     };
-    void load();
-    const timer = setInterval(load, 5000);
+    const timer = setVisibleInterval(load, 5000, true);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer?.();
     };
   }, []);
 
@@ -246,11 +245,10 @@ export default function DashboardPage() {
         /* transient errors */
       }
     };
-    void load();
-    const t = setInterval(load, 15000);
+    const t = setVisibleInterval(load, 15000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, []);
 

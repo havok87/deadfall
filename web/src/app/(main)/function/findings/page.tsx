@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import Link from "next/link";
@@ -559,22 +560,22 @@ export default function FindingsPage() {
   React.useEffect(() => {
     if (!preferencesHydrated) return;
     void activeRetestFingerprint; // including the non-polling asset view, refresh triage status after a retest finishes.
-    const refresh = () => {
+    const refresh = async () => {
       if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
+        if (!flatStateRef.current.loading) await loadFlat();
         return;
       }
-      void refreshGroups();
+      const requests = [refreshGroups()];
       for (const key of expandedGroupsRef.current) {
         if (!visibleGroupKeysRef.current.has(key)) continue;
         const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+        if (state?.loaded && !state.loading) requests.push(loadGroup(key, state.page, state.pageSize));
       }
+      await Promise.allSettled(requests);
     };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
+    if (view === "asset") { void refresh(); return; }
+    const timer = setVisibleInterval(refresh, 5000, true);
+    return () => timer?.();
   }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
 
   React.useEffect(() => {
@@ -593,7 +594,7 @@ export default function FindingsPage() {
   React.useEffect(() => {
     let alive = true;
     const load = () => {
-      api
+      return api
         .findingStats()
         .then((s) => {
           if (alive) {
@@ -605,11 +606,10 @@ export default function FindingsPage() {
           // Keep the previous aggregate snapshot until the next poll.
         });
     };
-    load();
-    const t = setInterval(load, 5000);
+    const t = setVisibleInterval(load, 5000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, []);
 

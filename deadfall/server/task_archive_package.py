@@ -24,6 +24,7 @@ OWNED = {
     "llm_records": ("task_id", "text_task"),
     "llm_usage": ("task_id", "text_task"),
     "intercept_pending": ("task_id", "text_task"),
+    "target_pins": ("task_id", "task"),
     "tool_usage": ("task_id", "task"),
     "skill_usage": ("task_id", "task"),
     "exploration_nodes": ("exploration_id", "exp"),
@@ -320,6 +321,7 @@ async def _create_archive(task_id: int, data_dir: str, payload: Path) -> str:
             "coverage_ledger_history",
             "task_credentials",
             "task_intercept_rules",
+            "target_pins",
         ):
             await conn.execute(f"DELETE FROM {table} WHERE task_id=$1", task_id)
         await conn.execute("DELETE FROM activity WHERE exploration_id=$1", eid)

@@ -43,6 +43,17 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             stack.push_async_callback(close_pool)
             await ensure_schema()
         await ensure_defaults()
+        from deadfall.egress import load_profile, reporter
+        import asyncio
+
+        await load_profile()
+        noise_reporter = asyncio.create_task(reporter())
+
+        async def stop_noise_reporter():
+            noise_reporter.cancel()
+            await asyncio.gather(noise_reporter, return_exceptions=True)
+
+        stack.push_async_callback(stop_noise_reporter)
         from deadfall.server.task_file_operations import recover as recover_task_files
 
         await recover_task_files(app.state.data_dir)
@@ -197,6 +208,8 @@ def create_app(
     from deadfall.server.routes_workspace import router as workspace_router
 
     app.include_router(auth_router)
+    from deadfall.server.routes_target_gate import router as target_router
+    app.include_router(target_router)
     app.include_router(archives_router)
     app.include_router(sync_router)
     app.include_router(finding_traffic_router)

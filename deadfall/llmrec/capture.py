@@ -100,6 +100,7 @@ async def meter(profile, messages, system, tools, chunks, started, error, *, wir
         "cache_read": cache_read,
         "cache_write": cache_write,
         "status": "error" if error else "ok",
+        "usage_semantics": "normalized_v1",
     }
     await insert("llm_usage", data)
     response_text = "".join(getattr(chunk, "delta_text", "") or "" for chunk in chunks)

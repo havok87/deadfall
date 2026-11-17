@@ -52,6 +52,24 @@ async def prepare_traffic_evidence(refs):
             req, resp = await traffic.body(ident, "req"), await traffic.body(ident, "resp")
             if req is None or resp is None:
                 raise ValueError(f"traffic body {ident} is no longer available; finding was not registered")
+            resp_head = row["resp_head"]
+            if row.get("stream_kind") == "sse" and (row.get("stream_count") or row.get("stream_error")):
+                resp, truncated = await traffic.sse_evidence(ident)
+                # Captured messages have already been decompressed and parsed.
+                # Preserve their provenance without presenting synthetic framing
+                # as the original compressed/chunked HTTP response.
+                resp_head = "\n".join(
+                    line for line in resp_head.splitlines()
+                    if line.partition(":")[0].strip().lower()
+                    not in {"content-encoding", "content-length", "transfer-encoding"}
+                )
+                truncated |= bool(row.get("stream_dropped_messages") or row.get("stream_dropped_bytes")
+                                  or row.get("stream_error"))
+                resp_head += (
+                    "\nX-Deadfall-Evidence-Format: reconstructed-sse"
+                    f"\nX-Deadfall-Stream-Complete: {int(bool(row.get('stream_complete')))}"
+                    f"\nX-Deadfall-Stream-Truncated: {int(truncated)}"
+                )
             snapshot = normalize_snapshot(
                 {
                     "source_traffic_id": ident,
@@ -61,7 +79,7 @@ async def prepare_traffic_evidence(refs):
                     "status": row["status"],
                     "content_type": row["content_type"],
                     "req_head": row["req_head"],
-                    "resp_head": row["resp_head"],
+                    "resp_head": resp_head,
                     "req_hash": await evidence.store_blob(req),
                     "resp_hash": await evidence.store_blob(resp),
                     "req_len": len(req),

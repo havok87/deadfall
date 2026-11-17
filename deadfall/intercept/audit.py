@@ -92,7 +92,23 @@ async def resolve(ident, status, action, reason, actor, *, approver="", address=
         patch["approver"] = approver
     if address:
         patch["approver_addr"] = address
-    return await pool().fetchrow(
+    async with pool().acquire() as conn, conn.transaction():
+        previous = await conn.fetchrow("SELECT * FROM intercept_pending WHERE id=$1", ident)
+        if previous and previous["decision_source"] == "target":
+            from deadfall.intercept.targets import lock_scope, pin_approval
+            ref = (("task_id", int(previous["task_id"])) if previous["task_id"]
+                   else ("conversation_id", previous["conversation_id"]))
+            await lock_scope(conn, ref)
+            previous = await conn.fetchrow("SELECT * FROM intercept_pending WHERE id=$1 FOR UPDATE", ident)
+            if previous["status"] != "pending":
+                return None
+            if status == "allowed" and action == "allow" and actor == "human":
+                patch["targets"] = await pin_approval(conn, previous, approver or actor)
+            elif action == "allow":
+                # Automatic timeout/fallback cannot approve addresses.
+                action, status = "deny", "timeout"
+                patch.update(effective_action="deny", execution_status="not_executed")
+        return await conn.fetchrow(
         """UPDATE intercept_pending SET status=$2,decided_at=now(),decided_by=$5,
         reason=CASE WHEN $6='' THEN reason ELSE $6 END,
         audit=CASE WHEN audit IS NULL THEN NULL ELSE audit || $3::jsonb ||
@@ -105,7 +121,7 @@ async def resolve(ident, status, action, reason, actor, *, approver="", address=
         action,
         actor,
         text(reason),
-    )
+        )
 
 
 async def complete(ident, run_id, call_id, output, is_error):

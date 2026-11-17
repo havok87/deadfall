@@ -345,6 +345,7 @@ class LLMPool:
         max_tokens: int | None = None,
         temperature: float | None = None,
         strict_preferred: bool = False,
+        context_window_limit: int | None = None,
     ) -> AsyncIterator[Chunk]:
         from deadfall.agent.run_context import current
 
@@ -358,6 +359,12 @@ class LLMPool:
         profile_index = 0
         while profile_index < len(chain):
             profile = chain[profile_index]
+            if context_window_limit is not None:
+                from deadfall.llmpool.context_budget import check_context_budget
+                check_context_budget(
+                    messages, system, tools, min(profile.context_window, context_window_limit),
+                    profile.max_tokens if max_tokens is None else max_tokens,
+                )
             revision = None
             if ctx and ctx.task_id and not preferred:
                 from deadfall.db.connection import pool
@@ -395,6 +402,8 @@ class LLMPool:
                         chunks.append(chunk)
                         emitted = emitted or bool(
                             chunk.delta_text or chunk.thinking or chunk.tool_name or chunk.tool_input_json
+                            or chunk.thinking_signature
+                            or (chunk.content_block and chunk.content_block.get("type") == "redacted_thinking")
                         )
                         yield chunk
                     if not emitted:

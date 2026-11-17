@@ -134,7 +134,22 @@ def tools(store=None):
             result["text"] = raw.decode("utf-8", "ignore")
         return json.dumps(result)
 
+    async def messages(p):
+        ident = p.get("id") or p.get("exchange") or ""
+        if not await get_store().get(ident):
+            raise ValueError("traffic exchange not found")
+        result = await get_store().stream_messages(ident, offset=max(0, int(p.get("offset") or 0)),
+                                                 limit=min(50, max(1, int(p.get("limit") or 20))), preview=1024)
+        return json.dumps(result)
+
     specs = [
+        (
+            "traffic_messages",
+            "Read saved WebSocket/SSE messages without contacting a target. Ordered pages of up to 50 "
+            "messages, 1024-byte previews; use traffic_blob with the blob hash for the remaining captured payload.",
+            {"id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+            ["id"], messages,
+        ),
         (
             "traffic_search",
             "Search recorded traffic for a required host; inspect each match with traffic_get.",

@@ -41,6 +41,7 @@ class TaskCreate(BaseModel):
     plan_quiet_mode: bool = True
     coverage_enabled: bool = True
     seed_first_intent: bool = False
+    target_gate: StrictBool = False
     intercept_rules: list[dict] = Field(default_factory=list)
     credentials: list[dict] = Field(default_factory=list)
 
@@ -76,6 +77,7 @@ class TaskUpdate(BaseModel):
     plan_quiet_mode: Optional[bool] = None
     coverage_enabled: Optional[bool] = None
     pinned: Optional[StrictBool] = None
+    target_gate: Optional[StrictBool] = None
 
     @field_validator("name")
     @classmethod
@@ -147,6 +149,8 @@ def _patch_sets(body: BaseModel, allowed: set[str]) -> tuple[list[str], list[Any
     args: list[Any] = []
     for k, v in body.model_dump(exclude_unset=True).items():
         if k not in allowed:
+            continue
+        if k == "target_gate" and v is None:
             continue
         args.append(json.dumps(v) if isinstance(v, (dict, list)) else v)
         sets.append(f"{k} = ${len(args)}")
@@ -269,6 +273,7 @@ async def update_task(
         "llm_profile_id",
         "plan_quiet_mode",
         "coverage_enabled",
+        "target_gate",
     }
     sets, args = _patch_sets(body, allowed)
     if body.pinned is not None:

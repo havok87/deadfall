@@ -1,5 +1,8 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
+import { StreamMessagesPanel } from "./_components/stream-messages";
+
 import * as React from "react";
 
 import {
@@ -205,7 +208,7 @@ export default function TrafficPage() {
   React.useEffect(() => {
     let alive = true;
     const load = () => {
-      api
+      return Promise.allSettled([api
         .traffic(page, size, hostQ, method, queryQ, {
           body: bodyQ,
           path: pathQ,
@@ -220,7 +223,7 @@ export default function TrafficPage() {
         })
         .catch(() => {
           // Keep the last successful snapshot during transient refresh failures.
-        });
+        }),
       api
         .trafficHosts()
         .then((r) => {
@@ -228,16 +231,16 @@ export default function TrafficPage() {
         })
         .catch(() => {
           // Keep the last successful host list during transient refresh failures.
-        });
+        })]);
     };
-    load();
-    const t = setInterval(() => {
+    if (page !== 0) void load();
+    const t = setVisibleInterval(() => {
       if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
+      return load();
+    }, 5000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
 
@@ -764,9 +767,10 @@ export default function TrafficPage() {
                 </Button>
               </SheetHeader>
               <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className="mx-5 mt-4 grid w-auto grid-cols-2">
+                <TabsList className={`mx-5 mt-4 grid w-auto ${detail?.stream_kind ? "grid-cols-3" : "grid-cols-2"}`}>
                   <TabsTrigger value="request">Request</TabsTrigger>
                   <TabsTrigger value="response">Response</TabsTrigger>
+                  {detail?.stream_kind && <TabsTrigger value="messages">Messages ({detail.stream_count ?? 0})</TabsTrigger>}
                 </TabsList>
                 <TabsContent value="request" className="min-h-0 overflow-auto">
                   {detailLoading ? (
@@ -778,6 +782,9 @@ export default function TrafficPage() {
                     <HttpCodeBlock raw={requestWithHost(detail?.req ?? "", selected)} />
                   )}
                 </TabsContent>
+                {detail?.stream_kind && <TabsContent value="messages" className="min-h-0 overflow-auto">
+                  <StreamMessagesPanel key={selected.id} exchangeId={selected.id} kind={detail.stream_kind} />
+                </TabsContent>}
                 <TabsContent value="response" className="min-h-0 overflow-auto">
                   {detailLoading ? (
                     <div className="flex items-center gap-2 p-5 text-xs text-muted-foreground">

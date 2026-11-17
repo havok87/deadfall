@@ -84,16 +84,10 @@ class ToolCatalog:
         deferred = DeferredTools(reg)
         reg.deferred = deferred
         skills = load_skills(skill_dir) if skill_dir else {}
-        # Empty allowlist = all skills visible, mirroring the MCP-tool default
-        # (an empty allowlist there means allow-all). This prevents the whole
-        # skills feature from silently no-opping on a fresh DB.
-        visible_skills = {
-            name: skill
-            for name, skill in skills.items()
-            if not skill_names or name in skill_names or skill.path.parent.name in skill_names
-        }
-        self.skills = visible_skills
-        gated = {srv for skill in visible_skills.values() for srv in skill.mcp_names}
+        from deadfall.skills.visibility import visible_skills
+        selected = visible_skills(skills, skill_names, visibility.get("skills_configured", False))
+        self.skills = selected
+        gated = {srv for skill in selected.values() for srv in skill.mcp_names}
         existing_servers = {row["id"] for row in mcp_server_rows}
         if gated:
             extra = await pool().fetch("SELECT * FROM mcp_servers WHERE enabled AND name=ANY($1::text[])", list(gated))
@@ -104,7 +98,7 @@ class ToolCatalog:
             tool = reg.get(row["key"])
             if tool and row.get("deferred"):
                 deferred.add(tool, unlocked=True)
-        self._add_skill_tools(reg, visible_skills, deferred, server_tools)
+        self._add_skill_tools(reg, selected, deferred, server_tools)
         if deferred.tools:
             deferred.install()
         from deadfall.agent.orchestration_tools import register as host_tools
@@ -121,7 +115,7 @@ class ToolCatalog:
         if not await get_setting("agent_traffic_binding", AGENT_TRAFFIC_BINDING_DEFAULT):
             reg._tools.pop("bind_finding_traffic", None)
             if agent_key == "reporter":
-                for name in ("traffic_search", "traffic_get", "traffic_blob"):
+                for name in ("traffic_search", "traffic_get", "traffic_blob", "traffic_messages"):
                     reg._tools.pop(name, None)
             for name in ("report_finding", "insert_finding", "add_hint", "add_task_hint"):
                 if tool := reg.get(name):
@@ -275,7 +269,9 @@ class ToolCatalog:
             method = exec_config.get("method", "POST")
             headers = exec_config.get("headers", {})
             timeout = exec_config.get("timeout", 30)
-            async with httpx.AsyncClient(verify=False, follow_redirects=True) as client:
+            from deadfall.egress import transport
+            async with httpx.AsyncClient(transport=transport("custom-legacy", verify=False),
+                                         follow_redirects=True, trust_env=False) as client:
                 resp = await client.request(
                     method,
                     url,

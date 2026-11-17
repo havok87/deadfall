@@ -133,7 +133,11 @@ async def _http_request(params: dict[str, Any]) -> str:
     headers = {**params.get("headers", {}), **await execution_headers(task_id, work_dir, proxy=proxy)}
     body = params.get("body")
     timeout = params.get("timeout", 30)
-    async with httpx.AsyncClient(verify=False, follow_redirects=True, proxy=proxy or None) as client:
+    from deadfall.egress import transport
+    async with httpx.AsyncClient(
+        transport=transport("http_request", proxy=proxy or None, verify=False, retry=False, share=False),
+        follow_redirects=True, trust_env=False,
+    ) as client:
         resp = await client.request(
             method,
             url,

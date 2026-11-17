@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import {
@@ -793,11 +794,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const t = setVisibleInterval(load, 5000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, [taskId]);
 
@@ -816,11 +816,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
           // activity remains a conservative fallback.
         });
     };
-    void load();
-    const timer = setInterval(load, 2000);
+    const timer = setVisibleInterval(load, 2000, true);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId]);
 
@@ -835,11 +834,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const timer = setInterval(load, 10_000);
+    const timer = setVisibleInterval(load, 10_000, true);
     return () => {
       alive = false;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId]);
 
@@ -854,19 +852,18 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const t = setVisibleInterval(load, 5000, true);
     return () => {
       alive = false;
-      clearInterval(t);
+      t?.();
     };
   }, [taskId]);
 
   // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
   const [, setTick] = React.useState(0);
   React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
+    const id = setVisibleInterval(() => setTick((t) => t + 1), 1500);
+    return () => id?.();
   }, []);
 
   // ── first load + single task SSE ────────────────────────────────────────────────
@@ -1058,11 +1055,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           // The next poll retries; Worker controls and transcripts remain available.
         });
-    void load();
-    const timer = setInterval(load, 5000);
+    const timer = setVisibleInterval(load, 5000, true);
     return () => {
       active = false;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId]);
 
@@ -1098,11 +1094,10 @@ export function SessionsTab({ taskId, taskPaused = false }: { taskId: string; ta
         .catch(() => {
           // Polling is best-effort; the next interval retries automatically.
         });
-    void load();
-    const t = setInterval(load, 5000);
+    const t = setVisibleInterval(load, 5000, true);
     return () => {
       active = false;
-      clearInterval(t);
+      t?.();
     };
   }, [taskId]);
 

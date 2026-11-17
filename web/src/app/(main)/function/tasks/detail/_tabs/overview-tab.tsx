@@ -1,5 +1,7 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
+import { TargetApprovals } from "@/components/target-approvals";
 import * as React from "react";
 
 import {
@@ -380,7 +382,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         setFindings(findingsResp);
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
-        api
+        await api
           .taskCoverage(taskId)
           .then((c) => {
             if (!cancelled) setCoverage(c);
@@ -395,20 +397,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       }
     };
 
-    void load();
     void loadScope();
-    void loadTokens();
-    void loadGoals();
-    void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
+    const timer = setVisibleInterval(() => Promise.allSettled([
+      load(), loadTokens(), loadGoals(), loadConstraints(),
+    ]), 3000, true);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      timer?.();
     };
   }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
 
@@ -432,6 +427,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
 
   return (
     <div className="flex flex-col gap-4">
+      <TargetApprovals key={taskId} kind="tasks" id={taskId} />
       {/* Original task description and goal (as filled in at creation), pinned at the top for reference. */}
       <Card>
         <CardHeader>

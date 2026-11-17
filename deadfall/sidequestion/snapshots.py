@@ -103,25 +103,11 @@ def model_info(profile):
 
 
 def _assistant(chunks):
-    text, thinking, calls = "", "", {}
+    from deadfall.llmpool.content import TurnContent
+    content = TurnContent()
     for chunk in chunks:
-        text += chunk.delta_text
-        thinking += chunk.thinking
-        if chunk.tool_name or chunk.tool_use_id or chunk.tool_input_json:
-            item = calls.setdefault(chunk.tool_index or 0, {"id": "", "name": "", "json": ""})
-            item["id"] = chunk.tool_use_id or item["id"]
-            item["name"] = chunk.tool_name or item["name"]
-            item["json"] += chunk.tool_input_json
-    blocks = [{"type": "text", "text": text}] if text else []
-    if thinking:
-        blocks.append({"type": "text", "text": "[Reasoning]\n" + thinking})
-    for item in calls.values():
-        try:
-            params = json.loads(item["json"] or "{}")
-        except ValueError:
-            params = {"incomplete_arguments": item["json"]}
-        blocks.append({"type": "tool_use", "id": item["id"], "name": item["name"], "input": params})
-    return {"role": "assistant", "content": blocks or text}
+        content.add(chunk)
+    return content.message()
 
 
 async def checkpoint(profile, messages, system="", tools=None, max_tokens=None, *, chunks=None):

@@ -1,3 +1,4 @@
+import type { NoiseStatus, TargetPin, TargetExemption, TrafficStreamPage } from "@/lib/types";
 // Real backend client. /api/* is served by the Python backend.
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
@@ -268,6 +269,7 @@ export const api = {
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
+    targetGate?: boolean;
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
   }) =>
@@ -283,6 +285,7 @@ export const api = {
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
+      target_gate: input.targetGate ?? false,
       intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
     }),
@@ -817,6 +820,24 @@ export const api = {
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
         (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
     ),
+  trafficStream: (exchange: string, offset = 0, limit = 50) => get<TrafficStreamPage>(`/traffic/stream?exchange=${encodeURIComponent(exchange)}&offset=${offset}&limit=${limit}`),
+  noiseStatus: () => get<NoiseStatus>("/settings/noise"),
+  targetPins: (kind: "tasks" | "conversations", id: string) => get<{pins: TargetPin[]}>(`/${kind}/${id}/target-pins`),
+  targetGateState: (kind: "tasks" | "conversations", id: string) =>
+    get<{target_gate: boolean; scope: {kind: "tasks" | "conversations"; id: string}}>(`/${kind}/${id}/target-gate`),
+  trafficBlob: async (hash: string) => {
+    const token = getToken();
+    const response = await fetch(`/api/traffic/blob?hash=${encodeURIComponent(hash)}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!response.ok) throw new Error(`Blob read failed (${response.status})`);
+    return new Uint8Array(await response.arrayBuffer());
+  },
+  revokeTargetPin: (kind: "tasks" | "conversations", id: string, pin: number) => post<TargetPin>(`/${kind}/${id}/target-pins/${pin}/revoke`, {}),
+  targetExemptions: () => get<{exemptions: TargetExemption[]; derived: TargetExemption[]; digest: string}>("/target-gate/exemptions"),
+  setTargetExemptions: (exemptions: TargetExemption[]) => put("/target-gate/exemptions", {exemptions}),
+  targetExemptionHistory: () => get<{changes: {id: number; exemptions: TargetExemption[]; changed_by: string; changed_at: string}[]}>("/target-gate/exemptions/history"),
+  setTargetGate: (kind: "tasks" | "conversations", id: string, target_gate: boolean) => patch(`/${kind}/${id}/target-gate`, {target_gate}),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   replayRequest: (req: ReplayRequest) => post<ReplayResponse>(`/traffic/replay`, req),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),
@@ -1024,8 +1045,8 @@ export const api = {
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
-  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
-    post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
+  createConversation: (agent_key: string, title = "", llm_profile_id?: number | null, target_gate = false) =>
+    post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null, target_gate }),
   updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
     patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
@@ -1098,9 +1119,9 @@ export const api = {
     get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
     post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
-  setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
-    put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
+  getAgentVisibility: (key: string) => get<AgentDetail["visibility"]>(`/agents/${key}/visibility`),
+  setAgentVisibility: (key: string, patch: { mcp?: number[]; skill?: string[] }) =>
+    put<{ ok: boolean }>(`/agents/${key}/visibility`, patch),
 
   // ---- tools (built-in tool catalog) ----
   tools: () => get<{ tools: Tool[] }>("/tools").then((r) => arr(r.tools)),
@@ -1240,6 +1261,9 @@ export const api = {
   interceptGetOne: (id: number) => get<InterceptPending>(`/intercept/pending/${id}`),
   interceptDecide: (id: number, decision: "allowed" | "denied") =>
     post<{ ok: boolean }>(`/intercept/pending/${id}/decide`, { decision }),
+  interceptBatchDecide: (ids: number[], decision: "allowed" | "denied") =>
+    post<{ decided: number; failed: number; results: { id: number; ok: boolean; error?: string }[] }>(
+      "/intercept/pending/batch-decide", { ids, decision }),
   // No body: the server derives the rule from the stored request, which stays pending.
   interceptAlwaysAllow: (id: number) =>
     post<{ rule: InterceptRule; created: boolean }>(`/intercept/pending/${id}/always-allow`),

@@ -121,6 +121,9 @@ async def get_agent_visibility(agent_id: int) -> dict[str, Any]:
     return {
         "mcp_tools": [r["mcp_tool_name"] for r in mcp_rows if r["mcp_tool_name"]],
         "skills": [r["skill_name"] for r in skill_rows],
+        "skills_configured": bool(await db.fetchval(
+            "SELECT skill_visibility_configured OR EXISTS("
+            "SELECT 1 FROM agent_skill_visibility WHERE agent_id=$1) FROM agents WHERE id=$1", agent_id)),
     }
 
 

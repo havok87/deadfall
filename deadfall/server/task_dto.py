@@ -50,6 +50,12 @@ async def task_dto(task):
             "SELECT source_task_id FROM task_relations WHERE task_id=$1 ORDER BY source_task_id", ident
         )
     ]
+    blocker = await pool().fetchval(
+        "SELECT t.id FROM task_relations r JOIN tasks t ON t.id=r.task_id "
+        "WHERE r.source_task_id=$1 AND t.deleted_at IS NULL AND t.archived_at IS NULL "
+        "ORDER BY t.id LIMIT 1", ident)
+    if blocker is not None:
+        result["archive_blocked_by_task_id"] = str(blocker)
     result["company_ids"] = [
         r["company_id"]
         for r in await pool().fetch("SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company'", ident)

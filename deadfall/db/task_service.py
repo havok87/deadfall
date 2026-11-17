@@ -49,8 +49,8 @@ async def create_task(data: dict) -> dict:
         active = profiles[0] if profiles else None
         task = await db.fetchrow(
             "INSERT INTO tasks(name,category_id,description,goal,exploration_id,company_id,timeout_seconds,"
-            "plan_heartbeat_seconds,plan_quiet_mode,coverage_enabled,llm_rotate,llm_profile_id,active_llm_profile_id) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12) RETURNING *",
+            "plan_heartbeat_seconds,plan_quiet_mode,coverage_enabled,llm_rotate,llm_profile_id,active_llm_profile_id,target_gate) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13) RETURNING *",
             (data.get("name") or "").strip(),
             data.get("category_id"),
             description,
@@ -63,6 +63,7 @@ async def create_task(data: dict) -> dict:
             data.get("coverage_enabled", True),
             data.get("llm_rotate", False),
             active,
+            data.get("target_gate", False),
         )
         task_id = task["id"]
         for position, profile_id in enumerate(profiles):

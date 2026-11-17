@@ -3163,7 +3163,7 @@ export function agentDetail(key: string): AgentDetail {
     prompt: `You are the DEADFALL "${a.name}".\nGoal: {{.Goal}}\nAsset overview: {{.AssetSummary}}\nRoute hint: {{.RouteHint}}\nProceed with the exploration based on the above and write the results back to the graph via tools.`,
     variables: promptVars,
     versions: promptVersions,
-    visibility: { mcp: [1, 2], skill: ["api-recon", "playwright-cli"] },
+    visibility: { mcp: [1, 2], skill: ["api-recon", "playwright-cli"], skills_configured: true },
     wrapup_prompt: "",
     wrapup_default: "Time/steps are running out; summarize the confirmed findings and mark intent final states.",
     wrapup_max_turns: 0,

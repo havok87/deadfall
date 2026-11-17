@@ -22,6 +22,10 @@ class Chunk:
     tool_index: int | None = None
     tool_input_json: str = ""
     thinking: str = ""
+    thinking_format: str = ""
+    thinking_signature: str = ""
+    content_index: int | None = None
+    content_block: dict[str, Any] | None = None
     finish_reason: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
@@ -94,11 +98,13 @@ def _usage(usage, *, chat=False, anthropic_api=False, **fields):
     details = getattr(usage, "prompt_tokens_details" if chat else "input_tokens_details", None)
     if details:
         cached = getattr(details, "cached_tokens", 0) or 0
+    writes = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    input_tokens = getattr(usage, "prompt_tokens" if chat else "input_tokens", 0) or 0
     return Chunk(
-        input_tokens=getattr(usage, "prompt_tokens" if chat else "input_tokens", 0) or 0,
+        input_tokens=input_tokens + cached + writes if anthropic_api else input_tokens,
         output_tokens=getattr(usage, "completion_tokens" if chat else "output_tokens", 0) or 0,
         cache_read_tokens=cached,
-        cache_write_tokens=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+        cache_write_tokens=writes,
         **fields,
     )
 
@@ -144,7 +150,8 @@ class AnthropicProvider(LLMProvider):
     ) -> AsyncIterator[Chunk]:
         kwargs: dict[str, Any] = {
             "model": model,
-            "messages": messages,
+            "messages": [translated for message in messages
+                         if (translated := _translate_msg_for_anthropic(message)) is not None],
             "max_tokens": max_tokens or 4096,
         }
         kwargs.update(_extra_headers(self.options))
@@ -171,29 +178,42 @@ class AnthropicProvider(LLMProvider):
             response = await self._client.messages.create(**kwargs)
             for index, block in enumerate(response.content):
                 if block.type == "text":
-                    yield Chunk(delta_text=block.text)
+                    yield Chunk(delta_text=block.text, content_index=index)
                 elif block.type == "tool_use":
                     yield Chunk(
                         tool_use_id=block.id,
                         tool_name=block.name,
                         tool_input_json=json.dumps(block.input),
                         tool_index=index,
+                        content_index=index,
                     )
                 elif block.type == "thinking":
-                    yield Chunk(thinking=block.thinking)
-            yield _usage(response.usage, finish_reason=response.stop_reason)
+                    yield Chunk(thinking=block.thinking, thinking_format="anthropic",
+                                thinking_signature=getattr(block, "signature", ""), content_index=index)
+                elif block.type == "redacted_thinking":
+                    yield Chunk(content_block={"type": "redacted_thinking", "data": block.data}, content_index=index)
+            yield _usage(response.usage, anthropic_api=True, finish_reason=response.stop_reason)
             return
-        last_output = 0
+        # Anthropic usage events are cumulative snapshots, with optional final
+        # input/cache echoes. Merge raw buckets before normalizing input.
+        usage_state = {name: 0 for name in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")}
+        emitted_usage = {name: 0 for name in ("input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens")}
         async with self._client.messages.stream(**kwargs) as stream:
             async for event in stream:
                 chunk = _map_anthropic_event(event)
                 if chunk is not None:
-                    if event.type == "message_delta":
-                        cumulative = chunk.output_tokens
-                        chunk.output_tokens = max(0, cumulative - last_output)
-                        last_output = cumulative
-                    elif event.type == "message_start":
-                        last_output = chunk.output_tokens
+                    if event.type in ("message_start", "message_delta"):
+                        usage = getattr(event.message, "usage", None) if event.type == "message_start" else event.usage
+                        for name in usage_state:
+                            value = getattr(usage, name, None)
+                            if value is not None:
+                                usage_state[name] = max(usage_state[name], value)
+                        from types import SimpleNamespace
+                        totals = _usage(SimpleNamespace(**usage_state), anthropic_api=True)
+                        for name, previous in emitted_usage.items():
+                            value = getattr(totals, name)
+                            setattr(chunk, name, value - previous)
+                            emitted_usage[name] = value
                     yield chunk
 
     async def close(self) -> None:
@@ -209,19 +229,27 @@ def _map_anthropic_event(event: Any) -> Chunk | None:
                 tool_use_id=block.id,
                 tool_name=block.name,
                 tool_index=event.index,
+                content_index=event.index,
                 tool_input_json=json.dumps(block.input) if getattr(block, "input", None) else "",
             )
         if block.type == "thinking":
-            return Chunk(thinking=block.thinking or "")
+            return Chunk(content_index=event.index, content_block={
+                "type": "thinking", "thinking": block.thinking or "", "signature": getattr(block, "signature", "") or ""})
+        if block.type == "redacted_thinking":
+            return Chunk(content_index=event.index, content_block={"type": "redacted_thinking", "data": block.data})
+        if block.type == "text" and block.text:
+            return Chunk(delta_text=block.text, content_index=event.index)
         return None
     if t == "content_block_delta":
         d = event.delta
         if d.type == "text_delta":
-            return Chunk(delta_text=d.text)
+            return Chunk(delta_text=d.text, content_index=event.index)
         if d.type == "input_json_delta":
-            return Chunk(tool_input_json=d.partial_json, tool_index=event.index)
+            return Chunk(tool_input_json=d.partial_json, tool_index=event.index, content_index=event.index)
         if d.type == "thinking_delta":
-            return Chunk(thinking=d.thinking)
+            return Chunk(thinking=d.thinking, thinking_format="anthropic", content_index=event.index)
+        if d.type == "signature_delta":
+            return Chunk(thinking_signature=d.signature, thinking_format="anthropic", content_index=event.index)
         return None
     if t == "message_delta":
         return Chunk(
@@ -231,8 +259,21 @@ def _map_anthropic_event(event: Any) -> Chunk | None:
     if t == "message_start":
         usage = getattr(event.message, "usage", None)
         if usage:
-            return _usage(usage)
+            return _usage(usage, anthropic_api=True)
     return None
+
+
+def _translate_msg_for_anthropic(message):
+    content = message.get("content")
+    if message.get("role") != "assistant" or not isinstance(content, list):
+        return message
+    # Generic reasoning is retained in durable history, not forged into native
+    # signed state. Also handle unsigned thinking saved by older versions.
+    translated = [block for block in content if block.get("type") != "reasoning"
+                  and not (block.get("type") == "thinking" and not block.get("signature"))]
+    if not translated:
+        return None
+    return {**message, "content": translated}
 
 
 class OpenAIProvider(LLMProvider):
@@ -394,6 +435,10 @@ def _translate_msg_for_openai(msg: dict[str, Any]) -> dict[str, Any]:
             for tr in tool_results
         ]
 
+    if msg.get("role") == "assistant" and any(b.get("type") in ("reasoning", "thinking", "redacted_thinking") for b in content):
+        # Provider-specific signatures remain in durable history. OpenAI only
+        # receives the public text of this assistant turn on a mixed chain.
+        return {**msg, "content": "\n".join(b["text"] for b in content if b.get("type") == "text")}
     return msg
 
 

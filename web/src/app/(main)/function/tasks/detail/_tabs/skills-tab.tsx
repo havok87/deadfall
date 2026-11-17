@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import { Badge } from "@/components/ui/badge";
@@ -153,9 +154,8 @@ export function SkillsTab({ taskId }: { taskId: string }) {
     }
   }, [taskId]);
   React.useEffect(() => {
-    void reload();
-    const timer = setInterval(reload, 5000);
-    return () => clearInterval(timer);
+    const timer = setVisibleInterval(reload, 5000, true);
+    return () => timer?.();
   }, [reload]);
 
   async function changeMode(mode: SkillPolicyMode | "inherit") {

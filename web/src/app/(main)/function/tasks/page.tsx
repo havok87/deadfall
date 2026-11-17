@@ -1,5 +1,6 @@
 "use client";
 
+import { setVisibleInterval } from "@/lib/polling";
 import * as React from "react";
 
 import Link from "next/link";
@@ -457,7 +458,7 @@ export default function TasksPage() {
   const lastRef = React.useRef<string>("");
 
   const load = React.useCallback(() => {
-    api
+    return api
       .tasks()
       .then((r) => {
         const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
@@ -484,10 +485,9 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
+    const i = setVisibleInterval(load, POLL_MS, true);
+    return () => i?.();
   }, [load, loadCategories]);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
@@ -524,8 +524,8 @@ export default function TasksPage() {
   React.useEffect(() => {
     if (!hasRunning) return;
     setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
+    const i = setVisibleInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
+    return () => i?.();
   }, [hasRunning]);
 
   const deleteTask = React.useCallback(
@@ -1693,9 +1693,8 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   }, [onChanged, page, pageSize, query, stateFilter]);
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
+    const timer = setVisibleInterval(load, 2_000, true);
+    return () => timer?.();
   }, [load]);
 
   const selectable = React.useMemo(
@@ -3093,6 +3092,7 @@ function CreateTaskSheet({
   const [heartbeatMin, setHeartbeatMin] = React.useState("10"); // planner heartbeat (minutes); default 10, minimum 10 (matching the backend)
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // dispatch a seed intent at creation so the worker starts without waiting for the first planner round; off by default, standard plan-then-execute
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // asset coverage feature; on by default. Off = no coverage computed/displayed, no scope accumulation, scope-related tools hidden (company links unaffected)
+  const [targetGate, setTargetGate] = React.useState(false);
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // task-level asset intercept rules (this task only, never entering the global table)
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
@@ -3165,6 +3165,7 @@ function CreateTaskSheet({
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
+        targetGate,
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3185,6 +3186,7 @@ function CreateTaskSheet({
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
+      setTargetGate(false);
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3306,6 +3308,13 @@ function CreateTaskSheet({
                 aria-required
                 aria-invalid={creating && !goal.trim() ? true : undefined}
               />
+            </div>
+            <div className="grid gap-2">
+              <label className="flex items-center justify-between gap-3 text-sm" htmlFor="new-task-target-gate">
+                Require approval for new targets
+                <Switch id="new-task-target-gate" checked={targetGate} onCheckedChange={setTargetGate} disabled={creating} />
+              </label>
+              <p className="text-xs text-muted-foreground">Applies from the first action. Approve each new target and its displayed addresses before the agent can contact it.</p>
             </div>
             <Field>
               <FieldLabel htmlFor="source-tasks">Linked tasks</FieldLabel>

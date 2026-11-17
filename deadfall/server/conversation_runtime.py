@@ -68,6 +68,14 @@ class ConversationRuntime:
         operator_message = original_message
         original_message = message if original_message is None else original_message
         async with self._start_lock:
+            from deadfall.server.conversation_scope import conversation_binding
+            owner, segment = await conversation_binding(ident)
+            if owner:
+                if task_id is not None and task_id != owner:
+                    raise ValueError("conversation belongs to a different task")
+                task_id = owner
+                if main_seg is None:
+                    main_seg = segment
             if task_id:
                 task = await get("tasks", task_id)
                 unavailable = await pool().fetchval(
@@ -169,6 +177,12 @@ class ConversationRuntime:
         session = None
         status, error = "completed", ""
         try:
+            from deadfall.agent.transcript import load_messages
+            history = await pool().fetch(
+                "SELECT detail FROM conversation_activities WHERE conversation_id=$1 AND kind='message' ORDER BY id",
+                ident,
+            )
+            messages = load_messages(row["detail"] for row in history[:-1])
             agent = await get("agents", conv["agent_key"], key_column="key")
             if not agent or not agent["enabled"]:
                 raise ValueError("agent is unavailable")
@@ -191,12 +205,8 @@ class ConversationRuntime:
                     "SELECT * FROM tools WHERE NOT system AND enabled AND agents ? $1", agent["key"]
                 )
             ]
-            skills = [
-                r["skill_name"]
-                for r in await pool().fetch(
-                    "SELECT skill_name FROM agent_skill_visibility WHERE agent_id=$1 AND enabled", agent["id"]
-                )
-            ]
+            from deadfall.db.task_context import get_agent_visibility
+            visibility = await get_agent_visibility(agent["id"])
             registry = await catalog.build_registry(
                 agent_key=agent["key"],
                 agent_id=agent["id"],
@@ -206,8 +216,8 @@ class ConversationRuntime:
                 mcp_server_rows=mcp,
                 custom_tool_rows=custom,
                 skill_dir=self.skill_dir,
-                skill_names=skills,
-                visibility={},
+                skill_names=visibility["skills"],
+                visibility=visibility,
             )
             from deadfall.agent.finding_tools import tools as finding_tools
 
@@ -215,18 +225,6 @@ class ConversationRuntime:
                 for tool in finding_tools():
                     if "retest" in tool.name:
                         registry.register(tool)
-            history = await pool().fetch(
-                "SELECT detail FROM conversation_activities WHERE conversation_id=$1 AND kind='message' ORDER BY id",
-                ident,
-            )
-            messages = []
-            for row in history[:-1]:
-                try:
-                    msg = json.loads(row["detail"] or "")
-                    if isinstance(msg, dict) and msg.get("role") in ("user", "assistant"):
-                        messages.append(msg)
-                except ValueError:
-                    pass
             try:
                 system = await load_template(agent["key"])
             except KeyError:
@@ -234,6 +232,8 @@ class ConversationRuntime:
             variables = await runtime_variables(data_dir=self.data_dir, task=task)
             variables["agent_key"] = agent["key"]
             system = render(system, variables)
+            from deadfall.egress import prompt as noise_prompt
+            system += "\n\n" + noise_prompt()
             if catalog.prompt_additions:
                 system += catalog.prompt_additions
             if task:

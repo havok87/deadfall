@@ -40,6 +40,8 @@ async def list_conversations(agent_key: str = ""):
 
 @router.post("/conversations")
 async def create_conversation(body: dict):
+    if "target_gate" in body and type(body["target_gate"]) is not bool:
+        raise HTTPException(400, "target_gate must be boolean")
     key = str(body.get("agent_key", "assistant")).strip()
     title = str(body.get("title") or "").strip()
     if len(title) > 200 or len(key) > 100:
@@ -49,7 +51,8 @@ async def create_conversation(body: dict):
     profile = int(body["llm_profile_id"]) if body.get("llm_profile_id") else None
     if profile and not await get("llm_profiles", profile):
         raise HTTPException(400, "profile not found")
-    return await insert("conversations", {"agent_key": key, "title": title, "llm_profile_id": profile})
+    return await insert("conversations", {"agent_key": key, "title": title, "llm_profile_id": profile,
+                                        "target_gate": body.get("target_gate", False)})
 
 
 @router.get("/conversations/{ident}")
@@ -61,6 +64,10 @@ async def get_conversation(ident: int):
 async def edit_conversation(ident: int, body: dict):
     existing = await conversation(ident)
     data = {}
+    if "target_gate" in body:
+        if type(body["target_gate"]) is not bool:
+            raise HTTPException(400, "target_gate must be boolean")
+        data["target_gate"] = body["target_gate"]
     if "title" in body:
         data["title"] = str(body["title"]).strip()
         if len(data["title"]) > 200:

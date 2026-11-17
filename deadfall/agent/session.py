@@ -53,6 +53,7 @@ class AgentSession:
     _tool_query: str = field(default="", init=False, repr=False)
     _settling: bool = field(default=False, init=False, repr=False)
     _budget_settling: bool = field(default=False, init=False, repr=False)
+    _last_assistant: dict | None = field(default=None, init=False, repr=False)
 
     def _budget(self):
         from deadfall.agent.run_context import current
@@ -79,9 +80,17 @@ class AgentSession:
         marker = metered_attempts.set(attempts)
         tokens = 0
         try:
+            messages, tools = model_messages(self.messages), self._schemas() or None
+            options = {}
+            if self._model_compaction is not None:
+                from deadfall.llmpool.context_budget import check_context_budget
+                if isinstance(self.pool, LLMPool):
+                    options["context_window_limit"] = self.max_context_tokens
+                else:
+                    check_context_budget(messages, self.system_prompt, tools, self.max_context_tokens)
             async for chunk in self.pool.complete(
-                model_messages(self.messages), system=self.system_prompt,
-                tools=self._schemas() or None, preferred=self.preferred_profile,
+                messages, system=self.system_prompt, tools=tools,
+                preferred=self.preferred_profile, **options,
             ):
                 tokens += chunk.input_tokens + chunk.output_tokens
                 yield chunk
@@ -163,7 +172,10 @@ class AgentSession:
             profiles = await self.pool.candidates(self.preferred_profile, rotate=False)
             profile = profiles[0]
             overhead = (len(self.system_prompt) + len(json.dumps(self.registry.schemas(), default=str))) // 4
-            self.max_context_tokens = max(1, profile.context_window - profile.max_tokens - overhead)
+            self.max_context_tokens = (
+                profile.context_window if self._model_compaction is not None
+                else max(1, profile.context_window - profile.max_tokens - overhead)
+            )
         if self._model_compaction is None:
             self.messages = compact_messages(self.messages, self.max_context_tokens)
 
@@ -243,7 +255,7 @@ class AgentSession:
             final_text = text
 
             if not tool_calls:
-                self._append_message({"role": "assistant", "content": text})
+                self._append_message(self._last_assistant or {"role": "assistant", "content": text})
                 if self.hooks:
                     prevent, errors, _ = self.hooks.stop(self.messages)
                     if prevent and errors:
@@ -269,7 +281,7 @@ class AgentSession:
                         "input": tc["input"],
                     }
                 )
-            self._append_message({"role": "assistant", "content": assistant_content})
+            self._append_message(self._last_assistant or {"role": "assistant", "content": assistant_content})
 
             tool_results = await self._execute_tools(tool_calls)
             self._append_message(
@@ -331,46 +343,24 @@ class AgentSession:
 
             await self._compact()
 
-            text_parts: list[str] = []
-            tool_calls: list[dict[str, Any]] = []
-            current_tool: dict[str, Any] | None = None
-            indexed_tools: dict[int, dict] = {}
+            from deadfall.llmpool.content import TurnContent
+            assembled = TurnContent()
 
             async for chunk in self._complete():
                 self.usage.input_tokens += chunk.input_tokens
                 self.usage.output_tokens += chunk.output_tokens
 
+                assembled.add(chunk)
                 if chunk.delta_text:
-                    text_parts.append(chunk.delta_text)
                     yield chunk
-
-                if chunk.tool_name:
-                    current_tool = {
-                        "id": chunk.tool_use_id or "",
-                        "name": chunk.tool_name,
-                        "input_json": chunk.tool_input_json,
-                    }
-                    tool_calls.append(current_tool)
-                    if chunk.tool_index is not None:
-                        indexed_tools[chunk.tool_index] = current_tool
-                elif chunk.tool_input_json and (current_tool := indexed_tools.get(chunk.tool_index, current_tool)):
-                    current_tool["input_json"] += chunk.tool_input_json
 
                 if chunk.thinking:
                     yield chunk
 
-            text = "".join(text_parts)
-
-            parsed_calls = []
-            for tc in tool_calls:
-                try:
-                    inp = json.loads(tc["input_json"]) if tc["input_json"] else {}
-                except json.JSONDecodeError:
-                    inp = None
-                parsed_calls.append({"id": tc["id"], "name": tc["name"], "input": inp})
+            parsed_calls = assembled.calls
 
             if not parsed_calls:
-                self._append_message({"role": "assistant", "content": text})
+                self._append_message(assembled.message())
                 if self.hooks:
                     prevent, errors, _ = self.hooks.stop(self.messages)
                     if prevent and errors:
@@ -384,19 +374,7 @@ class AgentSession:
                 self.stop_reason = "completed"
                 break
 
-            assistant_content: list[dict[str, Any]] = []
-            if text:
-                assistant_content.append({"type": "text", "text": text})
-            for tc in parsed_calls:
-                assistant_content.append(
-                    {
-                        "type": "tool_use",
-                        "id": tc["id"],
-                        "name": tc["name"],
-                        "input": tc["input"],
-                    }
-                )
-            self._append_message({"role": "assistant", "content": assistant_content})
+            self._append_message(assembled.message())
 
             tool_results = await self._execute_tools(parsed_calls)
             self._append_message({"role": "user", "content": tool_results})
@@ -405,39 +383,17 @@ class AgentSession:
             self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"
 
     async def _llm_turn(self) -> tuple[str, list[dict[str, Any]]]:
-        text_parts: list[str] = []
-        tool_calls: list[dict[str, Any]] = []
-        current_tool: dict[str, Any] | None = None
-        indexed_tools: dict[int, dict] = {}
+        from deadfall.llmpool.content import TurnContent
+        assembled = TurnContent()
+        self._last_assistant = None
 
         async for chunk in self._complete():
             self.usage.input_tokens += chunk.input_tokens
             self.usage.output_tokens += chunk.output_tokens
 
-            if chunk.delta_text:
-                text_parts.append(chunk.delta_text)
-            if chunk.tool_name:
-                current_tool = {
-                    "id": chunk.tool_use_id or "",
-                    "name": chunk.tool_name,
-                    "input_json": chunk.tool_input_json,
-                }
-                tool_calls.append(current_tool)
-                if chunk.tool_index is not None:
-                    indexed_tools[chunk.tool_index] = current_tool
-            elif chunk.tool_input_json and (current_tool := indexed_tools.get(chunk.tool_index, current_tool)):
-                current_tool["input_json"] += chunk.tool_input_json
-
-        text = "".join(text_parts)
-        parsed = []
-        for tc in tool_calls:
-            try:
-                inp = json.loads(tc["input_json"]) if tc["input_json"] else {}
-            except json.JSONDecodeError:
-                inp = None
-            parsed.append({"id": tc["id"], "name": tc["name"], "input": inp})
-
-        return text, parsed
+            assembled.add(chunk)
+        self._last_assistant = assembled.message()
+        return assembled.text, assembled.calls
 
     async def _execute_tools(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from deadfall.agent.run_context import scope
@@ -479,11 +435,14 @@ class AgentSession:
                     )
                     continue
             if not isinstance(inp, dict):
+                error = "error: tool arguments must be a valid JSON object"
+                if "invalid_input" in tc:
+                    error += "\nReceived arguments: " + tc["invalid_input"][:4000]
                 results.append(
                     {
                         "type": "tool_result",
                         "tool_use_id": tc["id"],
-                        "content": "error: tool arguments must be a valid JSON object",
+                        "content": error,
                         "is_error": True,
                     }
                 )
