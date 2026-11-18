@@ -44,3 +44,4 @@ audit/
 .playwright-cli/
 integration_tests/
 /docs/
+/tests/
