@@ -35,7 +35,7 @@ skill library. Skills that depend on additional scanners or remote MCP servers r
 those tools or connections to be configured.
 
 The optional tools image supplies Nmap, Dalfox, BBOT and Playwright/Chromium
-alongside DEADFALL's existing extra tools. See [current operations](docs/operations.md)
+alongside DEADFALL's existing extra tools. See the [README](README.md#tool-deployment-and-packaging)
 for its build command, offline capability checks, runtime options, source
 installation, backup/restore, migration and release procedures.
 
