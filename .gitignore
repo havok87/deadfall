@@ -43,3 +43,4 @@ audit/
 .dockerignore
 .playwright-cli/
 integration_tests/
+/docs/
