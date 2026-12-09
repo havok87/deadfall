@@ -76,7 +76,7 @@ TOOLS = [
     tool("alterx", "Generate subdomain permutations for a domain.",
          "printf '%s' {domain} | alterx -silent", {"domain": "Root domain"}),
     tool("interactsh_client", "Register an interactsh OOB client and listen ~15s for interactions.",
-         "timeout 15 interactsh-client -json -v", {}, timeout_ms=20000),
+         "timeout 15 interactsh-client -json -v || true", {}, timeout_ms=20000),
     tool("ffuf", "Content discovery: fuzz a URL (put FUZZ where the path varies) "
                  "against the OneListForAll micro wordlist (~38k); filters common "
                  "hit codes. For deeper fuzzing use bash with "
@@ -99,6 +99,32 @@ TOOLS = [
          "masscan {host} -p1-1000 --rate 1000", {"host": "Target host or IP"}, timeout_ms=300000),
     tool("wafw00f", "Fingerprint the WAF protecting a URL.",
          "wafw00f {url}", {"url": "Target URL"}),
+    # bbot: two separate tools enforcing the skill's mode separation.
+    # Never mix passive and active modules in one run (see skills/bbot-recon/SKILL.md).
+    tool("bbot_passive",
+         "bbot passive recon (Mode P): subdomain enum via third-party sources only — "
+         "target is never contacted. Modules: crt, crt_db, certspotter, dnsdumpster, "
+         "hackertarget, anubisdb, rapiddns, subdomaincenter, urlscan, wayback, asn, shodan_idb. "
+         "Output written to /app/data/bbot/<scan_name>/; ingest with ingest_bbot afterwards. "
+         "Use for programs banning scanners or when active scanning is not permitted.",
+         "bbot -s {domain} "
+         "-m crt,crt_db,certspotter,dnsdumpster,hackertarget,anubisdb,rapiddns,subdomaincenter,urlscan,wayback,asn,shodan_idb "
+         "-om json,txt -o /app/data/bbot -n {scan_name} -y --no-deps 2>&1",
+         {"domain": "Root domain to enumerate, e.g. example.com",
+          "scan_name": "Short label for this scan, e.g. passive-subdoms"},
+         timeout_ms=1800000),
+    tool("bbot_active",
+         "bbot active-safe recon (Mode A): adds DNS resolution, subdomain-takeover checks "
+         "(baddns), TLS certs, robots/securitytxt, oauth, graphql introspection, badsecrets, "
+         "and the http spider on top of passive modules. Only use when the program explicitly "
+         "allows active scanning. Never mix with passive-only runs.",
+         "bbot -t {domain} "
+         "-m dnsresolve,dnscommonsrv,baddns,baddns_direct,sslcert,robots,securitytxt,"
+         "oauth,graphql_introspection,fingerprintx,badsecrets,retirejs "
+         "-om json,txt -o /app/data/bbot -n {scan_name} -y --no-deps 2>&1",
+         {"domain": "In-scope domain or host to scan, e.g. example.com",
+          "scan_name": "Short label for this scan, e.g. active-safe"},
+         timeout_ms=1800000),
 ]
 
 

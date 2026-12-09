@@ -556,6 +556,26 @@ install_linux() {
   # and naabu SYN mode. cap_add on the container (docker-compose.tools.yml)
   # supplies the bounding set; these file caps let the unprivileged exec use it.
   attempt rawcaps     0 grant_raw_caps
+
+  # Nuclei community templates — required for nuclei to find anything.
+  # Downloaded at image build time so every container starts with templates.
+  attempt nuclei-templates 0 install_nuclei_templates
+}
+
+install_nuclei_templates() {
+  # nuclei -update-templates fetches projectdiscovery/nuclei-templates from
+  # GitHub and writes them to the nuclei user's home templates directory.
+  # Run as the app user (uid 1000 / deadfall) so the path matches the runtime.
+  local app_user="${APP_USER:-deadfall}"
+  if id "$app_user" >/dev/null 2>&1; then
+    su -s /bin/sh "$app_user" -c "nuclei -update-templates -disable-update-check 2>&1" \
+      | grep -Ei "template|download|update|error|ERR" | tail -5 || true
+  else
+    nuclei -update-templates -disable-update-check 2>&1 | grep -Ei "template|download|update|error" | tail -5 || true
+  fi
+  # Verify at least some templates landed
+  local tdir; tdir=$(find /home /root -name "nuclei-templates" -maxdepth 4 -type d 2>/dev/null | head -1)
+  [ -n "$tdir" ] && [ "$(find "$tdir" -name "*.yaml" 2>/dev/null | wc -l | tr -d ' ')" -gt 100 ]
 }
 
 grant_raw_caps() {
