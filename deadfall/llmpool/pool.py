@@ -22,6 +22,7 @@ from deadfall.llmpool.retry import (
     EmptyResponseError,
     RetryPolicy,
     authentication_error,
+    content_policy_refusal,
     quota_exhausted,
     request_error,
     retry_category,
@@ -39,6 +40,8 @@ class ProviderKind(Enum):
     OPENAI = "openai"
     RESPONSES = "openai-responses"
     OLLAMA = "ollama"
+    BEDROCK = "bedrock"
+    BEDROCK_OPENAI = "bedrock-openai"
 
 
 @dataclass
@@ -92,6 +95,11 @@ class LLMProfile:
     session_header_key: str = ""
     user_agent: str = ""
     context_window_k: int = 0
+    cache_affinity: str = "off"
+    cache_affinity_header: str = ""
+    cache_ttl: str = ""
+    auth_mode: str = ""
+    aws_region: str = ""
 
     @property
     def context_window(self):
@@ -167,6 +175,11 @@ class LLMPool:
                 max_tokens=row["max_tokens"],
                 context_window_k=row["context_window_k"],
                 user_agent=row.get("user_agent", "") or "",
+                cache_affinity=row.get("cache_affinity", "off") or "off",
+                cache_affinity_header=row.get("cache_affinity_header", "") or "",
+                cache_ttl=row.get("cache_ttl", "") or "",
+                auth_mode=row.get("auth_mode", "") or "",
+                aws_region=row.get("aws_region", "") or "",
                 **{
                     k: (row[k] or global_proxy) if k == "proxy" else row[k]
                     for k in (
@@ -197,6 +210,11 @@ class LLMPool:
                 previous.thinking_type,
                 previous.session_header_key,
                 previous.user_agent,
+                previous.cache_affinity,
+                previous.cache_affinity_header,
+                previous.cache_ttl,
+                previous.auth_mode,
+                previous.aws_region,
             ) == (
                 profile.kind,
                 profile.model,
@@ -209,6 +227,11 @@ class LLMPool:
                 profile.thinking_type,
                 profile.session_header_key,
                 profile.user_agent,
+                profile.cache_affinity,
+                profile.cache_affinity_header,
+                profile.cache_ttl,
+                profile.auth_mode,
+                profile.aws_region,
             )
             if same_config:
                 profile.breaker = previous.breaker
@@ -279,9 +302,16 @@ class LLMPool:
                 "thinking_type",
                 "session_header_key",
                 "user_agent",
+                "cache_affinity",
+                "cache_affinity_header",
+                "cache_ttl",
+                "auth_mode",
+                "aws_region",
             )
         }
-        if profile.kind == ProviderKind.ANTHROPIC:
+        if profile.kind in (ProviderKind.ANTHROPIC, ProviderKind.BEDROCK):
+            if profile.kind == ProviderKind.BEDROCK and not options.get("auth_mode"):
+                options["auth_mode"] = "bearer"
             provider: LLMProvider = AnthropicProvider(
                 api_key=profile.api_key,
                 base_url=profile.base_url or None,
@@ -519,7 +549,8 @@ class LLMPool:
                 except Exception as exc:
                     failure = exc
                     is_quota = quota_exhausted(exc)
-                    if request_error(exc) and not is_quota:
+                    is_policy = content_policy_refusal(exc)
+                    if request_error(exc) and not is_quota and not is_policy:
                         raise
                     if revision is not None and is_quota:
                         await self._exhaust_task_profile(ctx.task_id, profile.id, revision, exc)
@@ -530,7 +561,7 @@ class LLMPool:
                         if counts[category] < max(1, getattr(profile.retry_policy, f"retry_{category}")):
                             await asyncio.sleep(getattr(profile.retry_policy, f"interval_{category}"))
                             continue
-                    if revision is not None and not emitted and not is_quota and not authentication_error(exc):
+                    if revision is not None and not emitted and not is_quota and not is_policy and not authentication_error(exc):
                         key = (ctx.task_id, profile.id)
                         streak = self._failure_streaks.get(key, 0) + 1
                         self._failure_streaks[key] = streak
@@ -545,9 +576,10 @@ class LLMPool:
                         )
                     if is_quota or authentication_error(exc):
                         profile.breaker.trip()
-                    else:
+                    elif not is_policy:
                         profile.breaker.record_failure()
-                    await self._persist_health(profile, exc)
+                    if not is_policy:
+                        await self._persist_health(profile, exc)
                     if emitted or (revision is None and profile_index == len(chain) - 1):
                         raise
                     last_provider_error = exc

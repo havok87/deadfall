@@ -3094,6 +3094,7 @@ function CreateTaskSheet({
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // dispatch a seed intent at creation so the worker starts without waiting for the first planner round; off by default, standard plan-then-execute
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // asset coverage feature; on by default. Off = no coverage computed/displayed, no scope accumulation, scope-related tools hidden (company links unaffected)
   const [targetGate, setTargetGate] = React.useState(false);
+  const [scannerUserAgent, setScannerUserAgent] = React.useState("");
   const [interceptRules, setInterceptRules] = React.useState<AssetInterceptRuleInput[]>([]); // task-level asset intercept rules (this task only, never entering the global table)
   const [credentials, setCredentials] = React.useState<TaskCredentialInput[]>([]); // test accounts declared at creation (#3); an empty password = the agent registers that account and records it
   // Method 1, file upload: files are staged under drafts/<draftId>/uploads/ before the task is created, and their absolute paths are appended to the description.
@@ -3168,6 +3169,7 @@ function CreateTaskSheet({
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
         targetGate,
+        scannerUserAgent: scannerUserAgent.trim(),
         interceptRules: interceptRules
           .map((r) => ({ ...r, pattern: r.pattern.trim() }))
           .filter((r) => r.pattern !== ""),
@@ -3190,6 +3192,7 @@ function CreateTaskSheet({
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
       setTargetGate(false);
+      setScannerUserAgent("");
       setInterceptRules([]);
       setUploadCount(0);
       draftIdRef.current = "";
@@ -3488,6 +3491,18 @@ function CreateTaskSheet({
                   <p className="text-muted-foreground text-xs">
                     On by default: computes and displays test coverage, shows testing progress on the situational graph, and automatically accumulates the test scope. When off, coverage is no longer computed or displayed,
                     the situational graph shows assets without progress, and agents no longer receive scope-related tools. Disabling does not affect "Linked company asset scope".
+                  </p>
+                </div>
+                <div className="grid gap-2">
+                  <Label htmlFor="scanner-user-agent">Scanner User-Agent (optional)</Label>
+                  <Input
+                    id="scanner-user-agent"
+                    placeholder="Default DEADFALL egress User-Agent (e.g., BugBounty-Handle/1.0)"
+                    value={scannerUserAgent}
+                    onChange={(e) => setScannerUserAgent(e.target.value)}
+                  />
+                  <p className="text-muted-foreground text-xs">
+                    Overrides the User-Agent header sent by built-in web tools and custom tools for this task only (useful for bug bounty programs requiring an identifying User-Agent).
                   </p>
                 </div>
               </CollapsibleContent>

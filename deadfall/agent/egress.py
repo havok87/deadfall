@@ -16,6 +16,26 @@ DEFAULT_TARGET_USER_AGENT = (
 )
 
 
+async def target_user_agent(task_id=None) -> str:
+    """Resolve effective target User-Agent: per-task scanner UA > env > default browser UA."""
+    import os
+
+    if task_id is not None:
+        try:
+            from deadfall.db.connection import pool
+
+            task_ua = await pool().fetchval("SELECT scanner_user_agent FROM tasks WHERE id=$1", int(task_id))
+            if isinstance(task_ua, str) and task_ua.strip():
+                return task_ua.strip()
+        except Exception:
+            pass
+    for env_key in ("DEADFALL_TARGET_USER_AGENT", "ARTEX_TARGET_USER_AGENT"):
+        val = (os.environ.get(env_key) or "").strip()
+        if val:
+            return val
+    return DEFAULT_TARGET_USER_AGENT
+
+
 def mark_proxy(proxy):
     parsed = urlsplit(proxy)
     if parsed.hostname and parsed.username is None:

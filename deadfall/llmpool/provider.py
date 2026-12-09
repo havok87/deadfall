@@ -53,14 +53,16 @@ def ollama_base_url(url: str | None) -> str:
     return base if base.endswith("/v1") else base + "/v1"
 
 
-def _extra_headers(options):
+def _extra_headers(options, *, system="", model=""):
     from deadfall.agent.run_context import current
+    from deadfall.llmpool.cache import affinity_headers
 
     ctx = current.get()
     key = options.get("session_header_key")
     headers = {}
     if key and ctx and ctx.session_id:
         headers[key] = ctx.session_id
+    headers.update(affinity_headers(options, system=system, model=model, ctx=ctx))
     user_agent = validate_user_agent(options.get("user_agent", ""))
     if user_agent:
         headers["User-Agent"] = user_agent
@@ -128,7 +130,12 @@ class LLMProvider(ABC):
 class AnthropicProvider(LLMProvider):
     def __init__(self, api_key: str, base_url: str | None = None, **options) -> None:
         self.options = options
-        kwargs: dict[str, Any] = {"api_key": api_key, "max_retries": 0}
+        auth_mode = str(options.get("auth_mode") or "").strip().lower()
+        kwargs: dict[str, Any] = {"max_retries": 0}
+        if auth_mode == "bearer":
+            kwargs["auth_token"] = api_key
+        else:
+            kwargs["api_key"] = api_key
         if options.get("proxy"):
             kwargs["http_client"] = _anthropic_http_client(options["proxy"])
         if options.get("http_client"):
@@ -148,15 +155,17 @@ class AnthropicProvider(LLMProvider):
         max_tokens: int = 4096,
         temperature: float = 0.0,
     ) -> AsyncIterator[Chunk]:
+        from deadfall.llmpool.cache import anthropic_system_blocks
+
         kwargs: dict[str, Any] = {
             "model": model,
             "messages": [translated for message in messages
                          if (translated := _translate_msg_for_anthropic(message)) is not None],
             "max_tokens": max_tokens or 4096,
         }
-        kwargs.update(_extra_headers(self.options))
+        kwargs.update(_extra_headers(self.options, system=system, model=model))
         if system:
-            kwargs["system"] = system
+            kwargs["system"] = anthropic_system_blocks(system, cache_ttl=str(self.options.get("cache_ttl") or ""))
         if tools:
             kwargs["tools"] = [
                 {
@@ -313,8 +322,10 @@ class OpenAIProvider(LLMProvider):
                 msgs.extend(translated)
             else:
                 msgs.append(translated)
+        from deadfall.llmpool.cache import strip_boundary
+
         if system:
-            msgs = [{"role": "system", "content": system}] + msgs
+            msgs = [{"role": "system", "content": strip_boundary(system)}] + msgs
 
         kwargs: dict[str, Any] = {
             "model": model,
@@ -324,7 +335,7 @@ class OpenAIProvider(LLMProvider):
             "stream": True,
             "stream_options": {"include_usage": True},
         }
-        kwargs.update(_extra_headers(self.options))
+        kwargs.update(_extra_headers(self.options, system=system, model=model))
         if not max_tokens:
             kwargs.pop("max_tokens")
         elif self.options.get("max_tokens_field") == "max_completion_tokens":
@@ -510,10 +521,12 @@ class ResponsesProvider(OpenAIProvider):
                     text.append(block["text"])
             if text:
                 items.append({"role": msg["role"], "content": "\n".join(text)})
+        from deadfall.llmpool.cache import strip_boundary
+
         kwargs = {"model": model, "input": items, "stream": self.options.get("streaming", True)}
-        kwargs.update(_extra_headers(self.options))
+        kwargs.update(_extra_headers(self.options, system=system, model=model))
         if system:
-            kwargs["instructions"] = system
+            kwargs["instructions"] = strip_boundary(system)
         if max_tokens:
             kwargs["max_output_tokens"] = max_tokens
         if self.options.get("reasoning_effort"):

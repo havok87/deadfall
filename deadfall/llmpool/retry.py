@@ -93,6 +93,32 @@ def request_error(exc: Exception) -> bool:
     return isinstance(status, int) and 400 <= status < 500 and status not in (401, 402, 403, 408, 429)
 
 
+def content_policy_refusal(exc: Exception) -> bool:
+    """HTTP 400 content-policy / safety-filter refusals can fail over to another provider (#918)."""
+    status = getattr(exc, "status_code", None)
+    if status != 400:
+        return False
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "content_policy",
+            "content policy",
+            "content filter",
+            "content_filter",
+            "content management policy",
+            "safety system",
+            "safety filter",
+            "prohibited_content",
+            "content_moderation",
+            "usage policy",
+            "inappropriate content",
+            "violates our policies",
+            "output blocked by content filtering",
+        )
+    )
+
+
 def authentication_error(exc: Exception) -> bool:
     """Rejected credentials belong to this profile and may be bypassed."""
     return getattr(exc, "status_code", None) in (401, 403)
@@ -117,6 +143,7 @@ def quota_exhausted(exc: Exception) -> bool:
             "quota_exceeded",
             "quota exceeded",
             "quota exhausted",
+            "quota has been exhausted",
             "exceeded your current quota",
             "billing_hard_limit",
             "billing hard limit",

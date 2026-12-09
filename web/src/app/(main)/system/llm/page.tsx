@@ -57,10 +57,24 @@ const MAX_TOKENS_FIELD_HINTS: Record<string, string> = {
   anthropic: "Only selectable for the openai format. Anthropic's field name is fixed as max_tokens.",
   "openai-responses": "Only selectable for the openai format. The Responses API's field name is fixed as max_output_tokens.",
   ollama: "Only selectable for the openai format. Ollama's field name is fixed as max_tokens.",
+  bedrock: "Only selectable for the openai format. Bedrock Anthropic gateways use max_tokens.",
+  "bedrock-openai": "Only selectable for the openai format. Bedrock OpenAI gateways use max_tokens.",
 };
 // LLM profile formats. The default in the create form is "anthropic"; "ollama" is the
 // keyless local-server format (base URL defaults to http://127.0.0.1:11434/v1).
-type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama";
+type ProfileFormat = "anthropic" | "openai" | "openai-responses" | "ollama" | "bedrock" | "bedrock-openai";
+const CACHE_AFFINITY_OPTIONS: { value: string; label: string }[] = [
+  { value: "off", label: "Off (default)" },
+  { value: "auto", label: "Auto (session → task → prefix)" },
+  { value: "session", label: "Session ID" },
+  { value: "task", label: "Task ID" },
+  { value: "prefix", label: "Prompt prefix hash" },
+];
+const CACHE_TTL_OPTIONS: { value: string; label: string }[] = [
+  { value: NONE, label: "Provider default" },
+  { value: "5m", label: "5 minutes (5m)" },
+  { value: "1h", label: "1 hour (1h)" },
+];
 const OLLAMA_DEFAULT_BASE_URL = "http://127.0.0.1:11434/v1";
 const EFFORT_LEVELS: { value: string; label: string }[] = [
   { value: NONE, label: "Not sent (default)" },
@@ -337,6 +351,10 @@ function ProfileSheet({
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // which field name carries the cap; NONE = max_tokens
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // custom session header name; empty = not sent
   const [userAgent, setUserAgent] = React.useState(""); // custom User-Agent; empty = keep the default UA
+  const [cacheAffinity, setCacheAffinity] = React.useState("off");
+  const [cacheAffinityHeader, setCacheAffinityHeader] = React.useState("");
+  const [cacheTtl, setCacheTtl] = React.useState(NONE);
+  const [affinityPreview, setAffinityPreview] = React.useState<Record<string, string> | null>(null);
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // retry override for this profile; all 0 = follow the global
   const [testing, setTesting] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -350,7 +368,11 @@ function ProfileSheet({
     if (!open) return;
     setName(profile?.name ?? "");
     setFormat(
-      profile?.format === "openai" || profile?.format === "openai-responses" || profile?.format === "ollama"
+      profile?.format === "openai" ||
+        profile?.format === "openai-responses" ||
+        profile?.format === "ollama" ||
+        profile?.format === "bedrock" ||
+        profile?.format === "bedrock-openai"
         ? profile.format
         : "anthropic",
     );
@@ -369,6 +391,10 @@ function ProfileSheet({
     setMaxTokensField(fromStore(profile?.max_tokens_field));
     setSessionHeaderKey(profile?.session_header_key ?? "");
     setUserAgent(profile?.user_agent ?? "");
+    setCacheAffinity(profile?.cache_affinity || "off");
+    setCacheAffinityHeader(profile?.cache_affinity_header ?? "");
+    setCacheTtl(fromStore(profile?.cache_ttl));
+    setAffinityPreview(null);
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
     setKeyHint(profile?.api_key_hint ?? "");
@@ -458,6 +484,9 @@ function ProfileSheet({
         // The field-name switch only matters for openai (Chat Completions); every other format falls back to the default,
         // and the backend re-applies the same normalization; this just keeps the UI from sending contradictory values.
         max_tokens_field: format === "openai" ? toStore(maxTokensField) : "",
+        cache_affinity: cacheAffinity,
+        cache_affinity_header: cacheAffinityHeader.trim(),
+        cache_ttl: toStore(cacheTtl),
         session_header_key: sessionHeaderKey.trim(),
         user_agent: userAgent.trim(),
         retry,
@@ -523,6 +552,8 @@ function ProfileSheet({
                   <SelectItem value="anthropic">Anthropic</SelectItem>
                   <SelectItem value="openai">OpenAI (Chat Completions)</SelectItem>
                   <SelectItem value="openai-responses">OpenAI (Responses API)</SelectItem>
+                  <SelectItem value="bedrock">AWS Bedrock Gateway (Anthropic · Bearer)</SelectItem>
+                  <SelectItem value="bedrock-openai">AWS Bedrock Gateway (OpenAI · Bearer)</SelectItem>
                   <SelectItem value="ollama">Ollama (local, no key needed)</SelectItem>
                 </SelectContent>
               </Select>
@@ -616,6 +647,80 @@ function ProfileSheet({
               conv-12, workers like exp3-worker-i87). Meant for gateways that do prompt caching /
               sticky routing on a session-id header; stable across turns of one session, distinct across sessions. Leave empty to not send it.
             </p>
+          </div>
+
+          <div className="grid gap-3 rounded-lg border p-3">
+            <div className="flex items-center justify-between gap-4">
+              <div className="grid gap-0.5">
+                <Label className="text-sm">Provider cache affinity (MaaS)</Label>
+                <p className="text-muted-foreground text-xs">
+                  Send a deterministic sticky-routing affinity header so multi-replica gateways maximize prompt-cache hits.
+                </p>
+              </div>
+              <Select value={cacheAffinity} onValueChange={(v) => { setCacheAffinity(v); setAffinityPreview(null); }}>
+                <SelectTrigger className="w-52 shrink-0">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CACHE_AFFINITY_OPTIONS.map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      {o.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            {cacheAffinity !== "off" && (
+              <div className="grid gap-2 border-t pt-3">
+                <div className="flex items-center gap-2">
+                  <Input
+                    className="font-mono"
+                    placeholder="Affinity header name (default: X-Session-Affinity)"
+                    value={cacheAffinityHeader}
+                    onChange={(e) => { setCacheAffinityHeader(e.target.value); setAffinityPreview(null); }}
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      api
+                        .previewLLMAffinity({
+                          cache_affinity: cacheAffinity,
+                          cache_affinity_header: cacheAffinityHeader.trim(),
+                          session_header_key: sessionHeaderKey.trim(),
+                          model: model.trim(),
+                        })
+                        .then((r) => setAffinityPreview(r.headers))
+                        .catch((e) => toast.error("Preview failed: " + (e as Error).message));
+                    }}
+                  >
+                    Preview
+                  </Button>
+                </div>
+                {affinityPreview && (
+                  <pre className="bg-muted rounded p-2 font-mono text-xs">{JSON.stringify(affinityPreview, null, 2)}</pre>
+                )}
+              </div>
+            )}
+            <div className="flex items-center justify-between gap-4 border-t pt-3">
+              <div className="grid gap-0.5">
+                <Label className="text-sm">Anthropic cache TTL</Label>
+                <p className="text-muted-foreground text-xs">Optional ephemeral prompt-cache TTL for Anthropic / Bedrock profiles.</p>
+              </div>
+              <Select value={cacheTtl} onValueChange={setCacheTtl}>
+                <SelectTrigger className="w-40 shrink-0">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {CACHE_TTL_OPTIONS.map((o) => (
+                    <SelectItem key={o.value} value={o.value}>
+                      {o.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
           </div>
 
           <div className="grid gap-2">

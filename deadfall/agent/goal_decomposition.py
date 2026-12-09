@@ -38,8 +38,11 @@ async def initialize(task_id, planner_bundle, model_pool, *, data_dir="", skill_
         registry._tools = {k: v for k, v in registry._tools.items() if k in ("set_constraints", "add_task_scope", "set_goals")}
         with scope(task_id=task_id, exploration_id=eid, agent_key="goals", intent_id=None,
                    session_id=f"exp{eid}-goals", lease_token=""):
+            from deadfall.llmpool.cache import join_system_prompt
+
+            base_prompt = await bundle.prompt_for_run()
             session = AgentSession(pool=model_pool, registry=registry,
-                                   system_prompt=await bundle.prompt_for_run() + "\n" + MANDATE,
+                                   system_prompt=join_system_prompt(MANDATE.strip(), base_prompt, use_boundary=True),
                                    preferred_profile=planner_bundle.preferred_profile, max_turns=8,
                                    run_timeout_seconds=120,
                                    deadline_unix=task["deadline_at"].timestamp() if task["deadline_at"] else 0,

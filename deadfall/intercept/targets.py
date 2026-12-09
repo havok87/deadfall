@@ -237,7 +237,8 @@ async def derived_exemptions():
         urls.extend([row["base_url"], row["proxy"]])
     backend = await get_setting("web_search_backend", "ddgs")
     urls += {"brave": ["https://api.search.brave.com"], "brave-free": ["https://api.search.brave.com"],
-             "tavily": ["https://api.tavily.com"], "ddgs": ["https://html.duckduckgo.com", "https://www.bing.com"],
+             "tavily": ["https://api.tavily.com"], "keenable": ["https://api.keenable.ai"],
+             "ddgs": ["https://html.duckduckgo.com", "https://www.bing.com"],
              "deepseek": ["https://chat.deepseek.com"]}.get(backend, [])
     results = {}
     for raw in urls:

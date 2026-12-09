@@ -76,17 +76,24 @@ async def resolve_form(body):
     if saved:
         if "proxy" in result:
             result["proxy"] = restore_proxy(result["proxy"], saved.get("proxy"))
-        for key in ("base_url", "model", "streaming", "proxy", "max_tokens_field", "reasoning_effort", "thinking_type", "session_header_key", "user_agent", "max_tokens"):
+        for key in (
+            "base_url", "model", "streaming", "proxy", "max_tokens_field",
+            "reasoning_effort", "thinking_type", "session_header_key",
+            "user_agent", "max_tokens", "cache_affinity", "cache_affinity_header",
+            "cache_ttl", "auth_mode", "aws_region",
+        ):
             if key not in result:
                 result[key] = saved.get(key)
         if not result.get("api_key") and endpoint(result["format"], result.get("base_url")) == endpoint(
             saved["format"], saved["base_url"]
         ):
             result["api_key"] = saved["api_key"]
-    for key in ("api_key", "base_url", "model", "proxy", "session_header_key"):
+    for key in ("api_key", "base_url", "model", "proxy", "session_header_key", "cache_affinity_header", "aws_region"):
         if key in result:
             result[key] = (result[key] or "").strip()
     result["user_agent"] = validate_user_agent(result.get("user_agent"))
+    if result["format"] in ("bedrock", "bedrock-openai") and not result.get("base_url"):
+        raise ValueError("Bedrock gateway profiles require an explicit base_url")
     if result["format"] != "ollama" and not result.get("api_key"):
         raise ValueError("no API Key provided; saved keys are only sent to their saved endpoint")
     return result
@@ -121,11 +128,29 @@ async def save(body, request):
     try:
         if "user_agent" in data:
             data["user_agent"] = validate_user_agent(data["user_agent"])
-        for key in ("api_key", "base_url", "model", "name", "proxy", "session_header_key"):
+        for key in ("api_key", "base_url", "model", "name", "proxy", "session_header_key", "cache_affinity_header", "aws_region"):
             if key in data:
                 data[key] = (data[key] or "").strip()
+        from deadfall.llmpool.cache import CACHE_AFFINITY_MODES, CACHE_TTL_VALUES
+
+        if "cache_affinity" in data:
+            val = str(data["cache_affinity"] or "off").strip().lower()
+            if val not in CACHE_AFFINITY_MODES:
+                raise ValueError("cache_affinity must be one of: " + ", ".join(CACHE_AFFINITY_MODES))
+            data["cache_affinity"] = val
+        if "cache_ttl" in data:
+            val = str(data["cache_ttl"] or "").strip().lower()
+            if val not in CACHE_TTL_VALUES:
+                raise ValueError("cache_ttl must be '', '5m', or '1h'")
+            data["cache_ttl"] = val
+        if "auth_mode" in data:
+            val = str(data["auth_mode"] or "").strip().lower()
+            if val not in ("", "bearer", "x-api-key"):
+                raise ValueError("auth_mode must be '', 'bearer', or 'x-api-key'")
+            data["auth_mode"] = val
     except (ValueError, AttributeError) as exc:
         raise HTTPException(400, str(exc)) from exc
+    preset = str(data.pop("preset", "") or "").strip().lower()
     for key in ("created_at", "updated_at"):
         data.pop(key, None)
     if set(data) - (await columns("llm_profiles")).keys():
@@ -149,6 +174,10 @@ async def save(body, request):
         or not combined.get("name")
     ):
         raise HTTPException(400, "name, model and supported format required")
+    if (combined.get("format") in ("bedrock", "bedrock-openai") or preset == "custom") and not (combined.get("base_url") or "").strip():
+        raise HTTPException(400, "base_url is required for custom OpenAI-compatible and Bedrock gateway profiles")
+    if combined.get("format") == "bedrock" and not combined.get("auth_mode"):
+        data["auth_mode"] = "bearer"
     data["max_tokens"] = max(0, int(combined.get("max_tokens", 0)))
     if combined["format"] != "openai" or combined.get("max_tokens_field") != "max_completion_tokens":
         data["max_tokens_field"] = ""
@@ -166,7 +195,8 @@ async def save(body, request):
         provider_fields = (
             "format", "model", "api_key", "base_url", "proxy", "streaming",
             "max_tokens_field", "reasoning_effort", "thinking_type",
-            "session_header_key", "user_agent",
+            "session_header_key", "user_agent", "cache_affinity",
+            "cache_affinity_header", "cache_ttl", "auth_mode", "aws_region",
         )
         if current and any(current.get(key) != row[key] for key in provider_fields):
             await conn.execute("DELETE FROM llm_profile_health WHERE profile_id=$1", ident)
@@ -295,8 +325,11 @@ async def models(body: dict):
         fmt, base = endpoint(form["format"], form.get("base_url"))
         headers = {"Authorization": "Bearer " + form["api_key"]} if form.get("api_key") else {}
         candidates = [base + "/models"]
-        if fmt == "anthropic":
+        if fmt == "anthropic" and form.get("auth_mode") != "bearer":
             headers = {"x-api-key": form["api_key"], "anthropic-version": "2023-06-01"}
+            candidates = list(dict.fromkeys([base + "/v1/models", base + "/models"]))
+        elif fmt == "bedrock":
+            headers = {"Authorization": "Bearer " + form["api_key"], "anthropic-version": "2023-06-01"}
             candidates = list(dict.fromkeys([base + "/v1/models", base + "/models"]))
         if form.get("user_agent"):
             headers["User-Agent"] = form["user_agent"]
@@ -333,12 +366,20 @@ async def test_llm(body: dict):
                 thinking_type=form.get("thinking_type", ""),
                 session_header_key=form.get("session_header_key", ""),
                 user_agent=form.get("user_agent", ""),
+                cache_affinity=form.get("cache_affinity", "off"),
+                cache_affinity_header=form.get("cache_affinity_header", ""),
+                cache_ttl=form.get("cache_ttl", ""),
+                auth_mode=form.get("auth_mode", ""),
+                aws_region=form.get("aws_region", ""),
                 retry_policy=RetryPolicy(retry_connect=1, retry_empty=1, retry_stream=1),
             )
         )
         async with asyncio.timeout(30):
-            text = "".join([c.delta_text async for c in test_pool.complete(
-                [{"role": "user", "content": "Reply with OK."}], max_tokens=64)])
+            chunks = [c async for c in test_pool.complete(
+                [{"role": "user", "content": "Reply with OK."}], max_tokens=64)]
+        if any(getattr(c, "tool_name", None) or getattr(c, "tool_use_id", None) for c in chunks):
+            return {"ok": False, "error": "provider returned a tool call instead of text during connection test"}
+        text = "".join(c.delta_text for c in chunks)
         return {
             "ok": bool(text.strip()),
             "response": text,
@@ -350,3 +391,38 @@ async def test_llm(body: dict):
         return {"ok": False, "error": str(exc)}
     finally:
         await test_pool.close()
+
+
+@router.get("/context/summary")
+async def llm_context_summary(task_id: str | None = None, hours: int = 24):
+    from deadfall.llmrec.context_telemetry import context_summary
+
+    return await context_summary(task_id=task_id, hours=hours)
+
+
+@router.post("/profiles/affinity-preview")
+async def affinity_preview(body: dict):
+    from deadfall.llmpool.cache import CACHE_AFFINITY_MODES, affinity_headers
+
+    mode = str(body.get("cache_affinity") or "off").strip().lower()
+    if mode not in CACHE_AFFINITY_MODES:
+        raise HTTPException(400, "invalid cache_affinity mode")
+    sample_ctx = type(
+        "SampleCtx",
+        (),
+        {
+            "session_id": str(body.get("session_id") or "exp1-worker-1"),
+            "task_id": int(body.get("task_id") or 1),
+        },
+    )()
+    headers = affinity_headers(
+        {
+            "cache_affinity": mode,
+            "cache_affinity_header": body.get("cache_affinity_header", ""),
+            "session_header_key": body.get("session_header_key", ""),
+        },
+        system=str(body.get("system") or "DEADFALL worker static prefix"),
+        model=str(body.get("model") or "sample-model"),
+        ctx=sample_ctx,
+    )
+    return {"mode": mode, "headers": headers}

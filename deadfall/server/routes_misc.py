@@ -149,6 +149,7 @@ async def settings():
         result[key] = mask_proxy(result[key])
     result["brave_key_set"] = bool(await get_setting("brave_search_api_key", ""))
     result["tavily_key_set"] = bool(await get_setting("tavily_search_api_key", ""))
+    result["keenable_key_set"] = bool(await get_setting("keenable_search_api_key", ""))
     return result
 
 
@@ -165,7 +166,7 @@ async def put_settings(body: dict, request: Request):
     updates = {
         k: v
         for k, v in body.items()
-        if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}
+        if v is not None and k in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key", "keenable_search_api_key"}
     }
     if "noise_profile" in updates:
         from deadfall.egress import profile_name
@@ -198,7 +199,7 @@ async def put_settings(body: dict, request: Request):
             and not str(value).startswith(("http://", "https://", "socks5://", "socks5h://"))
         ):
             raise HTTPException(400, f"invalid {key} URL")
-        if key == "web_search_backend" and value not in ("ddgs", "deepseek", "brave", "brave-free", "tavily"):
+        if key == "web_search_backend" and value not in ("ddgs", "deepseek", "brave", "brave-free", "tavily", "keenable"):
             raise HTTPException(400, "unsupported search backend")
     async with pool().acquire() as conn, conn.transaction():
         for key, value in updates.items():
@@ -218,7 +219,7 @@ async def put_settings(body: dict, request: Request):
 
 @router.patch("/settings")
 async def patch_settings(body: dict, request: Request):
-    if body.get("key") not in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key"}:
+    if body.get("key") not in {*DEFAULTS, "brave_search_api_key", "tavily_search_api_key", "keenable_search_api_key"}:
         raise HTTPException(400, "unknown setting")
     return await put_settings({body["key"]: body.get("value")}, request)
 

@@ -124,7 +124,7 @@ async def _write_file(params: dict[str, Any]) -> str:
 
 async def _http_request(params: dict[str, Any]) -> str:
     from deadfall.agent.run_context import current
-    from deadfall.agent.egress import execution_proxy, execution_headers
+    from deadfall.agent.egress import execution_proxy, execution_headers, target_user_agent
 
     ctx = current.get()
     task_id = ctx.task_id if ctx else None
@@ -134,7 +134,7 @@ async def _http_request(params: dict[str, Any]) -> str:
     url = params["url"]
     headers = {**params.get("headers", {}), **await execution_headers(task_id, work_dir, proxy=proxy)}
     if not any(name.lower() == "user-agent" for name in headers):
-        headers["User-Agent"] = DEFAULT_TARGET_USER_AGENT
+        headers["User-Agent"] = await target_user_agent(task_id)
     body = params.get("body")
     timeout = params.get("timeout", 30)
     from deadfall.egress import transport
@@ -305,9 +305,38 @@ async def _insert_finding(
     )
     if finding_id:
         from deadfall.db.connection import pool
+        from deadfall.agent.finding_dedup import advisory_duplicate_check
 
         finding_node_id = await pool().fetchval("SELECT node_id FROM findings WHERE id=$1", finding_id)
-        return json.dumps({"status": "created", "finding_id": finding_id, "finding_node_id": finding_node_id})
+        result: dict[str, Any] = {"status": "created", "finding_id": finding_id, "finding_node_id": finding_node_id}
+        try:
+            existing_rows = await pool().fetch(
+                "SELECT id,vulnclass,name,severity,summary,evidence,asset_ids FROM findings "
+                "WHERE task_id=$1 AND id<>$2 ORDER BY id DESC LIMIT 50",
+                task_id,
+                finding_id,
+            )
+            if existing_rows:
+                from deadfall.server.conversation_runtime import get_runtime
+
+                runtime_pool = getattr(get_runtime(), "pool", None)
+                advisory = await advisory_duplicate_check(
+                    runtime_pool,
+                    {
+                        "vulnclass": params.get("vulnclass", "unknown"),
+                        "name": params.get("name") or params.get("title", ""),
+                        "severity": params.get("severity", "info"),
+                        "summary": params.get("summary") or params.get("recommendation", ""),
+                        "evidence": params.get("evidence", ""),
+                        "asset_ids": params.get("asset_ids") or [],
+                    },
+                    [dict(r) for r in existing_rows],
+                )
+                if advisory:
+                    result["advisory_duplicate"] = advisory
+        except Exception:
+            pass
+        return json.dumps(result)
     return json.dumps({"status": "duplicate"})
 
 

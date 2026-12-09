@@ -47,10 +47,13 @@ async def create_task(data: dict) -> dict:
             goal_id,
         )
         active = profiles[0] if profiles else None
+        from deadfall.llmpool.provider import validate_user_agent
+
+        scanner_ua = validate_user_agent(data.get("scanner_user_agent", ""))
         task = await db.fetchrow(
             "INSERT INTO tasks(name,category_id,description,goal,exploration_id,company_id,timeout_seconds,"
-            "plan_heartbeat_seconds,plan_quiet_mode,coverage_enabled,llm_rotate,llm_profile_id,active_llm_profile_id,target_gate) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13) RETURNING *",
+            "plan_heartbeat_seconds,plan_quiet_mode,coverage_enabled,llm_rotate,llm_profile_id,active_llm_profile_id,target_gate,scanner_user_agent) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$14) RETURNING *",
             (data.get("name") or "").strip(),
             data.get("category_id"),
             description,
@@ -64,6 +67,7 @@ async def create_task(data: dict) -> dict:
             data.get("llm_rotate", False),
             active,
             data.get("target_gate", False),
+            scanner_ua,
         )
         task_id = task["id"]
         from deadfall.notify.events import emit_exploration_broadcast

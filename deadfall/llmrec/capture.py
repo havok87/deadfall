@@ -103,6 +103,20 @@ async def meter(profile, messages, system, tools, chunks, started, error, *, wir
         "usage_semantics": "normalized_v1",
     }
     await insert("llm_usage", data)
+    from deadfall.llmrec.context_telemetry import record_context_telemetry
+
+    await record_context_telemetry(
+        profile,
+        system,
+        tools,
+        messages,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        cache_write_tokens=cache_write,
+        status=data["status"],
+        ctx=ctx,
+    )
     response_text = "".join(getattr(chunk, "delta_text", "") or "" for chunk in chunks)
     if ctx.agent_key != "sidequestion":
         await activity(

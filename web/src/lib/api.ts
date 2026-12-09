@@ -271,6 +271,7 @@ export const api = {
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
     targetGate?: boolean;
+    scannerUserAgent?: string;
     interceptRules?: AssetInterceptRuleInput[];
     credentials?: TaskCredentialInput[];
   }) =>
@@ -288,11 +289,13 @@ export const api = {
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: input.coverageEnabled ?? true, // on by default; false disables the asset coverage feature
       target_gate: input.targetGate ?? false,
+      scanner_user_agent: input.scannerUserAgent ?? "",
       intercept_rules: input.interceptRules ?? [], // task-level asset interception rules
       credentials: input.credentials ?? [], // test accounts declared at creation; an empty password = the agent generates and records it (#3)
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
+  updateTask: (id: string, input: { name?: string; pinned?: boolean; scanner_user_agent?: string }) =>
+    patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -859,6 +862,7 @@ export const api = {
     web_search_proxy?: string;
     brave_search_api_key?: string;
     tavily_search_api_key?: string;
+    keenable_search_api_key?: string;
   }) => post<{ ok: boolean; error?: string; count?: number; backend?: string }>(`/settings/web-search/test`, patch),
 
   // ---- Vulnerability IM push ----
@@ -1019,8 +1023,26 @@ export const api = {
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
     session_header_key?: string; // non-empty = send this HTTP header on every request, value = the current session id; "" = not sent
     user_agent?: string; // non-empty = override the User-Agent header on every request; "" = keep the default UA
+    cache_affinity?: string;
+    cache_affinity_header?: string;
+    cache_ttl?: string;
+    auth_mode?: string;
+    aws_region?: string;
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),
+  previewLLMAffinity: (body: {
+    cache_affinity: string;
+    cache_affinity_header?: string;
+    session_header_key?: string;
+    model?: string;
+  }) => post<{ mode: string; headers: Record<string, string> }>("/llm/profiles/affinity-preview", body),
+  llmContextSummary: (q: { taskId?: string; hours?: number } = {}) => {
+    const p = new URLSearchParams();
+    if (q.taskId) p.set("task_id", q.taskId);
+    if (q.hours) p.set("hours", String(q.hours));
+    const qs = p.toString();
+    return get<Record<string, unknown>>(`/llm/context/summary${qs ? `?${qs}` : ""}`);
+  },
   deleteLLMProfile: (id: string) => del<{ deleted: number }>(`/llm/profiles/${id}`),
   activateLLMProfile: (id: string) => post<{ ok: boolean }>("/llm/profiles/active", { id: Number(id) }),
   // The pool chain's actual order + each profile's breaker state.

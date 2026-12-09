@@ -110,8 +110,17 @@ async def _render_task_prompt(
 
         sections.append("## Exploration State\n" + overview({**exploration_state, "facts": facts[:20]}))
 
+    from deadfall.db.ledgers import ledger_prompt_block
+
+    ledgers = await ledger_prompt_block(task_id)
+    if ledgers:
+        sections.append("## Exploitation Ledgers\n" + ledgers)
+
     if sections:
-        system_prompt = system_prompt + "\n\n" + "\n\n".join(sections)
+        from deadfall.llmpool.cache import join_system_prompt
+
+        dynamic_body = "\n\n".join(sections)
+        system_prompt = join_system_prompt(system_prompt, dynamic_body) if agent_key == "worker" else (system_prompt + "\n\n" + dynamic_body)
     return system_prompt
 
 

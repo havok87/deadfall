@@ -42,8 +42,17 @@ class TaskCreate(BaseModel):
     coverage_enabled: bool = True
     seed_first_intent: bool = False
     target_gate: StrictBool = False
+    scanner_user_agent: Optional[str] = None
     intercept_rules: list[dict] = Field(default_factory=list)
     credentials: list[dict] = Field(default_factory=list)
+
+    @field_validator("scanner_user_agent")
+    @classmethod
+    def valid_scanner_ua(cls, value):
+        if value is None:
+            return None
+        from deadfall.llmpool.provider import validate_user_agent
+        return validate_user_agent(value)
 
     @field_validator("name")
     @classmethod
@@ -78,6 +87,15 @@ class TaskUpdate(BaseModel):
     coverage_enabled: Optional[bool] = None
     pinned: Optional[StrictBool] = None
     target_gate: Optional[StrictBool] = None
+    scanner_user_agent: Optional[str] = None
+
+    @field_validator("scanner_user_agent")
+    @classmethod
+    def valid_update_scanner_ua(cls, value):
+        if value is None:
+            return None
+        from deadfall.llmpool.provider import validate_user_agent
+        return validate_user_agent(value)
 
     @field_validator("name")
     @classmethod
@@ -274,6 +292,7 @@ async def update_task(
         "plan_quiet_mode",
         "coverage_enabled",
         "target_gate",
+        "scanner_user_agent",
     }
     sets, args = _patch_sets(body, allowed)
     if body.pinned is not None:

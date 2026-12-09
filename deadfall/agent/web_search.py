@@ -70,6 +70,26 @@ async def search(params):
             )
             response.raise_for_status()
             results = response.json().get("results", [])
+        elif backend == "keenable":
+            import os
+
+            key = params.get("keenable_search_api_key") or await get_setting("keenable_search_api_key", "")
+            if not key:
+                raise ValueError("Keenable API key required")
+            endpoint_url = (
+                os.environ.get("DEADFALL_KEENABLE_URL")
+                or os.environ.get("ARTEX_KEENABLE_URL")
+                or "https://api.keenable.ai/v1/search"
+            ).strip()
+            response = await client.post(
+                endpoint_url,
+                headers={"Authorization": f"Bearer {key}"},
+                json={"query": query, "limit": count},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            results = payload.get("results", payload.get("data", [])) if isinstance(payload, dict) else []
+            results = results[:count]
         elif backend == "deepseek":
             row = await pool().fetchrow("SELECT * FROM llm_profiles ORDER BY is_default DESC,priority DESC,id LIMIT 1")
             if not row:
