@@ -1019,7 +1019,10 @@ export interface NotificationFilter {
   asset_ids?: number[]; // empty = no limit; non-empty requires overlap with the vulnerability's anchored assets
   vulnclass_include?: string[]; // empty = accept all; non-empty requires the vulnerability type to match any keyword (case-insensitive substring)
   vulnclass_exclude?: string[]; // matching any keyword excludes (exclusion wins over inclusion)
+  on_finding?: boolean; // whether to receive new finding events (default true when omitted)
   on_status_change?: boolean; // whether to also receive vulnerability status change events
+  on_broadcast?: boolean; // whether to receive exploration/broadcast node events
+  broadcast_kinds?: string[]; // optional subset of goal | intent | fact | hint | digest (empty = all)
 }
 
 // NotificationChannel is one channel instance. config fields vary by kind, and
@@ -1067,7 +1070,7 @@ export interface NotificationMeta {
 export interface NotificationDelivery {
   id: number;
   finding_id: string;
-  event_kind: string; // finding_created | finding_status_changed
+  event_kind: string; // finding_created | finding_status_changed | exploration_broadcast
   channel_id: number;
   channel_name: string;
   channel_kind: string;
@@ -1080,6 +1083,7 @@ export interface NotificationDelivery {
   next_attempt_at: string;
   title: string;
   severity: string;
+  node_kind?: string;
 }
 
 // ---- LLM config ----

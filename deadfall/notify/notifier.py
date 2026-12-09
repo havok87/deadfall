@@ -91,6 +91,16 @@ def build_channel(kind: str, config: dict[str, Any]) -> Channel:
     return builder(config)
 
 
+def _digest_title(snapshots: list[dict[str, Any]]) -> str:
+    broadcasts = sum(1 for s in snapshots if s.get("kind") == "exploration_broadcast")
+    findings = len(snapshots) - broadcasts
+    if findings and broadcasts:
+        return f"{findings} findings, {broadcasts} exploration updates"
+    if broadcasts:
+        return f"{broadcasts} exploration updates"
+    return f"{len(snapshots)} findings"
+
+
 def _parse_json(val: Any) -> Any:
     if isinstance(val, (dict, list)):
         return val
@@ -259,6 +269,13 @@ class Notifier:
                             snapshot["url"] = (
                                 base.rstrip("/") + "/function/findings?finding=" + str(event["finding_id"])
                             )
+                        elif base and event["kind"] == "exploration_broadcast" and snapshot.get("task_id"):
+                            snapshot["url"] = (
+                                base.rstrip("/")
+                                + "/function/tasks/detail?id="
+                                + str(snapshot["task_id"])
+                                + "&tab=broadcast"
+                            )
                         if snapshot.get("asset_ids") and not snapshot.get("assets"):
                             assets = await p.fetch(
                                 "SELECT * FROM assets WHERE id=ANY($1::bigint[])",
@@ -271,7 +288,7 @@ class Notifier:
                     if not snapshots:
                         continue
                     snapshot = (
-                        snapshots[0] if not digest else {"name": f"{len(snapshots)} findings", "findings": snapshots}
+                        snapshots[0] if not digest else {"name": _digest_title(snapshots), "findings": snapshots}
                     )
                     snapshot["_render_limits"] = {
                         "summary": int(await get_setting("notify.summary_max_runes", 120)),

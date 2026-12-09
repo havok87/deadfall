@@ -93,6 +93,7 @@ async def add_goal(task_id: int, body: dict):
     text = body.get("text", "").strip()
     if not text:
         raise HTTPException(400, "text required")
+    payload = {"text": text, "vulnclass": body.get("vulnclass", "")}
     row = await insert(
         "exploration_nodes",
         {
@@ -100,8 +101,21 @@ async def add_goal(task_id: int, body: dict):
             "kind": "goal",
             "state": "open",
             "origin": "human",
-            "payload": {"text": text, "vulnclass": body.get("vulnclass", "")},
+            "payload": payload,
         },
+    )
+    from deadfall.notify.events import emit_exploration_broadcast
+
+    await emit_exploration_broadcast(
+        pool(),
+        exploration_id=task["exploration_id"],
+        node_id=row["id"],
+        node_kind="goal",
+        state="open",
+        payload=payload,
+        origin="human",
+        task_id=task_id,
+        task_name=task.get("name", ""),
     )
     await revive(task_id)
     return goal_dto(row)

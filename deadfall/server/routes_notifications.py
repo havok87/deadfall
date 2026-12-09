@@ -6,16 +6,17 @@ from deadfall.db.records import decoded, insert, update, get
 from deadfall.db.settings import get_setting
 from deadfall.server.auth import require_auth
 from deadfall.notify.channels import validate_config
+from deadfall.notify.events import BROADCAST_NODE_KINDS
 
 router = APIRouter(prefix="/api/notify", dependencies=[Depends(require_auth)])
 SECRETS = {
+    "slack": ["webhook_url"],
+    "telegram": ["bot_token"],
     "dingtalk": ["webhook", "secret"],
     "feishu": ["webhook", "secret"],
     "wecom": ["webhook"],
     "webhook": ["url", "headers"],
-    "telegram": ["bot_token"],
     "email": ["password"],
-    "slack": ["webhook_url"],
     "http": ["url", "headers"],
 }
 DEFAULT_RATES = {"webhook": 0, "http": 0, "email": 60, "feishu": 100}
@@ -84,6 +85,8 @@ def validate(data, previous=None):
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    if kind == "telegram" and cfg.get("message_thread_id") in (None, "", 0):
+        cfg.pop("message_thread_id", None)
     required = {
         "dingtalk": ["webhook"],
         "feishu": ["webhook"],
@@ -103,14 +106,20 @@ def validate(data, previous=None):
     if not isinstance(data.get("filter", {}), dict):
         raise HTTPException(400, "filter must be an object")
     filters = data.get("filter", {})
-    for key in ("severities", "vulnclasses", "exclude_statuses", "vulnclass_include", "vulnclass_exclude"):
+    for key in ("severities", "vulnclasses", "exclude_statuses", "vulnclass_include", "vulnclass_exclude", "broadcast_kinds"):
         if key in filters and (not isinstance(filters[key], list) or any(not isinstance(v, str) for v in filters[key])):
             raise HTTPException(400, key + " must be an array of strings")
+    if "broadcast_kinds" in filters:
+        invalid_bk = [v for v in filters["broadcast_kinds"] if v.strip().lower() not in BROADCAST_NODE_KINDS]
+        if invalid_bk:
+            raise HTTPException(400, "invalid broadcast_kinds: " + ", ".join(invalid_bk))
+        filters["broadcast_kinds"] = list(dict.fromkeys(v.strip().lower() for v in filters["broadcast_kinds"]))
     for key in ("task_ids", "asset_ids"):
         if key in filters and (not isinstance(filters[key], list) or any(type(v) is not int for v in filters[key])):
             raise HTTPException(400, key + " must be an array of integers")
-    if "on_status_change" in filters and type(filters["on_status_change"]) is not bool:
-        raise HTTPException(400, "on_status_change must be boolean")
+    for key in ("on_status_change", "on_finding", "on_broadcast"):
+        if key in filters and type(filters[key]) is not bool:
+            raise HTTPException(400, key + " must be boolean")
     if data.get("filter", {}).get("min_severity", "") not in ("", "low", "medium", "high", "critical", "info"):
         raise HTTPException(400, "invalid minimum severity")
     data["config"] = cfg
@@ -248,7 +257,9 @@ async def deliveries(
     )
     rows = await pool().fetch(
         f"""SELECT d.*,e.kind AS event_kind,e.finding_id::text,c.name AS channel_name,c.kind AS channel_kind,
-        coalesce(e.snapshot->>'name',e.snapshot->>'vulnclass','') AS title,coalesce(e.snapshot->>'severity','') AS severity
+        coalesce(e.snapshot->>'name',e.snapshot->>'vulnclass',e.snapshot->>'summary','') AS title,
+        coalesce(e.snapshot->>'severity','') AS severity,
+        coalesce(e.snapshot->>'node_kind','') AS node_kind
         FROM notification_deliveries d JOIN notification_events e ON e.id=d.event_id JOIN notification_channels c ON c.id=d.channel_id
         WHERE {where} ORDER BY d.id DESC LIMIT $4 OFFSET $5""",
         channel_id,

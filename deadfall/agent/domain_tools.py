@@ -255,6 +255,19 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
                     ident,
                     rel,
                 )
+            from deadfall.notify.events import emit_exploration_broadcast
+
+            await emit_exploration_broadcast(
+                conn,
+                exploration_id=eid,
+                node_id=ident,
+                node_kind=kind,
+                state=state,
+                payload=payload,
+                origin=ctx.agent_key if ctx else "agent",
+                task_id=tid,
+                asset_ids=list(set(anchors)),
+            )
         return (ident, False) if deduplicate else ident
 
     async def batch(params, collection, create_one):

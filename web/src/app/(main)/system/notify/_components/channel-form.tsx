@@ -138,16 +138,27 @@ export function ConfigField({
 // FilterSummary condenses the filter into one line so the card shows what a channel pushes without expanding it.
 export function FilterSummary({ filter }: { filter: NotificationFilter }) {
   const parts: string[] = [];
-  if (filter.min_severity) {
-    parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
+  const findingsOn = filter.on_finding !== false;
+  if (findingsOn) {
+    parts.push("New findings");
+    if (filter.min_severity) {
+      parts.push(SEVERITY_OPTIONS.find((o) => o.value === filter.min_severity)?.label ?? filter.min_severity);
+    }
+    if (filter.vulnclass_include?.length) parts.push(`${filter.vulnclass_include.length} type keywords`);
+    if (filter.vulnclass_exclude?.length) parts.push(`excludes ${filter.vulnclass_exclude.length} keywords`);
   }
-  if (filter.vulnclass_include?.length) parts.push(`${filter.vulnclass_include.length} type keywords`);
-  if (filter.vulnclass_exclude?.length) parts.push(`excludes ${filter.vulnclass_exclude.length} keywords`);
+  if (filter.on_status_change) parts.push("Status changes");
+  if (filter.on_broadcast) {
+    if (filter.broadcast_kinds?.length) {
+      parts.push(`Broadcasts (${filter.broadcast_kinds.join(", ")})`);
+    } else {
+      parts.push("All exploration broadcasts");
+    }
+  }
   if (filter.task_ids?.length) parts.push(`${filter.task_ids.length} tasks`);
   if (filter.asset_ids?.length) parts.push(`${filter.asset_ids.length} assets`);
-  if (filter.on_status_change) parts.push("includes status changes");
   if (parts.length === 0) {
-    return <p className="text-muted-foreground text-sm">All vulnerabilities</p>;
+    return <p className="text-muted-foreground text-sm">No events selected</p>;
   }
   return <p className="text-muted-foreground text-sm">{parts.join(" · ")}</p>;
 }

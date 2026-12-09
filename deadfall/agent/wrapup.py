@@ -49,12 +49,26 @@ async def run_wrapup(
     finally:
         session.max_turns = original_max
 
-    await db.execute(
+    payload = {"text": summary}
+    digest_id = await db.fetchval(
         "INSERT INTO exploration_nodes "
         "(exploration_id, kind, state, payload, created_at, updated_at) "
-        "VALUES ($1, 'digest', 'active', $2::jsonb, now(), now())",
+        "VALUES ($1, 'digest', 'active', $2::jsonb, now(), now()) RETURNING id",
         exploration_id,
-        json.dumps({"text": summary}),
+        json.dumps(payload),
     )
+    if digest_id is not None:
+        from deadfall.notify.events import emit_exploration_broadcast
+
+        await emit_exploration_broadcast(
+            db,
+            exploration_id=exploration_id,
+            node_id=digest_id,
+            node_kind="digest",
+            state="active",
+            payload=payload,
+            origin="wrapup",
+            task_id=task["id"] if task else None,
+        )
 
     return summary

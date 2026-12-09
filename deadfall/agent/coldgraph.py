@@ -188,6 +188,17 @@ async def save_graph(graph: ExplorationGraph) -> None:
                             root,
                             saved_id,
                         )
+                    from deadfall.notify.events import emit_exploration_broadcast
+
+                    await emit_exploration_broadcast(
+                        conn,
+                        exploration_id=eid,
+                        node_id=saved_id,
+                        node_kind=kind,
+                        state=state,
+                        payload=data,
+                        origin="planner",
+                    )
                 updates.append((node, saved_id, state))
     # Only publish assigned IDs after the transaction commits.
     for node, node_id, state in updates:

@@ -613,6 +613,20 @@ async def deepen(ident: int, body: dict):
             )
         audit = await insert("activity", {"exploration_id": task["exploration_id"], "node_id": intent["id"],
                             "worker": "main", "kind": "user", "detail": text}, connection=conn)
+        from deadfall.notify.events import emit_exploration_broadcast
+
+        await emit_exploration_broadcast(
+            conn,
+            exploration_id=task["exploration_id"],
+            node_id=intent["id"],
+            node_kind="intent",
+            state="open",
+            payload={"text": text, "description": text, "finding_id": ident},
+            origin="human",
+            task_id=task["id"],
+            task_name=task.get("name", ""),
+            asset_ids=[int(a) for a in current["asset_ids"]],
+        )
         return {"intent_id": str(intent["id"]), "audit": audit}
     from deadfall.server.engine import get_engine
     try:

@@ -50,17 +50,45 @@ def matches_filter(event, filter_config):
     wrong = wrong or any(
         key in filter_config
         and (not isinstance(filter_config[key], list) or any(not isinstance(v, str) for v in filter_config[key]))
-        for key in ("severities", "vulnclasses", "exclude_statuses", "vulnclass_include", "vulnclass_exclude")
+        for key in (
+            "severities",
+            "vulnclasses",
+            "exclude_statuses",
+            "vulnclass_include",
+            "vulnclass_exclude",
+            "broadcast_kinds",
+        )
     )
     wrong = wrong or any(
         key in filter_config
         and (not isinstance(filter_config[key], list) or any(type(v) is not int for v in filter_config[key]))
         for key in ("task_ids", "asset_ids")
     )
-    wrong = wrong or ("on_status_change" in filter_config and type(filter_config["on_status_change"]) is not bool)
+    wrong = wrong or any(
+        key in filter_config and type(filter_config[key]) is not bool
+        for key in ("on_status_change", "on_finding", "on_broadcast")
+    )
     if wrong:
         filter_config = {}
-    if event.get("kind") == "finding_status_changed" and not filter_config.get("on_status_change"):
+    event_kind = event.get("kind") or event.get("event") or ""
+    if event_kind == "exploration_broadcast":
+        if not filter_config.get("on_broadcast"):
+            return False
+        allowed_kinds = [str(v).strip().lower() for v in filter_config.get("broadcast_kinds", []) if str(v).strip()]
+        if allowed_kinds and str(event.get("node_kind", "")).lower() not in allowed_kinds:
+            return False
+        for key in ("task_ids", "asset_ids"):
+            expected = {str(v) for v in filter_config.get(key, [])}
+            actual = {str(v) for v in event.get(key, [])}
+            if key == "task_ids" and event.get("task_id") is not None:
+                actual.add(str(event["task_id"]))
+            if expected and not expected.intersection(actual):
+                return False
+        return True
+    if event_kind == "finding_status_changed":
+        if not filter_config.get("on_status_change"):
+            return False
+    elif filter_config.get("on_finding") is False:
         return False
     if not _legacy_matches_filter(event, filter_config):
         return False

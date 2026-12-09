@@ -66,6 +66,19 @@ async def create_task(data: dict) -> dict:
             data.get("target_gate", False),
         )
         task_id = task["id"]
+        from deadfall.notify.events import emit_exploration_broadcast
+
+        await emit_exploration_broadcast(
+            db,
+            exploration_id=eid,
+            node_id=goal_id,
+            node_kind="goal",
+            state="open",
+            payload={"text": goal},
+            origin="user",
+            task_id=task_id,
+            task_name=task["name"],
+        )
         for position, profile_id in enumerate(profiles):
             await db.execute(
                 "INSERT INTO task_llm_profiles(task_id,profile_id,position) VALUES($1,$2,$3)",
@@ -114,6 +127,17 @@ async def create_task(data: dict) -> dict:
                 eid,
                 origin,
                 intent,
+            )
+            await emit_exploration_broadcast(
+                db,
+                exploration_id=eid,
+                node_id=intent,
+                node_kind="intent",
+                state="open",
+                payload={"description": description, "goal": goal},
+                origin="system",
+                task_id=task_id,
+                task_name=task["name"],
             )
         from deadfall.db.target_seed import seed
 

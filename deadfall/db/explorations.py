@@ -139,6 +139,17 @@ async def create_exploration_node(
         content_version,
         cold_since_round,
     )
+    from deadfall.notify.events import emit_exploration_broadcast
+
+    await emit_exploration_broadcast(
+        pool(),
+        exploration_id=exploration_id,
+        node_id=row["id"],
+        node_kind=kind,
+        state=state,
+        payload=payload,
+        origin=origin,
+    )
     return dict(row)
 
 

@@ -27,6 +27,29 @@ def asset_line(values, maximum=3):
 
 
 def render_text(finding, summary_max=120, assets_max=3):
+    if finding.get("kind") == "exploration_broadcast" or finding.get("event") == "exploration_broadcast":
+        node_kind = str(finding.get("node_kind") or "update").upper()
+        task_label = one_line(finding.get("task_name")) or (
+            f"Task #{finding['task_id']}" if finding.get("task_id") else ""
+        )
+        header = f"[BROADCAST · {node_kind}]" + (f" {task_label}" if task_label else "")
+        parts = [header]
+        meta = []
+        if finding.get("origin"):
+            meta.append("Source: " + one_line(finding["origin"]))
+        if finding.get("state"):
+            meta.append("State: " + one_line(finding["state"]))
+        if meta:
+            parts.append(" · ".join(meta))
+        assets = asset_line(finding.get("assets") or finding.get("asset_names"), assets_max)
+        if assets:
+            parts.append("Assets: " + assets)
+        summary = finding.get("summary") or finding.get("name") or ""
+        if summary:
+            parts.append("Message: " + one_line(summary, summary_max))
+        if finding.get("url") or finding.get("detail_url"):
+            parts.append("View broadcast: " + str(finding.get("url") or finding["detail_url"]))
+        return "\n".join(parts)
     name = one_line(finding.get("name")) or one_line(finding.get("vulnclass")) or "(unnamed vulnerability)"
     parts = [f"[{str(finding.get('severity') or 'info').upper()}] {name}"]
     before = finding.get("from_status", finding.get("previous_status", ""))
@@ -47,6 +70,24 @@ def render_text(finding, summary_max=120, assets_max=3):
     return "\n".join(parts)
 
 
+def _encode_telegram(raw: str) -> str:
+    escaped = escape(raw, quote=False)
+    lines = escaped.split("\n", 1)
+    if not lines[0]:
+        return escaped
+    header = f"<b>{lines[0]}</b>"
+    return f"{header}\n{lines[1]}" if len(lines) > 1 else header
+
+
+def _encode_slack(raw: str) -> str:
+    escaped = raw.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    lines = escaped.split("\n", 1)
+    if not lines[0]:
+        return escaped
+    header = f"*{lines[0]}*"
+    return f"{header}\n{lines[1]}" if len(lines) > 1 else header
+
+
 def render_html(finding, summary_max=120, assets_max=3):
     return "<div>" + escape(render_text(finding, summary_max, assets_max)).replace("\n", "<br>") + "</div>"
 
@@ -65,10 +106,13 @@ def pack_payload(kind, payload, summary_max=120, assets_max=3):
     batch = bool(payload.get("findings"))
     cap = LIMITS.get(kind, 0)
     html_mode = kind == "telegram"
+    slack_mode = kind == "slack"
     markdown_mode = kind in ("dingtalk", "wecom", "feishu")
     encode = (
-        (lambda s: escape(s, quote=False))
+        _encode_telegram
         if html_mode
+        else _encode_slack
+        if slack_mode
         else (lambda s: re.sub(r"([\\`*_{}\[\]()<>#+.!|~-])", r"\\\1", s))
         if markdown_mode
         else (lambda s: s)

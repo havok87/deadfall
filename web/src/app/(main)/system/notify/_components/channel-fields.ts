@@ -34,7 +34,13 @@ export interface FieldDef {
 }
 export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
   slack: [
-    { key: "webhook_url", label: "Webhook URL", kind: "text", placeholder: "https://hooks.slack.com/services/..." },
+    {
+      key: "webhook_url",
+      label: "Incoming Webhook URL",
+      kind: "text",
+      placeholder: "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+      help: "Create an Incoming Webhook in your Slack app settings and paste the URL here",
+    },
   ],
   dingtalk: [
     {
@@ -92,8 +98,27 @@ export const CHANNEL_FIELDS: Record<string, FieldDef[]> = {
     },
   ],
   telegram: [
-    { key: "bot_token", label: "Bot Token", kind: "password", placeholder: "123456:ABC-DEF..." },
-    { key: "chat_id", label: "Chat ID", kind: "text", placeholder: "-1001234567890" },
+    {
+      key: "bot_token",
+      label: "Bot Token",
+      kind: "password",
+      placeholder: "123456:ABC-DEF...",
+      help: "Token issued by @BotFather",
+    },
+    {
+      key: "chat_id",
+      label: "Chat ID",
+      kind: "text",
+      placeholder: "-1001234567890",
+      help: "Target user, group, or channel chat ID (supergroups start with -100)",
+    },
+    {
+      key: "message_thread_id",
+      label: "Topic / Thread ID (optional)",
+      kind: "number",
+      placeholder: "42",
+      help: "For Telegram supergroups with Topics enabled; leave empty for regular chats",
+    },
     {
       key: "base_url",
       label: "API URL",
@@ -129,6 +154,14 @@ export const SEVERITY_OPTIONS = [
   { value: "critical", label: "Critical only" },
 ];
 
+export const BROADCAST_KIND_OPTIONS = [
+  { value: "goal", label: "Goal" },
+  { value: "intent", label: "Intent" },
+  { value: "fact", label: "Fact" },
+  { value: "hint", label: "Hint" },
+  { value: "digest", label: "Digest" },
+];
+
 export type ChannelForm = {
   name: string;
   kind: string;
@@ -141,7 +174,10 @@ export type ChannelForm = {
   excludeText: string;
   taskIDsText: string;
   assetIDsText: string;
+  onFinding: boolean;
   onStatusChange: boolean;
+  onBroadcast: boolean;
+  broadcastKinds: string[];
 };
 
 export const emptyForm = (kind: string): ChannelForm => ({
@@ -156,7 +192,10 @@ export const emptyForm = (kind: string): ChannelForm => ({
   excludeText: "",
   taskIDsText: "",
   assetIDsText: "",
+  onFinding: true,
   onStatusChange: false,
+  onBroadcast: false,
+  broadcastKinds: [],
 });
 
 // parseKV parses a "KEY=VALUE per line" textarea.

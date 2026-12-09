@@ -19,6 +19,7 @@ import { api } from "@/lib/api";
 import type { NotificationChannel, NotificationFilter, NotificationMeta } from "@/lib/types";
 
 import {
+  BROADCAST_KIND_OPTIONS,
   CHANNEL_FIELDS,
   type ChannelForm,
   emptyForm,
@@ -55,7 +56,7 @@ export default function NotifyPage() {
 
   const [open, setOpen] = React.useState(false);
   const [editing, setEditing] = React.useState<NotificationChannel | null>(null);
-  const [form, setForm] = React.useState<ChannelForm>(emptyForm("dingtalk"));
+  const [form, setForm] = React.useState<ChannelForm>(emptyForm("slack"));
   const [saving, setSaving] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
 
@@ -102,13 +103,13 @@ export default function NotifyPage() {
 
   function openAdd() {
     setEditing(null);
-    setForm(emptyForm(meta?.kinds[0]?.kind ?? "dingtalk"));
+    setForm(emptyForm(meta?.kinds[0]?.kind ?? "slack"));
     setOpen(true);
   }
 
   function openEdit(ch: NotificationChannel) {
     setEditing(ch);
-    // filter is a Go struct on the backend and always serializes as an object (never null), so no fallback is needed.
+    // filter is always serialized as an object by the backend.
     const f = ch.filter;
     setForm({
       name: ch.name,
@@ -124,7 +125,10 @@ export default function NotifyPage() {
       excludeText: (f.vulnclass_exclude ?? []).join("\n"),
       taskIDsText: (f.task_ids ?? []).join(","),
       assetIDsText: (f.asset_ids ?? []).join(","),
+      onFinding: f.on_finding ?? true,
       onStatusChange: f.on_status_change ?? false,
+      onBroadcast: f.on_broadcast ?? false,
+      broadcastKinds: f.broadcast_kinds ?? [],
     });
     setOpen(true);
   }
@@ -154,8 +158,13 @@ export default function NotifyPage() {
         continue;
       }
       if (d.kind === "number") {
-        const n = Number(raw);
-        out[d.key] = Number.isFinite(n) && n > 0 ? n : 0;
+        const text = String(raw ?? "").trim();
+        if (text === "" && d.key === "message_thread_id") {
+          out[d.key] = "";
+          continue;
+        }
+        const n = Number(text);
+        out[d.key] = Number.isInteger(n) && n > 0 ? n : d.key === "message_thread_id" ? "" : 0;
         continue;
       }
       if (d.kind === "kv") {
@@ -181,8 +190,20 @@ export default function NotifyPage() {
       vulnclass_exclude: parseKeywords(form.excludeText),
       task_ids: parseIDs(form.taskIDsText),
       asset_ids: parseIDs(form.assetIDsText),
+      on_finding: form.onFinding,
       on_status_change: form.onStatusChange,
+      on_broadcast: form.onBroadcast,
+      broadcast_kinds: form.onBroadcast ? form.broadcastKinds : [],
     };
+  }
+
+  function toggleBroadcastKind(kind: string) {
+    setForm((f) => ({
+      ...f,
+      broadcastKinds: f.broadcastKinds.includes(kind)
+        ? f.broadcastKinds.filter((k) => k !== kind)
+        : [...f.broadcastKinds, kind],
+    }));
   }
 
   async function saveForm() {
@@ -303,7 +324,7 @@ export default function NotifyPage() {
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Notifications</h1>
           <p className="text-muted-foreground text-sm">
-            Push findings to DingTalk / Feishu / WeCom and other channels · each channel has its own delivery timing and filter rules
+            Push findings and exploration broadcasts to Slack, Telegram, and other channels · each channel has its own delivery timing and filter rules
           </p>
         </div>
         {meta && (
@@ -552,7 +573,7 @@ export default function NotifyPage() {
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="realtime">Realtime · one message per finding</SelectItem>
+                    <SelectItem value="realtime">Realtime · one message per event</SelectItem>
                     <SelectItem value="digest">Digest · merged into one message per interval</SelectItem>
                   </SelectContent>
                 </Select>
@@ -577,10 +598,69 @@ export default function NotifyPage() {
               </div>
 
               <div className="border-t pt-4">
+                <p className="mb-3 text-sm font-medium">Events to notify</p>
+                <div className="grid gap-3">
+                  <div className="flex items-center gap-2 text-sm">
+                    <Switch
+                      checked={form.onFinding}
+                      onCheckedChange={(v) => setF({ onFinding: v })}
+                      aria-label="New findings"
+                    />
+                    New findings
+                  </div>
+                  <div className="flex items-center gap-2 text-sm">
+                    <Switch
+                      checked={form.onStatusChange}
+                      onCheckedChange={(v) => setF({ onStatusChange: v })}
+                      aria-label="Include status changes"
+                    />
+                    Finding status changes (realtime mode only)
+                  </div>
+                  <div className="flex items-center gap-2 text-sm">
+                    <Switch
+                      checked={form.onBroadcast}
+                      onCheckedChange={(v) => setF({ onBroadcast: v })}
+                      aria-label="Exploration broadcast messages"
+                    />
+                    Exploration / broadcast messages
+                  </div>
+                  {form.onBroadcast && (
+                    <div className="grid gap-2 pl-1">
+                      <Label className="text-xs">Broadcast node types (empty = all)</Label>
+                      <div className="flex flex-wrap gap-1.5">
+                        {BROADCAST_KIND_OPTIONS.map((opt) => {
+                          const active = form.broadcastKinds.includes(opt.value);
+                          return (
+                            <Button
+                              key={opt.value}
+                              type="button"
+                              size="sm"
+                              variant={active ? "default" : "outline"}
+                              onClick={() => toggleBroadcastKind(opt.value)}
+                            >
+                              {opt.label}
+                            </Button>
+                          );
+                        })}
+                      </div>
+                      <p className="text-muted-foreground text-xs">
+                        Leave all unselected to push every broadcast type (Goal, Intent, Fact, Hint, Digest). Finding nodes are excluded to avoid duplicates.
+                      </p>
+                    </div>
+                  )}
+                  {!form.onFinding && !form.onStatusChange && !form.onBroadcast && (
+                    <p className="text-destructive text-xs">
+                      Select at least one event type, otherwise this channel will never send notifications.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              <div className="border-t pt-4">
                 <p className="mb-3 text-sm font-medium">Filter rules (empty = no filtering)</p>
                 <div className="grid gap-4">
                   <div className="grid gap-2">
-                    <Label>Minimum severity</Label>
+                    <Label>Minimum severity (findings only)</Label>
                     <Select
                       value={form.minSeverity || "all"}
                       onValueChange={(v) => setF({ minSeverity: v === "all" ? "" : v })}
@@ -598,7 +678,7 @@ export default function NotifyPage() {
                     </Select>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-inc">Only these vulnerability types</Label>
+                    <Label htmlFor="n-inc">Only these vulnerability types (findings only)</Label>
                     <Textarea
                       id="n-inc"
                       placeholder={"SQL injection\ncommand execution"}
@@ -610,7 +690,7 @@ export default function NotifyPage() {
                     </p>
                   </div>
                   <div className="grid gap-2">
-                    <Label htmlFor="n-exc">Exclude these vulnerability types</Label>
+                    <Label htmlFor="n-exc">Exclude these vulnerability types (findings only)</Label>
                     <Textarea
                       id="n-exc"
                       placeholder={"Information disclosure"}
@@ -636,15 +716,7 @@ export default function NotifyPage() {
                       value={form.assetIDsText}
                       onChange={(e) => setF({ assetIDsText: e.target.value })}
                     />
-                    <p className="text-muted-foreground text-xs">Empty task/asset = no restriction; when filled, the finding must intersect them.</p>
-                  </div>
-                  <div className="flex items-center gap-2 text-sm">
-                    <Switch
-                      checked={form.onStatusChange}
-                      onCheckedChange={(v) => setF({ onStatusChange: v })}
-                      aria-label="Include status changes"
-                    />
-                    Also push when a finding's status changes (realtime mode only)
+                    <p className="text-muted-foreground text-xs">Empty task/asset = no restriction; when filled, the event must intersect them.</p>
                   </div>
                 </div>
               </div>

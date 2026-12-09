@@ -46,6 +46,10 @@ def validate_config(kind, config):
     if kind == "telegram":
         if not str(config.get("bot_token", "")).strip() or not str(config.get("chat_id", "")).strip():
             raise ValueError("Telegram token and chat ID are required")
+        thread_id = config.get("message_thread_id")
+        if thread_id is not None and thread_id != "":
+            if isinstance(thread_id, bool) or not isinstance(thread_id, int) or thread_id <= 0:
+                raise ValueError("Telegram message_thread_id must be a positive integer")
         validate_url(config.get("base_url") or "https://api.telegram.org")
     elif kind in ("dingtalk", "feishu", "wecom", "slack"):
         validate_url(config.get("webhook") or config.get("webhook_url", ""))
@@ -102,15 +106,40 @@ class HTTPChannel(WebhookChannel):
     pass
 
 
+def _slack_blocks(text: str) -> list[dict]:
+    """Split rendered Slack mrkdwn text into valid Block Kit section blocks (<=3000 chars each, <=50 blocks)."""
+    chunks: list[str] = []
+    for part in text.split("\n\n"):
+        piece = part.strip()
+        while len(piece) > 2900:
+            chunks.append(piece[:2900])
+            piece = piece[2900:]
+        if piece:
+            chunks.append(piece)
+    if not chunks or len(chunks) > 50:
+        return []
+    blocks: list[dict] = []
+    include_dividers = len(chunks) > 1 and (len(chunks) * 2 - 1) <= 50
+    for idx, chunk in enumerate(chunks):
+        if idx > 0 and include_dividers:
+            blocks.append({"type": "divider"})
+        blocks.append({"type": "section", "text": {"type": "mrkdwn", "text": chunk}})
+    return blocks
+
+
 class SlackChannel(Channel):
     def __init__(self, webhook_url):
         self._url = webhook_url
 
     async def send(self, payload):
         data, kept = prepared("slack", payload)
-        body = {"text": data["text"]}
+        body: dict = {"text": data["text"]}
         if payload.get("blocks"):
             body["blocks"] = payload["blocks"]
+        else:
+            blocks = _slack_blocks(data["text"])
+            if blocks:
+                body["blocks"] = blocks
         await request("POST", self._url, json=body)
         return kept
 
@@ -119,7 +148,11 @@ class TelegramChannel(Channel):
     def __init__(self, bot_token, chat_id, base_url="", message_thread_id=None):
         self._token, self._chat_id = bot_token, chat_id
         self._base_url = (base_url or "https://api.telegram.org").rstrip("/")
-        self._thread = message_thread_id
+        self._thread = (
+            int(message_thread_id)
+            if isinstance(message_thread_id, int) and not isinstance(message_thread_id, bool) and message_thread_id > 0
+            else None
+        )
 
     async def send(self, payload):
         data, kept = prepared("telegram", payload)

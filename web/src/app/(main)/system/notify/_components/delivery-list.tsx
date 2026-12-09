@@ -21,20 +21,21 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
   const [page, setPage] = React.useState(1);
   const [channelID, setChannelID] = React.useState<number | undefined>(undefined);
   const [state, setState] = React.useState<string | undefined>(undefined);
+  const [eventKind, setEventKind] = React.useState<string | undefined>(undefined);
   const [loading, setLoading] = React.useState(false);
   const pageSize = 50;
 
   const load = React.useCallback(() => {
     setLoading(true);
     api
-      .notifyDeliveries({ channelId: channelID, state, page, pageSize })
+      .notifyDeliveries({ channelId: channelID, state, eventKind, page, pageSize })
       .then((r) => {
         setRows(r.deliveries);
         setTotal(r.total);
       })
       .catch((e) => toast.error("Failed to load delivery records: " + (e as Error).message))
       .finally(() => setLoading(false));
-  }, [channelID, state, page]);
+  }, [channelID, state, eventKind, page]);
   React.useEffect(() => {
     load();
   }, [load]);
@@ -92,6 +93,23 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
             ))}
           </SelectContent>
         </Select>
+        <Select
+          value={eventKind ?? "all"}
+          onValueChange={(v) => {
+            setPage(1);
+            setEventKind(v === "all" ? undefined : v);
+          }}
+        >
+          <SelectTrigger size="sm" className="w-44">
+            <SelectValue placeholder="All events" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All events</SelectItem>
+            <SelectItem value="finding_created">New findings</SelectItem>
+            <SelectItem value="finding_status_changed">Status changes</SelectItem>
+            <SelectItem value="exploration_broadcast">Exploration broadcasts</SelectItem>
+          </SelectContent>
+        </Select>
         <Button size="sm" variant="outline" onClick={load} disabled={loading}>
           <RefreshCwIcon className={loading ? "animate-spin" : ""} /> Refresh
         </Button>
@@ -103,7 +121,7 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
           <TableHeader>
             <TableRow>
               <TableHead className="w-40">Time</TableHead>
-              <TableHead>Vulnerability</TableHead>
+              <TableHead>Event</TableHead>
               <TableHead className="w-40">Channel</TableHead>
               <TableHead className="w-24">Status</TableHead>
               <TableHead className="w-16">Attempts</TableHead>
@@ -126,9 +144,15 @@ export function DeliveryList({ channels }: { channels: NotificationChannel[] }) 
                   </TableCell>
                   <TableCell>
                     <div className="flex items-center gap-2">
-                      <Badge variant="outline" className={toneClasses[statusMeta("severity", d.severity).tone]}>
-                        {statusMeta("severity", d.severity).label}
-                      </Badge>
+                      {d.event_kind === "exploration_broadcast" ? (
+                        <Badge variant="outline" className={toneClasses.blue}>
+                          Broadcast{d.node_kind ? ` · ${d.node_kind}` : ""}
+                        </Badge>
+                      ) : (
+                        <Badge variant="outline" className={toneClasses[statusMeta("severity", d.severity).tone]}>
+                          {statusMeta("severity", d.severity).label}
+                        </Badge>
+                      )}
                       <span className="truncate text-sm">{d.title || "(untitled)"}</span>
                       {d.event_kind === "finding_status_changed" && (
                         <Badge variant="outline" className="shrink-0">

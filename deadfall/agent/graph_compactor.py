@@ -198,6 +198,18 @@ async def fold(eid, provider, *, major=False):
                 await conn.execute(
                     "DELETE FROM exploration_edges WHERE src_id=ANY($1::bigint[]) AND rel='covers'", list(prior)
                 )
+            from deadfall.notify.events import emit_exploration_broadcast
+
+            await emit_exploration_broadcast(
+                conn,
+                exploration_id=eid,
+                node_id=ident,
+                node_kind="digest",
+                state="active",
+                payload=data,
+                origin="compactor",
+                asset_ids=anchors,
+            )
 
 
 async def expand_digest(eid, ident):

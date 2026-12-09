@@ -222,7 +222,14 @@ function TaskDetailInner() {
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
-  const [tab, setTab] = React.useState("sessions");
+  const initialTab = React.useMemo(() => {
+    const requested = searchParams.get("tab") ?? "";
+    return TABS.some((t) => t.value === requested) ? requested : "sessions";
+  }, [searchParams]);
+  const [tab, setTab] = React.useState(initialTab);
+  React.useEffect(() => {
+    setTab(initialTab);
+  }, [initialTab]);
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);

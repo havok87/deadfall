@@ -31,6 +31,19 @@ async def respond(task_row, original_text, main_seg=0):
             else:
                 from deadfall.db.agent_events import emit
                 await emit("hint", tid, {"ids": [node["id"]], "origin": "human"}, connection=conn)
+            from deadfall.notify.events import emit_exploration_broadcast
+
+            await emit_exploration_broadcast(
+                conn,
+                exploration_id=eid,
+                node_id=node["id"],
+                node_kind=command,
+                state="open" if command == "intent" else "active",
+                payload={"text": remainder},
+                origin="human",
+                task_id=tid,
+                task_name=task.get("name", "") if task else "",
+            )
             reply = ("Injected one high-priority intent: " if command == "intent" else "Hint recorded; the planner will read it next time: ") + remainder
         else:
             counts = await conn.fetchrow(

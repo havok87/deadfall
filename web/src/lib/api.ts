@@ -892,10 +892,11 @@ export const api = {
   notifyDeleteChannel: (id: number) => del<{ ok: boolean }>(`/notify/channels/${id}`),
   // Send a test message synchronously; on failure the backend returns the channel's raw error for configuration troubleshooting.
   notifyTestChannel: (id: number) => post<{ ok: boolean; latency_ms: number }>(`/notify/channels/${id}/test`),
-  notifyDeliveries: (q: { channelId?: number; state?: string; page?: number; pageSize?: number } = {}) => {
+  notifyDeliveries: (q: { channelId?: number; state?: string; eventKind?: string; page?: number; pageSize?: number } = {}) => {
     const p = new URLSearchParams();
     if (q.channelId) p.set("channel_id", String(q.channelId));
     if (q.state) p.set("state", q.state);
+    if (q.eventKind) p.set("event_kind", q.eventKind);
     p.set("page", String(q.page ?? 1));
     p.set("page_size", String(q.pageSize ?? 50));
     return get<{ deliveries: NotificationDelivery[]; total: number; page: number; page_size: number }>(
