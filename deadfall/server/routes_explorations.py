@@ -418,9 +418,16 @@ async def finding_stats(request: Request):
 
 
 @router.get("/findings/export")
-async def export_findings(request: Request, format: str = "json", scope: str = "filtered", ids: str = ""):
-    import csv, io
-    from deadfall.report.findings import prepare, markdown, evidence_zip
+async def export_findings(
+    request: Request,
+    format: str = "json",
+    scope: str = "filtered",
+    ids: str = "",
+    include_dismissed: bool = False,
+):
+    import csv
+    import io
+    from deadfall.report.findings import prepare, markdown, evidence_zip, severity_sort_key
     from deadfall.server.finding_views import integer
 
     if scope not in ("filtered", "all", "selected"):
@@ -433,7 +440,23 @@ async def export_findings(request: Request, format: str = "json", scope: str = "
         if not selected or 0 in selected:
             raise HTTPException(400, "selected export requires valid finding IDs")
         filters["ids"] = selected
-    rows, _ = await finding_rows(**filters, limit=None)
+    explicit_status = scope == "filtered" and filters.get("status") not in (None, "", "all")
+    if not include_dismissed and not explicit_status and scope != "selected":
+        filters["exclude_statuses"] = DISMISSED_FINDING_STATUSES
+
+    rows = []
+    offset = 0
+    while len(rows) < MAX_EXPORT_FINDINGS:
+        batch_limit = min(EXPORT_BATCH_SIZE, MAX_EXPORT_FINDINGS - len(rows))
+        batch, total = await finding_rows(**filters, limit=batch_limit, offset=offset)
+        if not batch:
+            break
+        rows.extend(batch)
+        offset += len(batch)
+        if len(batch) < batch_limit or offset >= total:
+            break
+    rows.sort(key=severity_sort_key)
+
     try:
         found, bodies = await prepare(rows, request.app.state.data_dir, with_bodies=format == "md-zip")
         if format == "json":
@@ -444,16 +467,148 @@ async def export_findings(request: Request, format: str = "json", scope: str = "
             content, media, suffix = evidence_zip(found, bodies), "application/zip", "zip"
         else:
             out = io.StringIO()
-            fields = ["id", "name", "vulnclass", "severity", "status", "task_id", "task_name", "task_description", "created_at",
-                      "verification_status", "poe_level", "verification_note", "summary", "evidence", "counterevidence",
-                      "confidence_rationale", "report", "evidence_version", "report_evidence_version", "report_stale", "assets", "traffic_count"]
+            fields = ["id", "name", "vulnclass", "severity", "status", "report_state", "task_id", "task_name",
+                      "task_description", "created_at", "verification_status", "poe_level", "verification_note",
+                      "summary", "evidence", "counterevidence", "confidence_rationale", "report", "evidence_version",
+                      "report_evidence_version", "report_stale", "assets", "traffic_count"]
             writer = csv.DictWriter(out, fields, extrasaction="ignore")
             writer.writeheader()
-            writer.writerows({**f, "assets": json.dumps(f["assets"], default=str)} for f in found)
+            writer.writerows({**f, "assets": json.dumps(f.get("assets", []), default=str)} for f in found)
             content, media, suffix = out.getvalue(), "text/csv", "csv"
     except (ValueError, OSError) as exc:
         raise HTTPException(409, str(exc)) from exc
     return Response(content, media_type=media, headers={"Content-Disposition": f'attachment; filename="findings.{suffix}"'})
+
+
+FINDING_STATUSES = {
+    "pending",
+    "in_progress",
+    "confirmed",
+    "resolved",
+    "fixed",
+    "false_positive",
+    "ignored",
+    "duplicate",
+    "risk_accepted",
+}
+REPORT_STATES = {"none", "submitted", "accepted", "rejected", "duplicate"}
+FINDING_SEVERITIES = {"critical", "high", "medium", "low", "info"}
+DISMISSED_FINDING_STATUSES = ("false_positive", "duplicate", "ignored")
+EXPORT_BATCH_SIZE = 500
+MAX_EXPORT_FINDINGS = 10_000
+
+
+def _parse_bulk_ids(raw_ids) -> list[int]:
+    if not isinstance(raw_ids, list) or len(raw_ids) > 5000:
+        raise HTTPException(400, "ids must be a list of 1 to 500 positive integers")
+    parsed = []
+    for item in raw_ids:
+        if isinstance(item, bool):
+            raise HTTPException(400, "ids must contain positive integers")
+        if isinstance(item, int):
+            value = item
+        elif isinstance(item, str) and item.strip().isdecimal():
+            value = int(item.strip())
+        else:
+            raise HTTPException(400, "ids must contain positive integers")
+        if not 1 <= value <= 9223372036854775807:
+            raise HTTPException(400, "ids must contain positive integers")
+        parsed.append(value)
+    ids = list(dict.fromkeys(parsed))
+    if not 1 <= len(ids) <= 500:
+        raise HTTPException(400, "ids must contain 1 to 500 unique finding IDs")
+    return ids
+
+
+async def _reopen_goals_for_invalidated_finding(conn, node_id: int) -> None:
+    """Reopen goals proved exclusively by an invalidated finding node (#447)."""
+    await conn.execute(
+        """UPDATE exploration_nodes g
+           SET state='open', updated_at=now()
+           WHERE g.kind='goal' AND g.state='met'
+           AND EXISTS(
+               SELECT 1 FROM exploration_edges e
+               WHERE e.src_id=$1 AND e.dst_id=g.id AND e.rel='proves'
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM exploration_edges e
+               JOIN exploration_nodes ev ON ev.id=e.src_id
+               LEFT JOIN findings f ON f.node_id=ev.id
+               WHERE e.dst_id=g.id AND e.rel='proves' AND e.src_id<>$1
+               AND (ev.kind<>'finding' OR COALESCE(f.status,'pending') NOT IN ('false_positive','duplicate','ignored'))
+           )""",
+        node_id,
+    )
+
+
+@router.post("/findings/bulk")
+async def bulk_findings(body: dict):
+    allowed = {"ids", "status", "report_state", "severity"}
+    if set(body) - allowed:
+        raise HTTPException(400, "unsupported bulk finding fields")
+    ids = _parse_bulk_ids(body.get("ids"))
+    updates = {}
+    if "status" in body and body["status"] is not None:
+        if body["status"] not in FINDING_STATUSES:
+            raise HTTPException(400, "invalid status")
+        updates["status"] = body["status"]
+    if "report_state" in body and body["report_state"] is not None:
+        if body["report_state"] not in REPORT_STATES:
+            raise HTTPException(400, "invalid report_state")
+        updates["report_state"] = body["report_state"]
+    if "severity" in body and body["severity"] is not None:
+        if body["severity"] not in FINDING_SEVERITIES:
+            raise HTTPException(400, "invalid severity")
+        updates["severity"] = body["severity"]
+    if not updates:
+        raise HTTPException(400, "at least one of status, report_state, or severity is required")
+
+    async with pool().acquire() as conn, conn.transaction():
+        rows = await conn.fetch(
+            "SELECT * FROM findings WHERE id = ANY($1::bigint[]) ORDER BY id FOR UPDATE",
+            ids,
+        )
+        if not rows:
+            return {"updated": 0, "ids": [], "missing": ids}
+        found_ids = [r["id"] for r in rows]
+        found_set = set(found_ids)
+        missing_ids = [i for i in ids if i not in found_set]
+
+        args: list = [found_ids]
+        sets = []
+        for col in ("status", "report_state", "severity"):
+            if col in updates:
+                args.append(updates[col])
+                sets.append(f"{col}=${len(args)}")
+        await conn.execute(
+            f"UPDATE findings SET {','.join(sets)} WHERE id = ANY($1::bigint[])",
+            *args,
+        )
+
+        node_ids = [r["node_id"] for r in rows if r["node_id"]]
+        if node_ids:
+            await conn.execute(
+                "UPDATE exploration_nodes SET payload=payload||$2::jsonb WHERE id=ANY($1::bigint[])",
+                node_ids,
+                json.dumps(updates),
+            )
+
+        if "status" in updates:
+            from deadfall.db.lessons import extract as extract_lessons
+
+            new_status = str(updates["status"]).strip().lower()
+            affected_tasks = set()
+            for r in rows:
+                old_status = str(r["status"] or "").strip().lower()
+                if old_status != new_status:
+                    if new_status in DISMISSED_FINDING_STATUSES and r["node_id"]:
+                        await _reopen_goals_for_invalidated_finding(conn, r["node_id"])
+                    if r["task_id"] and (new_status in DISMISSED_FINDING_STATUSES or old_status in DISMISSED_FINDING_STATUSES):
+                        affected_tasks.add(r["task_id"])
+            for tid in sorted(affected_tasks):
+                await extract_lessons(tid, connection=conn)
+
+        return {"updated": len(found_ids), "ids": found_ids, "missing": missing_ids}
 
 
 @router.get("/findings/retests/active")
@@ -485,23 +640,27 @@ async def finding_detail(ident: int):
 @router.patch("/findings/{ident}")
 async def patch_finding(ident: int, body: dict):
     row = await finding(ident)
-    allowed = {"name", "summary", "evidence", "severity", "status", "report", "vulnclass", "asset_ids", "counterevidence", "confidence_rationale"}
+    allowed = {
+        "name",
+        "summary",
+        "evidence",
+        "severity",
+        "status",
+        "report_state",
+        "report",
+        "vulnclass",
+        "asset_ids",
+        "counterevidence",
+        "confidence_rationale",
+    }
     if set(body) - allowed:
         raise HTTPException(400, "unsupported finding fields")
-    if "severity" in body and body["severity"] not in ("critical", "high", "medium", "low", ""):
+    if "severity" in body and body["severity"] not in (*FINDING_SEVERITIES, ""):
         raise HTTPException(400, "invalid severity")
-    if "status" in body and body["status"] not in (
-        "pending",
-        "in_progress",
-        "confirmed",
-        "resolved",
-        "fixed",
-        "false_positive",
-        "ignored",
-        "duplicate",
-        "risk_accepted",
-    ):
+    if "status" in body and body["status"] not in FINDING_STATUSES:
         raise HTTPException(400, "invalid status")
+    if "report_state" in body and body["report_state"] not in REPORT_STATES:
+        raise HTTPException(400, "invalid report_state")
     async with pool().acquire() as conn, conn.transaction():
         from deadfall.server.routes_finding_traffic import locked
 
@@ -530,28 +689,12 @@ async def patch_finding(ident: int, body: dict):
                     )
         if body.get("status", row["status"]) != row["status"]:
             new_status = str(body.get("status", "")).strip().lower()
-            if row["node_id"] and new_status in ("false_positive", "duplicate", "ignored"):
-                # Reopen goals proved exclusively by this invalidated finding (#447).
-                await conn.execute(
-                    """UPDATE exploration_nodes g
-                       SET state='open', updated_at=now()
-                       WHERE g.kind='goal' AND g.state='met'
-                       AND EXISTS(
-                           SELECT 1 FROM exploration_edges e
-                           WHERE e.src_id=$1 AND e.dst_id=g.id AND e.rel='proves'
-                       )
-                       AND NOT EXISTS(
-                           SELECT 1 FROM exploration_edges e
-                           JOIN exploration_nodes ev ON ev.id=e.src_id
-                           LEFT JOIN findings f ON f.node_id=ev.id
-                           WHERE e.dst_id=g.id AND e.rel='proves' AND e.src_id<>$1
-                           AND (ev.kind<>'finding' OR COALESCE(f.status,'pending') NOT IN ('false_positive','duplicate','ignored'))
-                       )""",
-                    row["node_id"],
-                )
-            from deadfall.db.lessons import extract as extract_lessons
+            if row["node_id"] and new_status in DISMISSED_FINDING_STATUSES:
+                await _reopen_goals_for_invalidated_finding(conn, row["node_id"])
+            if row["task_id"]:
+                from deadfall.db.lessons import extract as extract_lessons
 
-            await extract_lessons(row["task_id"], connection=conn)
+                await extract_lessons(row["task_id"], connection=conn)
             await insert(
                 "notification_events",
                 {

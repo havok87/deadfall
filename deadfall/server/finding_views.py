@@ -1,11 +1,28 @@
 """Shared finding filters for lists, groups, trees and exports."""
 
+from __future__ import annotations
+
 from deadfall.db.connection import pool
 from deadfall.db.records import decoded
 from deadfall.server.finding_asset_tree import tree
 
-FILTER_KEYS = ('task', 'task_id', 'severity', 'status', 'verification_status', 'q', 'vulnclass', 'asset_scope', 'sort')
-SEVERITY_ORDER = "CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END"
+FILTER_KEYS = (
+    'task',
+    'task_id',
+    'severity',
+    'status',
+    'report_state',
+    'verification_status',
+    'q',
+    'vulnclass',
+    'asset_scope',
+    'sort',
+)
+SEVERITY_ORDER = (
+    "CASE lower(COALESCE(f.severity,'')) "
+    "WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 "
+    "WHEN 'low' THEN 4 WHEN 'info' THEN 5 ELSE 99 END"
+)
 
 
 def integer(value, *, default=0):
@@ -23,9 +40,11 @@ async def where(filters):
         args.append(value)
         return f'${len(args)}'
 
-    for column in ('severity', 'status', 'verification_status', 'vulnclass'):
+    for column in ('severity', 'status', 'report_state', 'verification_status', 'vulnclass'):
         if filters.get(column) not in (None, '', 'all'):
             clauses.append(f'f.{column}={add(filters[column])}')
+    if filters.get('exclude_statuses'):
+        clauses.append(f"NOT (COALESCE(f.status,'pending')=ANY({add(list(filters['exclude_statuses']))}::text[]))")
     task_id = filters.get('task_id')
     if task_id == '__unassigned__':
         clauses.append('(f.task_id IS NULL OR t.id IS NULL)')
@@ -69,9 +88,9 @@ async def rows(*, limit=100, offset=0, **filters):
     predicate, args = await where(filters)
     base = f'FROM findings f LEFT JOIN tasks t ON t.id=f.task_id WHERE {predicate}'
     total = await pool().fetchval('SELECT count(*) ' + base, *args)
-    if offset > total:
+    if offset >= total:
         return [], total
-    order = f'{SEVERITY_ORDER} DESC,' if filters.get('sort') == 'severity' else ''
+    order = f'{SEVERITY_ORDER} ASC,' if filters.get('sort') == 'severity' else ''
     query = "SELECT f.*,coalesce(t.name,'') AS task_name,coalesce(t.description,'') AS task_description,t.status AS task_status " + base
     query += f' ORDER BY {order} f.created_at DESC,f.id DESC'
     if limit is not None:
@@ -86,7 +105,7 @@ async def grouped(filters, page, size):
     totals = await pool().fetchrow(f'SELECT count(*) AS groups,coalesce(sum(n),0)::bigint AS findings FROM (SELECT count(*) AS n {base}) counts', *args)
     if (page-1)*size >= totals['groups']:
         return [], totals['groups'], totals['findings']
-    order = f'MAX({SEVERITY_ORDER}) DESC,' if filters.get('sort') == 'severity' else ''
+    order = f'MIN({SEVERITY_ORDER}) ASC,' if filters.get('sort') == 'severity' else ''
     counts = ','.join(f"count(*) FILTER(WHERE f.severity='{s}') AS {s}" for s in ('critical','high','medium','low'))
     query = f"SELECT t.id AS task_id,coalesce(t.name,'') AS task_name,coalesce(t.description,'') AS task_description,coalesce(t.status,'') AS task_status,count(*) AS count,{counts},max(f.created_at) AS last_found_at {base} ORDER BY {order} max(f.created_at) DESC,t.id DESC NULLS LAST LIMIT ${len(args)+1} OFFSET ${len(args)+2}"
     result = [dict(r) for r in await pool().fetch(query, *args, size, (page-1)*size)]
@@ -98,6 +117,7 @@ async def grouped(filters, page, size):
 async def dto(row, detail=False):
     result = {**row, 'id': str(row['id']), 'finding_id': str(row['id']),
               'task_id': str(row['task_id']) if row['task_id'] else '', 'ts': row['created_at'].isoformat()}
+    result['report_state'] = row.get('report_state') or 'none'
     assets = await pool().fetch("SELECT id,type,coalesce(nullif(url,''),nullif(domain,''),nullif(ip,''),app_name,'') AS label FROM assets WHERE id=ANY($1::bigint[]) ORDER BY id", [int(i) for i in row.get('asset_ids', [])])
     result['assets'] = [dict(a) for a in assets]
     result['traffic_count'] = await pool().fetchval('SELECT count(*) FROM finding_traffic_bindings WHERE finding_id=$1', row['id'])

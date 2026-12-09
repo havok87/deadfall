@@ -91,6 +91,24 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         configure(app.state.proxy_addr, proxy.ca_cert)
         stack.callback(configure)
 
+        import os
+
+        socks5_listen = (os.environ.get("DEADFALL_SOCKS5_LISTEN") or "").strip()
+        if socks5_listen:
+            from deadfall.traffic.raw_capture import Socks5CaptureServer
+
+            socks_srv = Socks5CaptureServer(socks5_listen, store)
+            await socks_srv.start()
+            stack.push_async_callback(socks_srv.stop)
+
+        tproxy_listen = (os.environ.get("DEADFALL_TRANSPARENT_TCP_LISTEN") or "").strip()
+        if tproxy_listen:
+            from deadfall.traffic.raw_capture import TransparentTcpCaptureServer
+
+            tproxy_srv = TransparentTcpCaptureServer(tproxy_listen, store)
+            await tproxy_srv.start()
+            stack.push_async_callback(tproxy_srv.stop)
+
         enrich = EnrichEngine(proxy_addr=app.state.proxy_addr)
         app.state.enrich = enrich
         await enrich.start()
@@ -194,6 +212,7 @@ def create_app(
     from deadfall.server.routes_companies import router as companies_router
     from deadfall.server.routes_conversations import router as conversations_router
     from deadfall.server.routes_explorations import router as explorations_router
+    from deadfall.server.routes_handoff import router as handoff_router
     from deadfall.server.routes_intercept import router as intercept_router
     from deadfall.server.routes_llm import router as llm_router
     from deadfall.server.routes_misc import router as misc_router, public_router
@@ -219,6 +238,7 @@ def create_app(
     app.include_router(assets_router, prefix="/api")
     app.include_router(companies_router)
     app.include_router(explorations_router)
+    app.include_router(handoff_router)
     app.include_router(llm_router)
     app.include_router(agents_router)
     app.include_router(tools_router)

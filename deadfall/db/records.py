@@ -24,6 +24,8 @@ TABLES = frozenset(
         "agent_triggers",
         "agent_visibility",
         "agents",
+        "assessment_receiver_logs",
+        "assessment_receivers",
         "asset_intercept_rules",
         "assets",
         "companies",
@@ -49,6 +51,7 @@ TABLES = frozenset(
         "notification_channels",
         "notification_deliveries",
         "notification_events",
+        "proxy_pool",
         "rsi_lesson_evidence",
         "rsi_lesson_usage",
         "rsi_lessons",
@@ -74,6 +77,9 @@ TABLES = frozenset(
         "tool_usage",
         "tools",
         "traffic_evidence_snapshots",
+        "traffic_hook_versions",
+        "traffic_hooks",
+        "traffic_rewrite_rules",
     }
 )
 _columns: dict[str, dict[str, dict]] = {}
