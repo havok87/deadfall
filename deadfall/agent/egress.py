@@ -10,6 +10,10 @@ from deadfall.db.settings import get_setting
 _recording_proxy = ""
 _ca_cert = ""
 PACE_USER = "deadfall-pace"
+DEFAULT_TARGET_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 11_1) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.88 Safari/537.36"
+)
 
 
 def mark_proxy(proxy):

@@ -13,6 +13,7 @@ from pathlib import Path
 
 import httpx
 
+from deadfall.agent.egress import DEFAULT_TARGET_USER_AGENT
 from deadfall.db.settings import get_setting
 
 
@@ -48,6 +49,8 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
         verify = await execution_ssl_context(task_id, work_dir, proxy=proxy)
         headers = {k: render(v, params) for k, v in spec.get("headers", {}).items()}
         headers.update(await execution_headers(task_id, work_dir, proxy=proxy))
+        if not any(name.lower() == "user-agent" for name in headers):
+            headers["User-Agent"] = DEFAULT_TARGET_USER_AGENT
         from deadfall.egress import transport
         async with httpx.AsyncClient(
             transport=transport("custom:" + json.dumps(spec, sort_keys=True), proxy=proxy or None, verify=verify),

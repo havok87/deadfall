@@ -8,6 +8,8 @@ from typing import Any, Callable, Awaitable
 
 import httpx
 
+from deadfall.agent.egress import DEFAULT_TARGET_USER_AGENT
+
 log = logging.getLogger("deadfall.agent.tools")
 
 
@@ -131,6 +133,8 @@ async def _http_request(params: dict[str, Any]) -> str:
     method = params.get("method", "GET").upper()
     url = params["url"]
     headers = {**params.get("headers", {}), **await execution_headers(task_id, work_dir, proxy=proxy)}
+    if not any(name.lower() == "user-agent" for name in headers):
+        headers["User-Agent"] = DEFAULT_TARGET_USER_AGENT
     body = params.get("body")
     timeout = params.get("timeout", 30)
     from deadfall.egress import transport
