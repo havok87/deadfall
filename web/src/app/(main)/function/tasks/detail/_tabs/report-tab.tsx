@@ -6,6 +6,7 @@ import { CheckIcon, CopyIcon, FileTextIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { Markdown } from "@/components/markdown";
+import { ScrollToEndButton } from "@/components/scroll-to-end-button";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { api } from "@/lib/api";
@@ -15,6 +16,18 @@ export function ReportTab({ taskId }: { taskId: string }) {
   const [report, setReport] = React.useState<string>("");
   const [loading, setLoading] = React.useState(true);
   const [copied, setCopied] = React.useState(false);
+  const [showScrollToEnd, setShowScrollToEnd] = React.useState(false);
+  const scrollRef = React.useRef<HTMLDivElement>(null);
+
+  const updateScrollButton = React.useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) {
+      setShowScrollToEnd(false);
+      return;
+    }
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setShowScrollToEnd(distanceToBottom > 48);
+  }, []);
 
   React.useEffect(() => {
     let active = true;
@@ -34,6 +47,21 @@ export function ReportTab({ taskId }: { taskId: string }) {
       active = false;
     };
   }, [taskId]);
+
+  React.useEffect(() => {
+    if (!report) {
+      setShowScrollToEnd(false);
+      return;
+    }
+    const frame = window.requestAnimationFrame(updateScrollButton);
+    return () => window.cancelAnimationFrame(frame);
+  }, [report, updateScrollButton]);
+
+  function scrollToEnd() {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+  }
 
   async function copy() {
     if (!report) return;
@@ -57,8 +85,15 @@ export function ReportTab({ taskId }: { taskId: string }) {
     );
   } else if (report) {
     content = (
-      <div className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-4">
-        <Markdown text={report} />
+      <div className="relative">
+        <div
+          ref={scrollRef}
+          onScroll={updateScrollButton}
+          className="max-h-[60vh] overflow-auto rounded-md border bg-muted/20 p-4"
+        >
+          <Markdown text={report} />
+        </div>
+        <ScrollToEndButton visible={showScrollToEnd} onClick={scrollToEnd} />
       </div>
     );
   } else {

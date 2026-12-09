@@ -5,18 +5,43 @@ import { TargetExemptionsCard } from "@/components/target-approvals";
 
 import * as React from "react";
 
-import { CpuIcon, FlaskConicalIcon, GaugeIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";
+import {
+  CheckCircle2Icon,
+  CpuIcon,
+  FlaskConicalIcon,
+  GaugeIcon,
+  KeyboardIcon,
+  Loader2Icon,
+  PlugZapIcon,
+  PlusIcon,
+  RadioTowerIcon,
+  SearchIcon,
+  ShieldAlertIcon,
+  Trash2Icon,
+  XCircleIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { PacingMode, Settings } from "@/lib/types";
+import type { PacingMode, ProxyPoolEntry, Settings } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
@@ -35,6 +60,23 @@ export default function SystemSettingsPage() {
   const [savingProxy, setSavingProxy] = React.useState(false);
   const [globalProxyInput, setGlobalProxyInput] = React.useState("");
   const [savingGlobalProxy, setSavingGlobalProxy] = React.useState(false);
+  const [testingGlobalProxy, setTestingGlobalProxy] = React.useState(false);
+  const [globalProxyTestResult, setGlobalProxyTestResult] = React.useState<{
+    ok: boolean;
+    latency_ms?: number;
+    status_code?: number;
+    error?: string;
+  } | null>(null);
+  const [proxyPool, setProxyPool] = React.useState<ProxyPoolEntry[]>([]);
+  const [poolLoading, setPoolLoading] = React.useState(true);
+  const [testingProxyId, setTestingProxyId] = React.useState<number | null>(null);
+  const [activatingProxyId, setActivatingProxyId] = React.useState<number | null>(null);
+  const [deletingProxyId, setDeletingProxyId] = React.useState<number | null>(null);
+  const [addProxyOpen, setAddProxyOpen] = React.useState(false);
+  const [newProxyName, setNewProxyName] = React.useState("");
+  const [newProxyUrl, setNewProxyUrl] = React.useState("");
+  const [newProxyNote, setNewProxyNote] = React.useState("");
+  const [creatingProxy, setCreatingProxy] = React.useState(false);
   const [testing, setTesting] = React.useState(false);
   const [loaded, setLoaded] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
@@ -143,13 +185,25 @@ export default function SystemSettingsPage() {
       .finally(() => setSaving(false));
   };
 
+  const loadProxies = React.useCallback(async () => {
+    setPoolLoading(true);
+    try {
+      setProxyPool(await api.proxies());
+    } catch {
+      // Keep previous list on transient error.
+    } finally {
+      setPoolLoading(false);
+    }
+  }, []);
+
   React.useEffect(() => {
     api
       .settings()
       .then(apply)
       .catch(() => undefined)
       .finally(() => setLoaded(true));
-  }, [apply]);
+    void loadProxies();
+  }, [apply, loadProxies]);
 
   const toggleTraffic = (v: boolean) => {
     setTrafficCapture(v); // optimistic
@@ -283,10 +337,96 @@ export default function SystemSettingsPage() {
       .setSettings({ global_proxy: globalProxyInput.trim() })
       .then((s) => {
         apply(s);
+        setGlobalProxyTestResult(null);
         toast.success(globalProxyInput.trim() ? "Saved global proxy" : "Cleared global proxy (direct connection)");
       })
       .catch((e) => toast.error("Save failed: " + (e as Error).message))
       .finally(() => setSavingGlobalProxy(false));
+  };
+
+  const testGlobalProxy = async () => {
+    if (testingGlobalProxy) return;
+    setTestingGlobalProxy(true);
+    setGlobalProxyTestResult(null);
+    try {
+      const res = await api.testProxy({ url: globalProxyInput.trim() });
+      setGlobalProxyTestResult(res);
+      if (res.ok) {
+        toast.success(`Proxy connection OK${res.latency_ms != null ? ` (${res.latency_ms} ms)` : ""}`);
+      } else {
+        toast.error(res.error || "Proxy connection failed");
+      }
+    } catch (e) {
+      const msg = (e as Error).message;
+      setGlobalProxyTestResult({ ok: false, error: msg });
+      toast.error(`Proxy test failed: ${msg}`);
+    } finally {
+      setTestingGlobalProxy(false);
+    }
+  };
+
+  const createPoolProxy = async () => {
+    const name = newProxyName.trim();
+    const url = newProxyUrl.trim();
+    if (!name || !url) {
+      toast.error("Proxy name and URL are required");
+      return;
+    }
+    setCreatingProxy(true);
+    try {
+      await api.createProxy({ name, url, note: newProxyNote.trim(), enabled: true });
+      toast.success(`Added proxy "${name}"`);
+      setAddProxyOpen(false);
+      setNewProxyName("");
+      setNewProxyUrl("");
+      setNewProxyNote("");
+      await loadProxies();
+    } catch (e) {
+      toast.error(`Failed to add proxy: ${(e as Error).message}`);
+    } finally {
+      setCreatingProxy(false);
+    }
+  };
+
+  const testPoolProxy = async (p: ProxyPoolEntry) => {
+    setTestingProxyId(p.id);
+    try {
+      const res = await api.testProxy({ id: p.id });
+      if (res.ok) toast.success(`${p.name}: OK (${res.latency_ms ?? "?"} ms)`);
+      else toast.error(`${p.name}: ${res.error || "test failed"}`);
+      await loadProxies();
+    } catch (e) {
+      toast.error(`Proxy test failed: ${(e as Error).message}`);
+    } finally {
+      setTestingProxyId(null);
+    }
+  };
+
+  const activatePoolProxy = async (p: ProxyPoolEntry) => {
+    setActivatingProxyId(p.id);
+    try {
+      await api.activateProxy(p.id);
+      toast.success(`Activated proxy "${p.name}"`);
+      await Promise.all([loadProxies(), api.settings().then(apply).catch(() => undefined)]);
+    } catch (e) {
+      toast.error(`Activation failed: ${(e as Error).message}`);
+    } finally {
+      setActivatingProxyId(null);
+    }
+  };
+
+  const deletePoolProxy = async (p: ProxyPoolEntry) => {
+    if (!window.confirm(`Delete proxy "${p.name}" from the pool?`)) return;
+    setDeletingProxyId(p.id);
+    try {
+      await api.deleteProxy(p.id);
+      toast.success(`Deleted proxy "${p.name}"`);
+      await loadProxies();
+    } catch (e) {
+      toast.error(`Delete failed: ${(e as Error).message}`);
+    } finally {
+      setDeletingProxyId(null);
+    }
   };
 
   // Run a real "test" search ("test") against the CURRENT form values (backend +
@@ -428,28 +568,207 @@ export default function SystemSettingsPage() {
               does the dialing itself, invisible to tools and reliably effective.
             </CardDescription>
           </CardHeader>
-          <CardContent className="flex flex-col gap-2">
+          <CardContent className="flex flex-col gap-3">
             <Label htmlFor="global-proxy" className="text-sm font-normal text-muted-foreground">
               Proxy address
             </Label>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <Input
                 id="global-proxy"
                 autoComplete="off"
+                className="min-w-48 flex-1"
                 placeholder="socks5://user:pass@host:1080 or http://host:port (empty = direct)"
                 value={globalProxyInput}
                 disabled={!loaded || savingGlobalProxy}
-                onChange={(e) => setGlobalProxyInput(e.target.value)}
+                onChange={(e) => {
+                  setGlobalProxyInput(e.target.value);
+                  setGlobalProxyTestResult(null);
+                }}
               />
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => void testGlobalProxy()}
+                disabled={!loaded || testingGlobalProxy || !globalProxyInput.trim()}
+              >
+                {testingGlobalProxy ? (
+                  <Loader2Icon className="size-3.5 animate-spin" />
+                ) : (
+                  <PlugZapIcon className="size-3.5" />
+                )}
+                {testingGlobalProxy ? "Testing…" : "Test Connection"}
+              </Button>
               <Button type="button" onClick={saveGlobalProxy} disabled={!loaded || savingGlobalProxy}>
                 Save
               </Button>
             </div>
+            {globalProxyTestResult && (
+              <Alert variant={globalProxyTestResult.ok ? "default" : "destructive"}>
+                {globalProxyTestResult.ok ? (
+                  <CheckCircle2Icon className="text-emerald-500" />
+                ) : (
+                  <XCircleIcon />
+                )}
+                <AlertTitle>
+                  {globalProxyTestResult.ok ? "Proxy connection succeeded" : "Proxy connection failed"}
+                </AlertTitle>
+                <AlertDescription>
+                  {globalProxyTestResult.ok
+                    ? [
+                        globalProxyTestResult.latency_ms != null ? `Latency: ${globalProxyTestResult.latency_ms} ms` : "",
+                        globalProxyTestResult.status_code ? `HTTP ${globalProxyTestResult.status_code}` : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ") || "Reachable"
+                    : globalProxyTestResult.error || "Connection check failed"}
+                </AlertDescription>
+              </Alert>
+            )}
             <p className="text-muted-foreground text-xs">
               {globalProxyInput.trim() ? "Configured · all target traffic egresses through this proxy" : "Not configured · target traffic egresses directly"}
             </p>
+
+            <div className="mt-2 border-t pt-4">
+              <div className="mb-3 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-sm font-medium">Proxy Pool</div>
+                  <p className="text-xs text-muted-foreground">
+                    Save reusable upstream proxies, verify connectivity, and switch the active global proxy in one click.
+                  </p>
+                </div>
+                <Button type="button" size="sm" variant="outline" onClick={() => setAddProxyOpen(true)}>
+                  <PlusIcon className="size-3.5" />
+                  Add Proxy
+                </Button>
+              </div>
+              {poolLoading && proxyPool.length === 0 ? (
+                <p className="text-xs text-muted-foreground">Loading proxy pool…</p>
+              ) : proxyPool.length === 0 ? (
+                <p className="rounded-md border border-dashed p-3 text-center text-xs text-muted-foreground">
+                  No saved proxies in the pool yet.
+                </p>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {proxyPool.map((p) => (
+                    <div
+                      key={p.id}
+                      className={cn(
+                        "flex flex-col gap-2 rounded-md border p-2.5 text-xs sm:flex-row sm:items-center sm:justify-between",
+                        p.is_active && "border-emerald-500/40 bg-emerald-500/5",
+                      )}
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-sm">{p.name}</span>
+                          {p.is_active && (
+                            <Badge variant="outline" className="border-emerald-500/40 text-emerald-600 dark:text-emerald-400">
+                              Active
+                            </Badge>
+                          )}
+                          {p.last_test_ok === true && (
+                            <Badge variant="secondary" className="font-mono text-[10px] text-emerald-600 dark:text-emerald-400">
+                              OK{p.last_test_ms != null ? ` · ${p.last_test_ms} ms` : ""}
+                            </Badge>
+                          )}
+                          {p.last_test_ok === false && (
+                            <Badge variant="destructive" className="text-[10px]" title={p.last_test_error}>
+                              Failed
+                            </Badge>
+                          )}
+                        </div>
+                        <div className="truncate font-mono text-muted-foreground">{p.url}</div>
+                        {p.last_test_ok === false && p.last_test_error && (
+                          <div className="text-destructive truncate">{p.last_test_error}</div>
+                        )}
+                        {p.note && <div className="text-muted-foreground">{p.note}</div>}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={testingProxyId === p.id}
+                          onClick={() => void testPoolProxy(p)}
+                        >
+                          {testingProxyId === p.id ? <Loader2Icon className="size-3 animate-spin" /> : "Test"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant={p.is_active ? "secondary" : "default"}
+                          disabled={p.is_active || activatingProxyId === p.id}
+                          onClick={() => void activatePoolProxy(p)}
+                        >
+                          {activatingProxyId === p.id ? "Activating…" : p.is_active ? "Active" : "Activate"}
+                        </Button>
+                        <Button
+                          type="button"
+                          size="icon-xs"
+                          variant="ghost"
+                          className="text-destructive hover:text-destructive"
+                          disabled={deletingProxyId === p.id}
+                          onClick={() => void deletePoolProxy(p)}
+                          aria-label={`Delete proxy ${p.name}`}
+                        >
+                          <Trash2Icon className="size-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
+
+        <Dialog open={addProxyOpen} onOpenChange={setAddProxyOpen}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Add proxy to pool</DialogTitle>
+              <DialogDescription>
+                Credentials in the proxy URL are masked when displayed back in the pool list.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-3 py-1">
+              <div className="space-y-1.5">
+                <Label htmlFor="pool-proxy-name">Name</Label>
+                <Input
+                  id="pool-proxy-name"
+                  placeholder="e.g. Corp Jumpbox SOCKS5"
+                  value={newProxyName}
+                  onChange={(e) => setNewProxyName(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pool-proxy-url">Proxy URL</Label>
+                <Input
+                  id="pool-proxy-url"
+                  className="font-mono"
+                  placeholder="socks5://user:pass@127.0.0.1:1080"
+                  value={newProxyUrl}
+                  onChange={(e) => setNewProxyUrl(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <Label htmlFor="pool-proxy-note">Note (optional)</Label>
+                <Input
+                  id="pool-proxy-note"
+                  placeholder="Region or egress note"
+                  value={newProxyNote}
+                  onChange={(e) => setNewProxyNote(e.target.value)}
+                />
+              </div>
+            </div>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setAddProxyOpen(false)} disabled={creatingProxy}>
+                Cancel
+              </Button>
+              <Button onClick={() => void createPoolProxy()} disabled={creatingProxy}>
+                {creatingProxy ? "Adding…" : "Add Proxy"}
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>
@@ -685,8 +1004,13 @@ export default function SystemSettingsPage() {
                 <div className="flex items-center gap-2">
                   <Input
                     id="brave-key"
+                    name="provider-token-brave"
                     type="password"
-                    autoComplete="off"
+                    autoComplete="new-password"
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    spellCheck={false}
                     placeholder={braveKeySet ? "Configured (leave empty to keep)" : "Enter Brave API Key"}
                     value={braveKeyInput}
                     disabled={!loaded || savingKey}
@@ -720,8 +1044,13 @@ export default function SystemSettingsPage() {
                 <div className="flex items-center gap-2">
                   <Input
                     id="tavily-key"
+                    name="provider-token-tavily"
                     type="password"
-                    autoComplete="off"
+                    autoComplete="new-password"
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    spellCheck={false}
                     placeholder={tavilyKeySet ? "Configured (leave empty to keep)" : "Enter Tavily API Key (tvly-…)"}
                     value={tavilyKeyInput}
                     disabled={!loaded || savingTavilyKey}
@@ -753,8 +1082,13 @@ export default function SystemSettingsPage() {
                 <div className="flex items-center gap-2">
                   <Input
                     id="keenable-key"
+                    name="provider-token-keenable"
                     type="password"
-                    autoComplete="off"
+                    autoComplete="new-password"
+                    data-1p-ignore="true"
+                    data-lpignore="true"
+                    data-bwignore="true"
+                    spellCheck={false}
                     placeholder={keenableKeySet ? "Configured (leave empty to keep)" : "Enter Keenable API Key"}
                     value={keenableKeyInput}
                     disabled={!loaded || savingKeenableKey}

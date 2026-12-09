@@ -37,10 +37,12 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { statusMeta, type Tone, toneClasses } from "@/lib/status";
-import type { ActiveFindingRetest, Finding, FindingStatus, Severity, VerificationStatus } from "@/lib/types";
+import type { ActiveFindingRetest, Finding, FindingStatus, ReportState, Severity, VerificationStatus } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
+
+export const REPORT_STATES: ReportState[] = ["none", "submitted", "accepted", "rejected", "duplicate"];
 
 export const FINDING_STATUSES: FindingStatus[] = [
   "pending",
@@ -125,7 +127,7 @@ export function fmtTime(ts: string) {
   });
 }
 
-const COLUMN_COUNT = 9;
+const COLUMN_COUNT = 10;
 
 interface FindingsTableProps {
   items: Finding[];
@@ -141,6 +143,7 @@ interface FindingsTableProps {
   saving: boolean;
   onSave: (finding: Finding) => void;
   onStatusChange: (finding: Finding, next: FindingStatus) => void;
+  onReportStateChange: (finding: Finding, next: ReportState) => void;
   onRetest: (finding: Finding) => void;
   activeRetests: Record<string, ActiveFindingRetest>;
   onDeepen: (finding: Finding) => void;
@@ -164,6 +167,7 @@ export function FindingsTable({
   saving,
   onSave,
   onStatusChange,
+  onReportStateChange,
   onRetest,
   activeRetests,
   onDeepen,
@@ -181,7 +185,7 @@ export function FindingsTable({
 
   return (
     /* Fixed column widths keep expanded content from stretching the table; narrow screens scroll horizontally inside the table only. */
-    <Table className="min-w-[60rem] table-fixed">
+    <Table className="min-w-[68rem] table-fixed">
       <TableHeader>
         <TableRow>
           <TableHead className="w-8">
@@ -196,6 +200,7 @@ export function FindingsTable({
           <TableHead>Vulnerability</TableHead>
           <TableHead className="w-44">Asset</TableHead>
           <TableHead className="w-28">Status</TableHead>
+          <TableHead className="w-28">Report</TableHead>
           <TableHead className="w-32">Task</TableHead>
           <TableHead className="w-24">Time</TableHead>
           <TableHead className="w-48">Actions</TableHead>
@@ -294,6 +299,27 @@ export function FindingsTable({
                     </Select>
                   ) : (
                     <StatusBadge domain="finding" value={f.status} dot />
+                  )}
+                </TableCell>
+                <TableCell onClick={(e) => e.stopPropagation()}>
+                  {f.finding_id ? (
+                    <Select
+                      value={f.report_state ?? "none"}
+                      onValueChange={(v) => onReportStateChange(f, v as ReportState)}
+                    >
+                      <SelectTrigger size="sm" className="h-7 w-full border-none px-1 shadow-none focus-visible:ring-0">
+                        <StatusBadge domain="reportState" value={f.report_state ?? "none"} dot />
+                      </SelectTrigger>
+                      <SelectContent position="popper" align="end">
+                        {REPORT_STATES.map((rs) => (
+                          <SelectItem key={rs} value={rs}>
+                            {statusMeta("reportState", rs).label}
+                          </SelectItem>
+                        ))}
+                      </SelectContent>
+                    </Select>
+                  ) : (
+                    <StatusBadge domain="reportState" value={f.report_state ?? "none"} dot />
                   )}
                 </TableCell>
                 <TableCell>

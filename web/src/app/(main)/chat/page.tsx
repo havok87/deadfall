@@ -27,6 +27,7 @@ import {
 import { toast } from "sonner";
 
 import { MentionTextarea } from "@/components/mention-textarea";
+import { ScrollToEndButton } from "@/components/scroll-to-end-button";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
@@ -99,6 +100,7 @@ const CONVERSATION_LIST_PAGE = 100;
 // rail looks the same after a reload; unknown keys are harmless (a deleted agent
 // simply never renders a group again).
 const COLLAPSED_AGENTS_KEY = "deadfall.chat.collapsed-agents";
+const LAST_CONVERSATION_KEY = "deadfall.chat.last-conversation";
 
 function conversationIsPinned(conversation: Conversation): boolean {
   return conversation.pinned ?? Boolean(conversation.pinned_at);
@@ -622,6 +624,7 @@ function ChatView({
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
   const atBottomRef = React.useRef(true);
+  const [showScrollToEnd, setShowScrollToEnd] = React.useState(false);
   const viewport = React.useCallback(
     () => (contentRef.current?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null,
     [],
@@ -658,7 +661,9 @@ function ChatView({
     if (!vp) return;
     const onScroll = () => {
       if (approvalFocus.state && !focusHistory.ready) return;
-      atBottomRef.current = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
+      const atBottom = vp.scrollTop + vp.clientHeight >= vp.scrollHeight - 60;
+      atBottomRef.current = atBottom;
+      setShowScrollToEnd(!atBottom && vp.scrollHeight > vp.clientHeight + 40);
       if (vp.scrollTop <= 80) void loadEarlier(); // near top → pull an older page
     };
     vp.addEventListener("scroll", onScroll, { passive: true });
@@ -671,15 +676,30 @@ function ChatView({
     if (vp) {
       vp.scrollTop = vp.scrollHeight;
       atBottomRef.current = true;
+      setShowScrollToEnd(false);
     }
   }, [conv.id, viewport]);
   // new activity → stick to bottom only if the user is already pinned there
   // biome-ignore lint/correctness/useExhaustiveDependencies: message and running changes intentionally retrigger bottom anchoring.
   React.useLayoutEffect(() => {
-    if (approvalFocus.state || !atBottomRef.current) return;
+    if (approvalFocus.state) return;
     const vp = viewport();
-    if (vp) vp.scrollTop = vp.scrollHeight;
+    if (!vp) return;
+    if (atBottomRef.current) {
+      vp.scrollTop = vp.scrollHeight;
+      setShowScrollToEnd(false);
+    } else {
+      setShowScrollToEnd(vp.scrollHeight > vp.clientHeight + 40);
+    }
   }, [messages, running, viewport, approvalFocus.state]);
+
+  const scrollToBottom = React.useCallback(() => {
+    const vp = viewport();
+    if (!vp) return;
+    vp.scrollTo({ top: vp.scrollHeight, behavior: "smooth" });
+    atBottomRef.current = true;
+    setShowScrollToEnd(false);
+  }, [viewport]);
 
   // Per-conversation token total, live — same accounting as the main-agent
   // console: completed runs' `result` sum + the in-progress run's latest `usage`.
@@ -797,22 +817,25 @@ function ChatView({
       <TargetApprovals key={conv.id} kind="conversations" id={String(conv.id)} />
 
       {/* messages */}
-      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
-        <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
-          {messages.length === 0 && !running ? (
-            <div className="text-muted-foreground py-10 text-center text-sm">
-              Start a conversation with "{agent?.name ?? conv.agent_key}"
-            </div>
-          ) : (
-            <>
-              {hasMore && (
-                <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
-              )}
-              <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
-            </>
-          )}
-        </div>
-      </ScrollArea>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+          <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
+            {messages.length === 0 && !running ? (
+              <div className="text-muted-foreground py-10 text-center text-sm">
+                Start a conversation with "{agent?.name ?? conv.agent_key}"
+              </div>
+            ) : (
+              <>
+                {hasMore && (
+                  <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">Scroll up to load earlier messages…</div>
+                )}
+                <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
+              </>
+            )}
+          </div>
+        </ScrollArea>
+        <ScrollToEndButton visible={showScrollToEnd} onClick={scrollToBottom} />
+      </div>
 
       <Composer
         value={input}
@@ -1054,12 +1077,24 @@ export default function ChatPage() {
   const [selectedId, setSelectedId] = React.useState<number | null>(null);
   const [sourceRequested, setSourceRequested] = React.useState(false);
   const [convsLoaded, setConvsLoaded] = React.useState(false);
+  const hydratedRef = React.useRef(false);
+  const restoringFromStorageRef = React.useRef(false);
   const selectConversation = React.useCallback((id: number | null) => {
+    restoringFromStorageRef.current = false;
     if (id !== selectedId) {
       const url = new URL(window.location.href);
       url.searchParams.delete("approval");
       setSourceRequested(false);
-      window.history.replaceState(null, "", url);
+      if (id != null) url.searchParams.set("c", String(id));
+      else url.searchParams.delete("c");
+      window.history.pushState({ c: id }, "", url);
+      if (id == null) {
+        try {
+          window.localStorage.removeItem(LAST_CONVERSATION_KEY);
+        } catch {
+          // ignore storage errors
+        }
+      }
     }
     setSelectedId(id);
   }, [selectedId]);
@@ -1149,25 +1184,66 @@ export default function ChatPage() {
     });
   }, []);
 
-  // Restore the open conversation from the URL (?c=<id>) on mount, so a refresh
-  // returns to the same thread instead of the empty draft view. Runs after
-  // hydration (not a lazy useState init) to avoid a server/client mismatch.
+  // Restore the open conversation from the URL (?c=<id>) or localStorage on mount,
+  // and listen to browser Back/Forward history navigation.
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    setSourceRequested(params.has("approval"));
+    const hasApproval = params.has("approval");
+    setSourceRequested(hasApproval);
     const c = params.get("c");
     const id = c ? Number(c) : NaN;
-    if (Number.isFinite(id)) setSelectedId(id);
+    if (Number.isFinite(id)) {
+      setSelectedId(id);
+    } else if (!hasApproval) {
+      const saved = getLocalStorageValue(LAST_CONVERSATION_KEY);
+      const savedId = saved ? Number(saved) : NaN;
+      if (Number.isFinite(savedId) && savedId > 0) {
+        restoringFromStorageRef.current = true;
+        setSelectedId(savedId);
+      }
+    }
+    hydratedRef.current = true;
   }, []);
-  // Mirror the current selection into the URL (replaceState → no history spam). A
-  // selectedId with no matching conversation (e.g. a stale ?c=, or a just-created
-  // one before reloadConvs lands) simply renders the draft view — harmless — so we
-  // deliberately do NOT auto-clear it here (that raced new-conversation creation).
+
   React.useEffect(() => {
+    const onPopState = () => {
+      restoringFromStorageRef.current = false;
+      const params = new URLSearchParams(window.location.search);
+      setSourceRequested(params.has("approval"));
+      const c = params.get("c");
+      const id = c ? Number(c) : NaN;
+      setSelectedId(Number.isFinite(id) ? id : null);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  React.useEffect(() => {
+    if (!convsLoaded || !restoringFromStorageRef.current) return;
+    restoringFromStorageRef.current = false;
+    if (selectedId != null && !convs.some((c) => c.id === selectedId)) {
+      setSelectedId(null);
+      try {
+        window.localStorage.removeItem(LAST_CONVERSATION_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [convs, convsLoaded, selectedId]);
+
+  React.useEffect(() => {
+    if (!hydratedRef.current) return;
+    if (selectedId != null) {
+      setLocalStorageValue(LAST_CONVERSATION_KEY, String(selectedId));
+    }
     const url = new URL(window.location.href);
-    if (selectedId != null) url.searchParams.set("c", String(selectedId));
-    else url.searchParams.delete("c");
-    window.history.replaceState(null, "", url);
+    const current = url.searchParams.get("c");
+    const desired = selectedId != null ? String(selectedId) : null;
+    if (current !== desired) {
+      if (desired != null) url.searchParams.set("c", desired);
+      else url.searchParams.delete("c");
+      window.history.replaceState(null, "", url);
+    }
   }, [selectedId]);
 
   const selected = React.useMemo(() => convs.find((c) => c.id === selectedId) ?? null, [convs, selectedId]);
@@ -1254,6 +1330,13 @@ export default function ChatPage() {
       try {
         await api.deleteConversation(id);
         setSelectedId((current) => (current === id ? null : current));
+        try {
+          if (getLocalStorageValue(LAST_CONVERSATION_KEY) === String(id)) {
+            window.localStorage.removeItem(LAST_CONVERSATION_KEY);
+          }
+        } catch {
+          // ignore storage errors
+        }
         setSelectedConversationIds((current) => {
           if (!current.has(id)) return current;
           const next = new Set(current);
@@ -1532,6 +1615,11 @@ export default function ChatPage() {
                   const insertAt = firstUnpinned < 0 ? prev.length : firstUnpinned;
                   return [...prev.slice(0, insertAt), c, ...prev.slice(insertAt)];
                 });
+                restoringFromStorageRef.current = false;
+                const url = new URL(window.location.href);
+                url.searchParams.delete("approval");
+                url.searchParams.set("c", String(c.id));
+                window.history.pushState({ c: c.id }, "", url);
                 setSelectedId(c.id);
                 void reloadConvs();
               }}

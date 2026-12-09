@@ -62,6 +62,7 @@ import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useCompanyScope } from "@/stores/company-scope";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "bg-emerald-100 text-emerald-700",
@@ -108,6 +109,7 @@ const TABS: { key: string; label: string; icon: LucideIcon }[] = [
 ];
 
 export default function AssetsPage() {
+  const { selectedCompanyId } = useCompanyScope();
   const [rows, setRows] = React.useState<Asset[]>([]);
   const [total, setTotal] = React.useState(0);
   const [companies, setCompanies] = React.useState<Company[]>([]);
@@ -143,12 +145,12 @@ export default function AssetsPage() {
         /* Keep the last successful company snapshot on a transient failure. */
       });
     api
-      .assetCounts()
+      .assetCounts("", selectedCompanyId ?? undefined)
       .then(setCounts)
       .catch(() => {
         /* Keep the last successful counters on a transient failure. */
       });
-  }, []);
+  }, [selectedCompanyId]);
 
   // Manual refresh: reload counts/companies and re-fetch the current page.
   const refresh = React.useCallback(() => {
@@ -254,7 +256,10 @@ export default function AssetsPage() {
     const offset = page * size;
     const run = async () => {
       try {
-        const r = dsl ? await api.searchAssets(dsl, tab, size, offset) : await api.assets(tab, size, offset);
+        const companyFilter = selectedCompanyId ?? undefined;
+        const r = dsl
+          ? await api.searchAssets(dsl, tab, size, offset, companyFilter)
+          : await api.assets(tab, size, offset, companyFilter);
         if (assetsRequestRef.current !== request) return;
         setRows(r.assets);
         setRowsTab(tab);
@@ -278,7 +283,7 @@ export default function AssetsPage() {
       clearTimeout(tid);
       if (assetsRequestRef.current === request) assetsRequestRef.current++;
     };
-  }, [tab, page, size, query, refreshKey]);
+  }, [tab, page, size, query, refreshKey, selectedCompanyId]);
 
   React.useEffect(() => {
     if (tab === "company") return;

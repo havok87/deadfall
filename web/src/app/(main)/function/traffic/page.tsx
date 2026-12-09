@@ -1,7 +1,10 @@
 "use client";
 
 import { setVisibleInterval } from "@/lib/polling";
+import { InlineReplayTab } from "./_components/inline-replay-tab";
 import { StreamMessagesPanel } from "./_components/stream-messages";
+import { TrafficHooksPanel } from "./_components/traffic-hooks-panel";
+import { TrafficRewritesPanel } from "./_components/traffic-rewrites-panel";
 
 import * as React from "react";
 
@@ -10,6 +13,7 @@ import {
   ArrowUpNarrowWideIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   EraserIcon,
   FilterXIcon,
   ListChecksIcon,
@@ -18,6 +22,7 @@ import {
   Repeat2Icon,
   SearchIcon,
   Trash2Icon,
+  UploadIcon,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
@@ -43,6 +48,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { SortableHead } from "@/components/ui/sortable-head";
+import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -119,6 +125,7 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 
 export default function TrafficPage() {
   const router = useRouter();
+  const [pageTab, setPageTab] = React.useState<"captured" | "rewrites" | "hooks">("captured");
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
   const [linking, setLinking] = React.useState(false);
   const [page, setPage] = React.useState(0);
@@ -128,6 +135,10 @@ export default function TrafficPage() {
   const [query, setQuery] = React.useState(""); // raw free-text input
   const [queryQ, setQueryQ] = React.useState(""); // debounced → server
   const [method, setMethod] = React.useState("all");
+  const [rewrittenOnly, setRewrittenOnly] = React.useState(false);
+  const [importingHar, setImportingHar] = React.useState(false);
+  const [exportingHar, setExportingHar] = React.useState(false);
+  const harInputRef = React.useRef<HTMLInputElement>(null);
 
   // Advanced filters (issue #177): response-body content, path, status class and
   // response-size range. Text inputs are debounced like host/query; the status
@@ -183,7 +194,8 @@ export default function TrafficPage() {
     return () => clearTimeout(t);
   }, [respMax]);
 
-  const hasAdvancedFilter = Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all";
+  const hasAdvancedFilter =
+    Boolean(bodyQ || pathQ || respMinQ || respMaxQ) || statusFilter !== "all" || rewrittenOnly;
   const resetAdvancedFilters = () => {
     setBody("");
     setBodyQ("");
@@ -194,13 +206,14 @@ export default function TrafficPage() {
     setRespMinQ("");
     setRespMax("");
     setRespMaxQ("");
+    setRewrittenOnly(false);
   };
 
   // Any filter/size/sort change resets to the first page.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these values intentionally trigger a page reset.
   React.useEffect(() => {
     setPage(0);
-  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+  }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, rewrittenOnly]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
   // through history isn't yanked out from under the user.
@@ -217,6 +230,7 @@ export default function TrafficPage() {
           respMax: respMaxQ,
           sort: sort.field,
           order: sort.direction,
+          rewritten: rewrittenOnly,
         })
         .then((r) => {
           if (alive) setTraffic(r);
@@ -242,7 +256,7 @@ export default function TrafficPage() {
       alive = false;
       t?.();
     };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, rewrittenOnly, reloadTick]);
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.
@@ -351,6 +365,50 @@ export default function TrafficPage() {
   const rangeStart = total === 0 ? 0 : page * size + 1;
   const rangeEnd = page * size + exchanges.length;
 
+  const handleImportHar = async (files: FileList | null) => {
+    const file = files?.[0];
+    if (!file || importingHar) return;
+    setImportingHar(true);
+    try {
+      const text = await file.text();
+      const har = JSON.parse(text) as unknown;
+      const res = await api.importHar(har);
+      toast.success(
+        `Imported ${res.imported} exchanges${res.failed ? ` (${res.failed} failed)` : ""}`,
+      );
+      setPage(0);
+      setReloadTick((t) => t + 1);
+    } catch (e) {
+      toast.error(`HAR import failed: ${(e as Error).message}`);
+    } finally {
+      setImportingHar(false);
+      if (harInputRef.current) harInputRef.current.value = "";
+    }
+  };
+
+  const handleExportHar = async () => {
+    if (exportingHar) return;
+    setExportingHar(true);
+    try {
+      await api.exportHar({
+        host: hostQ || undefined,
+        method: method !== "all" ? method : undefined,
+        q: queryQ || undefined,
+        status: statusFilter !== "all" ? statusFilter : undefined,
+        rewritten: rewrittenOnly || undefined,
+      });
+      toast.success("HAR export started");
+    } catch (e) {
+      toast.error(`HAR export failed: ${(e as Error).message}`);
+    } finally {
+      setExportingHar(false);
+    }
+  };
+
+  const selectedRewrites = detail?.rewrites ?? selected?.rewrites ?? [];
+  const selectedRewriteCount = detail?.rewrite_count ?? selected?.rewrite_count ?? selectedRewrites.length;
+  const selectedEncoding = detail?.resp_content_encoding ?? selected?.resp_content_encoding;
+
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <div className="flex items-center justify-between gap-4">
@@ -376,6 +434,15 @@ export default function TrafficPage() {
           </span>
         </div>
       </div>
+
+      <Tabs value={pageTab} onValueChange={(v) => setPageTab(v as "captured" | "rewrites" | "hooks")} className="flex min-h-0 flex-1 flex-col gap-4">
+        <TabsList>
+          <TabsTrigger value="captured">Captured Traffic</TabsTrigger>
+          <TabsTrigger value="rewrites">Rewrite Rules</TabsTrigger>
+          <TabsTrigger value="hooks">Hooks</TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="captured" className="mt-0 flex min-h-0 flex-1 flex-col gap-4">
 
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
@@ -614,6 +681,10 @@ export default function TrafficPage() {
             Clear filters
           </Button>
         ) : null}
+        <label className="ml-auto flex cursor-pointer items-center gap-2 px-1 text-xs">
+          <Switch checked={rewrittenOnly} onCheckedChange={setRewrittenOnly} />
+          <span>Rewritten only</span>
+        </label>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -626,9 +697,36 @@ export default function TrafficPage() {
             Clear selection
           </Button>
         ) : null}
+        <div className="ml-auto flex items-center gap-2">
+          <input
+            ref={harInputRef}
+            type="file"
+            accept=".har,.json,application/json"
+            className="hidden"
+            onChange={(ev) => void handleImportHar(ev.target.files)}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={importingHar}
+            onClick={() => harInputRef.current?.click()}
+          >
+            {importingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <UploadIcon className="size-3.5" />}
+            {importingHar ? "Importing…" : "Import HAR"}
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={exportingHar}
+            onClick={() => void handleExportHar()}
+          >
+            {exportingHar ? <Loader2Icon className="size-3.5 animate-spin" /> : <DownloadIcon className="size-3.5" />}
+            {exportingHar ? "Exporting…" : "Export HAR"}
+          </Button>
+        </div>
       </div>
       {/* History table */}
-      <div className="flex h-[calc(100vh-15rem)] min-h-0 flex-col">
+      <div className="flex h-[calc(100vh-18rem)] min-h-80 flex-col">
         <Card className="flex min-h-0 flex-1 flex-col overflow-hidden py-0">
           <div className="min-h-0 flex-1 overflow-auto">
             <Table>
@@ -709,7 +807,17 @@ export default function TrafficPage() {
                       <MethodBadge method={e.method} />
                     </TableCell>
                     <TableCell className="max-w-0">
-                      <span className="block truncate font-mono text-xs">{e.url}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="min-w-0 flex-1 truncate font-mono text-xs">{e.url}</span>
+                        {(e.rewrite_count ?? e.rewrites?.length ?? 0) > 0 && (
+                          <Badge
+                            variant="outline"
+                            className="shrink-0 border-amber-500/40 px-1.5 py-0 text-[10px] text-amber-600 dark:text-amber-400"
+                          >
+                            Rewritten ({e.rewrite_count ?? e.rewrites?.length})
+                          </Badge>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell>
                       <span className={cn("font-mono text-xs font-semibold tabular-nums", statusTone(e.status))}>
@@ -732,6 +840,16 @@ export default function TrafficPage() {
           </div>
         </Card>
       </div>
+        </TabsContent>
+
+        <TabsContent value="rewrites" className="mt-0">
+          <TrafficRewritesPanel />
+        </TabsContent>
+
+        <TabsContent value="hooks" className="mt-0">
+          <TrafficHooksPanel />
+        </TabsContent>
+      </Tabs>
 
       {linking ? (
         <LinkTrafficDialog
@@ -745,11 +863,24 @@ export default function TrafficPage() {
           {selected && (
             <>
               <SheetHeader className="border-b px-5 py-4">
-                <div className="flex items-center gap-2 pr-8">
+                <div className="flex flex-wrap items-center gap-2 pr-8">
                   <MethodBadge method={selected.method} />
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
+                  {selectedRewriteCount > 0 && (
+                    <Badge
+                      variant="outline"
+                      className="border-amber-500/40 text-amber-600 dark:text-amber-400"
+                    >
+                      Rewritten ({selectedRewriteCount})
+                    </Badge>
+                  )}
+                  {selectedEncoding && (
+                    <Badge variant="outline" className="font-mono text-[11px]">
+                      {selectedEncoding}
+                    </Badge>
+                  )}
                   <span className="ml-auto text-xs text-muted-foreground tabular-nums">{fmtTime(selected.ts)}</span>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>
@@ -765,11 +896,31 @@ export default function TrafficPage() {
                   <Repeat2Icon className="size-3.5" />
                   Send to Repeater
                 </Button>
+                {selectedRewrites.length > 0 && (
+                  <div className="mt-2 space-y-1 rounded-md border bg-muted/30 p-2.5 text-xs">
+                    <div className="font-medium text-muted-foreground">
+                      Rewrite provenance ({selectedRewrites.length})
+                    </div>
+                    <div className="flex flex-col gap-1">
+                      {selectedRewrites.map((rw, idx) => (
+                        // biome-ignore lint/suspicious/noArrayIndexKey: provenance items do not carry unique ids
+                        <div key={idx} className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                          {rw.source && <Badge variant="secondary" className="px-1 py-0 text-[10px]">{rw.source}</Badge>}
+                          {rw.name && <span className="font-medium">{rw.name}</span>}
+                          {rw.phase && <Badge variant="outline" className="px-1 py-0 text-[10px]">{rw.phase}</Badge>}
+                          {rw.action && <span className="text-muted-foreground">{rw.action}</span>}
+                          {rw.detail && <span className="text-muted-foreground truncate">{rw.detail}</span>}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </SheetHeader>
               <Tabs defaultValue="request" className="min-h-0 flex-1 gap-0">
-                <TabsList className={`mx-5 mt-4 grid w-auto ${detail?.stream_kind ? "grid-cols-3" : "grid-cols-2"}`}>
+                <TabsList className={`mx-5 mt-4 grid w-auto ${detail?.stream_kind ? "grid-cols-4" : "grid-cols-3"}`}>
                   <TabsTrigger value="request">Request</TabsTrigger>
                   <TabsTrigger value="response">Response</TabsTrigger>
+                  <TabsTrigger value="replay">Inline Replay</TabsTrigger>
                   {detail?.stream_kind && <TabsTrigger value="messages">Messages ({detail.stream_count ?? 0})</TabsTrigger>}
                 </TabsList>
                 <TabsContent value="request" className="min-h-0 overflow-auto">
@@ -794,6 +945,15 @@ export default function TrafficPage() {
                   ) : (
                     <HttpCodeBlock raw={detail?.resp ?? ""} />
                   )}
+                </TabsContent>
+                <TabsContent value="replay" className="min-h-0 overflow-auto">
+                  <InlineReplayTab
+                    key={selected.id}
+                    exchange={selected}
+                    detail={detail}
+                    detailLoading={detailLoading}
+                    onReplayed={() => setReloadTick((t) => t + 1)}
+                  />
                 </TabsContent>
               </Tabs>
             </>

@@ -2,8 +2,10 @@
 
 import Link from "next/link";
 
+import { Building2Icon } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import {
   Sidebar,
   SidebarContent,
@@ -16,6 +18,7 @@ import {
 import { APP_CONFIG } from "@/config/app-config";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { sidebarItems } from "@/navigation/sidebar/sidebar-items";
+import { useCompanyScope } from "@/stores/company-scope";
 import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 
 import { NavMain } from "./nav-main";
@@ -25,6 +28,7 @@ import { SidebarSupportCard } from "./sidebar-support-card";
 
 export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   const currentUser = useCurrentUser();
+  const { companies, selectedCompanyId, setSelectedCompanyId } = useCompanyScope();
   const { sidebarVariant, sidebarCollapsible, isSynced } = usePreferencesStore(
     useShallow((s) => ({
       sidebarVariant: s.sidebarVariant,
@@ -50,6 +54,25 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
             </SidebarMenuButton>
           </SidebarMenuItem>
         </SidebarMenu>
+        <div className="px-2 pt-1 group-data-[collapsible=icon]:hidden">
+          <Select
+            value={selectedCompanyId == null ? "all" : String(selectedCompanyId)}
+            onValueChange={(v) => setSelectedCompanyId(v === "all" ? null : Number(v))}
+          >
+            <SelectTrigger size="sm" className="w-full text-xs" aria-label="Active company scope">
+              <Building2Icon className="size-3.5 text-muted-foreground" />
+              <SelectValue placeholder="All companies" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All companies</SelectItem>
+              {companies.map((c) => (
+                <SelectItem key={c.id} value={String(c.id)}>
+                  {c.name}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={sidebarItems} />

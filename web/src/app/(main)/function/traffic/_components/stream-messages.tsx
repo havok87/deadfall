@@ -6,6 +6,7 @@ import { Loader2Icon, RefreshCwIcon } from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api } from "@/lib/api";
 import type { TrafficStreamMessage } from "@/lib/types";
 
@@ -114,6 +115,7 @@ function StreamMessageRow({ message }: { message: TrafficStreamMessage }) {
 // StreamMessagesPanel lists the messages of one WebSocket or SSE exchange, a
 // page at a time. It does not poll: Refresh reloads from the start.
 export function StreamMessagesPanel({ exchangeId, kind }: { exchangeId: string; kind: "websocket" | "sse" }) {
+  const [direction, setDirection] = React.useState<"all" | "c2s" | "s2c">("all");
   const [items, setItems] = React.useState<TrafficStreamMessage[]>([]);
   const [total, setTotal] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
@@ -132,7 +134,7 @@ export function StreamMessagesPanel({ exchangeId, kind }: { exchangeId: string; 
         setLoadingMore(true);
       }
       api
-        .trafficStream(exchangeId, offset, PAGE_SIZE)
+        .trafficStream(exchangeId, offset, PAGE_SIZE, direction === "all" ? undefined : direction)
         .then((page) => {
           if (gen !== generation.current) return;
           const next = page.items ?? [];
@@ -148,7 +150,7 @@ export function StreamMessagesPanel({ exchangeId, kind }: { exchangeId: string; 
           setLoadingMore(false);
         });
     },
-    [exchangeId],
+    [direction, exchangeId],
   );
 
   React.useEffect(() => {
@@ -160,14 +162,26 @@ export function StreamMessagesPanel({ exchangeId, kind }: { exchangeId: string; 
 
   return (
     <div className="flex flex-col">
-      <div className="flex items-center gap-2 px-5 py-3 text-muted-foreground text-xs">
+      <div className="flex flex-wrap items-center gap-2 px-5 py-3 text-muted-foreground text-xs">
         <span>
           {kind === "websocket" ? "WebSocket" : "Server-Sent Events"} · {items.length} of {total} messages
         </span>
-        <Button variant="outline" size="xs" className="ml-auto" disabled={loading} onClick={() => load(0)}>
-          <RefreshCwIcon className={loading ? "animate-spin" : undefined} />
-          Refresh
-        </Button>
+        <div className="ml-auto flex items-center gap-2">
+          <Select value={direction} onValueChange={(v) => setDirection(v as "all" | "c2s" | "s2c")}>
+            <SelectTrigger size="sm" className="h-7 w-44 text-xs" aria-label="Filter stream direction">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All directions</SelectItem>
+              <SelectItem value="c2s">Client -&gt; Server (c2s)</SelectItem>
+              <SelectItem value="s2c">Server -&gt; Client (s2c)</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button variant="outline" size="xs" disabled={loading} onClick={() => load(0)}>
+            <RefreshCwIcon className={loading ? "animate-spin" : undefined} />
+            Refresh
+          </Button>
+        </div>
       </div>
       {renderBody()}
     </div>

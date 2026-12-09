@@ -49,6 +49,7 @@ import type {
   FindingGroup,
   FindingStats,
   FindingStatus,
+  ReportState,
   Severity,
   VerificationStatus,
 } from "@/lib/types";
@@ -63,6 +64,7 @@ import {
   findingRowKey,
   fmtTime,
   isSameFinding,
+  REPORT_STATES,
   SEVERITIES,
   UNASSIGNED_TASK,
   VERIFICATION_META,
@@ -137,6 +139,7 @@ export default function FindingsPage() {
   const [severity, setSeverity] = React.useState<"all" | Severity>("all");
   const [status, setStatus] = React.useState<"all" | FindingStatus>("all");
   const [verificationStatus, setVerificationStatus] = React.useState<"all" | VerificationStatus>("all");
+  const [reportState, setReportState] = React.useState<"all" | ReportState>("all");
   const [vulnclass, setVulnclass] = React.useState<string>("all");
   const [task, setTask] = React.useState<string>("all");
   const [sort, setSort] = React.useState<"severity" | "time">("severity");
@@ -167,7 +170,11 @@ export default function FindingsPage() {
   const retestRefreshVersion = React.useRef(0);
   const [deepenDescription, setDeepenDescription] = React.useState("");
   const [deepening, setDeepening] = React.useState(false);
-  const filterFingerprint = JSON.stringify([severity, status, verificationStatus, vulnclass, task, sort, query]);
+  const [bulkStatus, setBulkStatus] = React.useState<"__keep__" | FindingStatus>("__keep__");
+  const [bulkReportState, setBulkReportState] = React.useState<"__keep__" | ReportState>("__keep__");
+  const [bulkSeverity, setBulkSeverity] = React.useState<"__keep__" | Severity>("__keep__");
+  const [bulkApplying, setBulkApplying] = React.useState(false);
+  const filterFingerprint = JSON.stringify([severity, status, verificationStatus, reportState, vulnclass, task, sort, query]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
 
@@ -206,6 +213,7 @@ export default function FindingsPage() {
           severity?: unknown;
           status?: unknown;
           verificationStatus?: unknown;
+          reportState?: unknown;
           vulnclass?: unknown;
           task?: unknown;
           sort?: unknown;
@@ -223,6 +231,9 @@ export default function FindingsPage() {
         ) {
           setVerificationStatus(parsed.verificationStatus as "all" | VerificationStatus);
         }
+        if (parsed.reportState === "all" || REPORT_STATES.includes(parsed.reportState as ReportState)) {
+          setReportState(parsed.reportState as "all" | ReportState);
+        }
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
         if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
@@ -237,9 +248,9 @@ export default function FindingsPage() {
     if (!preferencesHydrated) return;
     setLocalStorageValue(
       FINDING_LIST_PREFERENCE_KEY,
-      JSON.stringify({ view, severity, status, verificationStatus, vulnclass, task, sort }),
+      JSON.stringify({ view, severity, status, verificationStatus, reportState, vulnclass, task, sort }),
     );
-  }, [preferencesHydrated, severity, sort, status, task, verificationStatus, view, vulnclass]);
+  }, [preferencesHydrated, reportState, severity, sort, status, task, verificationStatus, view, vulnclass]);
 
   React.useEffect(() => {
     const timer = window.setTimeout(() => setQuery(search.trim()), 300);
@@ -298,7 +309,7 @@ export default function FindingsPage() {
       await api.exportFindings({
         format: exportFormat,
         scope: exportScope,
-        filters: { severity, status, verificationStatus, vulnclass, task, query, sort },
+        filters: { severity, status, verificationStatus, report_state: reportState, vulnclass, task, query, sort },
         ids: [...selectedIds],
       });
       setExportOpen(false);
@@ -339,6 +350,7 @@ export default function FindingsPage() {
         severity,
         status,
         verificationStatus,
+        report_state: reportState,
         vulnclass,
         task,
         query,
@@ -360,6 +372,7 @@ export default function FindingsPage() {
     severity,
     status,
     verificationStatus,
+    reportState,
     vulnclass,
     task,
     query,
@@ -374,7 +387,16 @@ export default function FindingsPage() {
     const request = ++assetTreeRequest.current;
     setAssetTree((current) => ({ ...current, loading: true }));
     try {
-      const result = await api.findingAssetTree({ severity, status, verificationStatus, vulnclass, task, query, sort });
+      const result = await api.findingAssetTree({
+        severity,
+        status,
+        verificationStatus,
+        report_state: reportState,
+        vulnclass,
+        task,
+        query,
+        sort,
+      });
       if (request !== assetTreeRequest.current || activeFilterFingerprint.current !== requestFilter) return;
       setAssetTree({
         nodes: result.nodes ?? [],
@@ -389,7 +411,7 @@ export default function FindingsPage() {
       setAssetTree((current) => ({ ...current, loading: false }));
       toast.error(`Failed to load the asset tree: ${(e as Error).message}`);
     }
-  }, [filterFingerprint, severity, status, verificationStatus, vulnclass, task, query, sort]);
+  }, [filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
 
   const refreshGroups = React.useCallback(async () => {
     const requestFilter = filterFingerprint;
@@ -402,6 +424,7 @@ export default function FindingsPage() {
         severity,
         status,
         verificationStatus,
+        report_state: reportState,
         vulnclass,
         task,
         query,
@@ -414,7 +437,7 @@ export default function FindingsPage() {
     } catch {
       // Polling keeps the last successful snapshot visible.
     }
-  }, [filterFingerprint, page, pageSize, severity, status, verificationStatus, vulnclass, task, query, sort]);
+  }, [filterFingerprint, page, pageSize, reportState, severity, status, verificationStatus, vulnclass, task, query, sort]);
 
   const loadGroup = React.useCallback(
     async (key: string, groupPage: number, groupPageSize: number) => {
@@ -440,6 +463,7 @@ export default function FindingsPage() {
           severity,
           status,
           verificationStatus,
+          report_state: reportState,
           vulnclass,
           task: key,
           query,
@@ -474,7 +498,7 @@ export default function FindingsPage() {
         }));
       }
     },
-    [filterFingerprint, severity, status, verificationStatus, vulnclass, query, sort],
+    [filterFingerprint, reportState, severity, status, verificationStatus, vulnclass, query, sort],
   );
 
   React.useEffect(() => {
@@ -655,6 +679,78 @@ export default function FindingsPage() {
     [refreshAfterMutation, setFindings, status],
   );
 
+  // updateReportState optimistically flips one finding's external reporting state, reverting on error.
+  const updateReportState = React.useCallback(
+    async (f: Finding, next: ReportState) => {
+      if (!f.finding_id || next === (f.report_state ?? "none")) return;
+      const prev = f.report_state;
+      setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, report_state: next } : x)));
+      try {
+        await api.setFindingReportState(f.finding_id, next);
+        toast.success(`Report state marked as "${statusMeta("reportState", next).label}"`);
+        if (reportState !== "all" && next !== reportState) {
+          setFindings((cur) => cur.filter((x) => !isSameFinding(x, f)));
+          setTotal((t) => Math.max(0, t - 1));
+          setFlat((cur) => ({ ...cur, total: Math.max(0, cur.total - 1) }));
+        }
+        refreshAfterMutation(f);
+      } catch (e) {
+        setFindings((cur) => cur.map((x) => (isSameFinding(x, f) ? { ...x, report_state: prev } : x)));
+        toast.error(`Update failed: ${(e as Error).message}`);
+      }
+    },
+    [refreshAfterMutation, reportState, setFindings],
+  );
+
+  const refreshCurrentView = React.useCallback(() => {
+    api
+      .findingStats()
+      .then(setStats)
+      .catch(() => {
+        // The bulk update remains valid even if the aggregate refresh fails.
+      });
+    if (view === "asset") {
+      void loadFlat();
+      void loadAssetTree();
+      return;
+    }
+    if (view === "flat") {
+      void loadFlat();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded) {
+        void loadGroup(key, state.page, state.pageSize);
+      }
+    }
+  }, [loadAssetTree, loadFlat, loadGroup, refreshGroups, view]);
+
+  async function applyBulkUpdate() {
+    if (selectedIds.size === 0 || selectedIds.size > 500 || bulkApplying) return;
+    if (bulkStatus === "__keep__" && bulkReportState === "__keep__" && bulkSeverity === "__keep__") return;
+    setBulkApplying(true);
+    try {
+      const res = await api.bulkUpdateFindings({
+        ids: [...selectedIds],
+        ...(bulkStatus !== "__keep__" ? { status: bulkStatus } : {}),
+        ...(bulkReportState !== "__keep__" ? { report_state: bulkReportState } : {}),
+        ...(bulkSeverity !== "__keep__" ? { severity: bulkSeverity } : {}),
+      });
+      toast.success(`Updated ${res.updated} findings`);
+      setBulkStatus("__keep__");
+      setBulkReportState("__keep__");
+      setBulkSeverity("__keep__");
+      setSelectedIds(new Set());
+      refreshCurrentView();
+    } catch (e) {
+      toast.error(`Bulk update failed: ${(e as Error).message}`);
+    } finally {
+      setBulkApplying(false);
+    }
+  }
+
   // The inline expanded detailed-report cache is keyed by the globally stable row key. report is long-form
   // Markdown the list query doesn't include, so it is fetched once by finding_id on expand; done with empty text = no report yet.
   const [reports, setReports] = React.useState<Record<string, FindingReport>>({});
@@ -806,6 +902,7 @@ export default function FindingsPage() {
     saving,
     onSave: saveEdit,
     onStatusChange: updateStatus,
+    onReportStateChange: updateReportState,
     onRetest: setRetestFinding,
     activeRetests,
     onDeepen: openDeepen,
@@ -941,6 +1038,20 @@ export default function FindingsPage() {
             </SelectContent>
           </Select>
 
+          <Select value={reportState} onValueChange={(v) => setReportState(v as "all" | ReportState)}>
+            <SelectTrigger size="sm" className="w-40">
+              <SelectValue placeholder="Report state" />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All report states</SelectItem>
+              {REPORT_STATES.map((rs) => (
+                <SelectItem key={rs} value={rs}>
+                  {statusMeta("reportState", rs).label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
           <Select value={vulnclass} onValueChange={setVulnclass}>
             <SelectTrigger size="sm" className="w-40">
               <SelectValue placeholder="Vulnerability type" />
@@ -1001,6 +1112,78 @@ export default function FindingsPage() {
             </Button>
           </div>
         </div>
+
+        {selectedIds.size > 0 && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2">
+            <span className="text-xs font-medium tabular-nums">
+              {selectedIds.size} selected
+              {selectedIds.size > 500 && (
+                <span className="ml-1.5 text-destructive">(max 500 per bulk update)</span>
+              )}
+            </span>
+            <Select value={bulkStatus} onValueChange={(v) => setBulkStatus(v as "__keep__" | FindingStatus)}>
+              <SelectTrigger size="sm" className="w-40">
+                <SelectValue placeholder="Status" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__keep__">Status: keep</SelectItem>
+                {FINDING_STATUSES.map((st) => (
+                  <SelectItem key={st} value={st}>
+                    {statusMeta("finding", st).label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select value={bulkReportState} onValueChange={(v) => setBulkReportState(v as "__keep__" | ReportState)}>
+              <SelectTrigger size="sm" className="w-44">
+                <SelectValue placeholder="Report state" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__keep__">Report state: keep</SelectItem>
+                {REPORT_STATES.map((rs) => (
+                  <SelectItem key={rs} value={rs}>
+                    {statusMeta("reportState", rs).label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select value={bulkSeverity} onValueChange={(v) => setBulkSeverity(v as "__keep__" | Severity)}>
+              <SelectTrigger size="sm" className="w-36">
+                <SelectValue placeholder="Severity" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="__keep__">Severity: keep</SelectItem>
+                {SEVERITIES.map((sv) => (
+                  <SelectItem key={sv} value={sv}>
+                    {statusMeta("severity", sv).label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Button
+              size="sm"
+              disabled={
+                bulkApplying ||
+                selectedIds.size === 0 ||
+                selectedIds.size > 500 ||
+                (bulkStatus === "__keep__" && bulkReportState === "__keep__" && bulkSeverity === "__keep__")
+              }
+              onClick={() => void applyBulkUpdate()}
+            >
+              {bulkApplying && <Spinner data-icon="inline-start" />}
+              Apply
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={bulkApplying}
+              onClick={() => setSelectedIds(new Set())}
+              className="ml-auto"
+            >
+              Clear selection
+            </Button>
+          </div>
+        )}
 
         {view === "flat" && flatListCard}
 

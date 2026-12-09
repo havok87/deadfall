@@ -20,6 +20,7 @@ export const ASSET_INTERCEPT_KIND_OPTIONS: {
   { value: "exact_ip", label: "IP (exact)", placeholder: "203.0.113.10" },
   { value: "exact_url", label: "URL (exact)", placeholder: "https://example.com/login" },
   { value: "fuzzy_domain", label: "Domain (fuzzy)", placeholder: ".gov.cn" },
+  { value: "domain_suffix", label: "Domain Suffix", placeholder: "example.com" },
   { value: "fuzzy_ip", label: "IP (fuzzy)", placeholder: "203.0.113." },
   { value: "fuzzy_url", label: "URL (fuzzy)", placeholder: "/admin" },
   { value: "cidr", label: "CIDR range", placeholder: "192.168.0.0/16" },

@@ -2,7 +2,9 @@
 
 import { useState } from "react";
 
-import { Check, KeyRound, LogOut } from "lucide-react";
+import Link from "next/link";
+
+import { Check, KeyRound, LogOut, Settings2 } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -78,6 +80,12 @@ export function AccountSwitcher({
             </DropdownMenuItem>
           ))}
           <DropdownMenuSeparator />
+          <DropdownMenuItem asChild>
+            <Link prefetch={false} href="/system/settings">
+              <Settings2 />
+              Settings
+            </Link>
+          </DropdownMenuItem>
           <DropdownMenuItem onClick={() => setPwOpen(true)}>
             <KeyRound />
             Change password

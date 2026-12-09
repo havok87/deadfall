@@ -2,7 +2,9 @@
 
 import * as React from "react";
 
-import { EllipsisVertical, KeyRound, LogOut } from "lucide-react";
+import Link from "next/link";
+
+import { EllipsisVertical, KeyRound, LogOut, Settings2 } from "lucide-react";
 
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import {
@@ -77,6 +79,12 @@ export function NavUser({
               </div>
             </DropdownMenuLabel>
             <DropdownMenuSeparator />
+            <DropdownMenuItem asChild>
+              <Link prefetch={false} href="/system/settings">
+                <Settings2 />
+                Settings
+              </Link>
+            </DropdownMenuItem>
             <DropdownMenuItem onClick={() => setPwOpen(true)}>
               <KeyRound />
               Change password

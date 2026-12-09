@@ -75,6 +75,14 @@ const finding: Record<string, StatusMeta> = {
   risk_accepted: { label: "Risk accepted", tone: "violet" },
 };
 
+const reportState: Record<string, StatusMeta> = {
+  none: { label: "None", tone: "neutral" },
+  submitted: { label: "Submitted", tone: "blue" },
+  accepted: { label: "Accepted", tone: "green" },
+  rejected: { label: "Rejected", tone: "red" },
+  duplicate: { label: "Duplicate", tone: "slate" },
+};
+
 const engine: Record<string, StatusMeta> = {
   exploring: { label: "Exploring", tone: "blue" },
   paused: { label: "Paused", tone: "amber" },
@@ -114,6 +122,7 @@ const maps = {
   task,
   severity,
   finding,
+  reportState,
   engine,
   goal,
   audit,

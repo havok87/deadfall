@@ -26,6 +26,7 @@ const KIND_OPTIONS: { value: AssetInterceptKind; label: string; group: string; p
   { value: "exact_ip", label: "IP (exact)", group: "Exact match", placeholder: "203.0.113.10" },
   { value: "exact_url", label: "URL (exact)", group: "Exact match", placeholder: "https://example.gov.cn/login" },
   { value: "fuzzy_domain", label: "Domain (fuzzy)", group: "Fuzzy match", placeholder: ".gov.cn" },
+  { value: "domain_suffix", label: "Domain Suffix", group: "Fuzzy match", placeholder: "example.com" },
   { value: "fuzzy_ip", label: "IP (fuzzy)", group: "Fuzzy match", placeholder: "203.0.113." },
   { value: "fuzzy_url", label: "URL (fuzzy)", group: "Fuzzy match", placeholder: "/admin" },
   { value: "cidr", label: "CIDR network", group: "CIDR", placeholder: "192.168.0.0/16" },
@@ -38,7 +39,7 @@ const KIND_LABEL: Record<AssetInterceptKind, string> = Object.fromEntries(
 const KIND_GROUPS = ["Exact match", "Fuzzy match", "CIDR"];
 
 function KindBadge({ kind }: { kind: AssetInterceptKind }) {
-  const fuzzy = kind.startsWith("fuzzy_");
+  const fuzzy = kind.startsWith("fuzzy_") || kind === "domain_suffix";
   const cidr = kind === "cidr";
   return (
     <Badge
@@ -305,9 +306,11 @@ export default function AssetInterceptPage() {
               hint={
                 form.kind === "cidr"
                   ? "CIDR network, e.g. 192.168.0.0/16"
-                  : form.kind.startsWith("fuzzy_")
-                    ? "Fuzzy match: hits when the target contains this content"
-                    : "Exact match: the target must equal this content exactly"
+                  : form.kind === "domain_suffix"
+                    ? "Domain suffix: matches the domain and any subdomain (e.g. example.com)"
+                    : form.kind.startsWith("fuzzy_")
+                      ? "Fuzzy match: hits when the target contains this content"
+                      : "Exact match: the target must equal this content exactly"
               }
             >
               <Input

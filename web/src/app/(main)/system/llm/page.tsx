@@ -361,6 +361,11 @@ function ProfileSheet({
   const [models, setModels] = React.useState<string[]>([]);
   const [loadingModels, setLoadingModels] = React.useState(false);
   const [modelsOpen, setModelsOpen] = React.useState(false);
+  const [modelQuery, setModelQuery] = React.useState("");
+  const [priceInput, setPriceInput] = React.useState("");
+  const [priceOutput, setPriceOutput] = React.useState("");
+  const [priceCacheRead, setPriceCacheRead] = React.useState("");
+  const [priceCacheWrite, setPriceCacheWrite] = React.useState("");
 
   // Every time it opens, the form is re-filled from the passed-in profile (reset to defaults when creating). Closing and reopening
   // the drawer is a clean start, leaving no leftovers from the previous profile.
@@ -400,6 +405,11 @@ function ProfileSheet({
     setKeyHint(profile?.api_key_hint ?? "");
     setModels([]);
     setModelsOpen(false);
+    setModelQuery("");
+    setPriceInput(profile?.price_input_per_m != null ? String(profile.price_input_per_m) : "");
+    setPriceOutput(profile?.price_output_per_m != null ? String(profile.price_output_per_m) : "");
+    setPriceCacheRead(profile?.price_cache_read_per_m != null ? String(profile.price_cache_read_per_m) : "");
+    setPriceCacheWrite(profile?.price_cache_write_per_m != null ? String(profile.price_cache_write_per_m) : "");
   }, [open, profile]);
 
   const profileId = profile ? Number(profile.id) : undefined;
@@ -408,6 +418,7 @@ function ProfileSheet({
     if (loadingModels) return;
     setLoadingModels(true);
     setModels([]);
+    setModelQuery("");
     try {
       const r = await api.fetchLLMModels(format, baseUrl, apiKey, proxy, profileId);
       if (r.ok && r.models && r.models.length > 0) {
@@ -456,10 +467,33 @@ function ProfileSheet({
     }
   }
 
+  function parseOptionalPrice(raw: string): { valid: true; value: number | null } | { valid: false } {
+    const trimmed = raw.trim();
+    if (!trimmed) return { valid: true, value: null };
+    const n = Number(trimmed);
+    if (!Number.isFinite(n) || n < 0) return { valid: false };
+    return { valid: true, value: n };
+  }
+
   async function save() {
     if (!name.trim() || !model.trim()) {
       toast.error("Please fill in a name and a model");
       return;
+    }
+    const parsedPriceInput = parseOptionalPrice(priceInput);
+    const parsedPriceOutput = parseOptionalPrice(priceOutput);
+    const parsedPriceCacheRead = parseOptionalPrice(priceCacheRead);
+    const parsedPriceCacheWrite = parseOptionalPrice(priceCacheWrite);
+    for (const [label, parsed] of [
+      ["Input price", parsedPriceInput],
+      ["Output price", parsedPriceOutput],
+      ["Cache read price", parsedPriceCacheRead],
+      ["Cache write price", parsedPriceCacheWrite],
+    ] as const) {
+      if (!parsed.valid) {
+        toast.error(`${label} must be a non-negative number`);
+        return;
+      }
     }
     if (saving) return;
     setSaving(true);
@@ -475,6 +509,10 @@ function ProfileSheet({
         rate_per_second: Number(rps) || 0,
         rate_per_minute: Number(rpm) || 0,
         context_window_k: Number(cw) || 0,
+        price_input_per_m: parsedPriceInput.valid ? parsedPriceInput.value : null,
+        price_output_per_m: parsedPriceOutput.valid ? parsedPriceOutput.value : null,
+        price_cache_read_per_m: parsedPriceCacheRead.valid ? parsedPriceCacheRead.value : null,
+        price_cache_write_per_m: parsedPriceCacheWrite.valid ? parsedPriceCacheWrite.value : null,
         thinking_type: toStore(thinkingType),
         reasoning_effort: toStore(effort),
         priority: Number(priority) || 0,
@@ -587,20 +625,38 @@ function ProfileSheet({
                   </Button>
                 </PopoverTrigger>
                 {models.length > 0 && (
-                  <PopoverContent className="max-h-72 w-72 gap-0 overflow-y-auto overscroll-contain p-1" align="end">
-                    {models.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
-                        onClick={() => {
-                          setModel(m);
-                          setModelsOpen(false);
-                        }}
-                      >
-                        {m}
-                      </button>
-                    ))}
+                  <PopoverContent className="w-72 gap-0 p-1" align="end">
+                    <div className="border-b p-1 pb-1.5">
+                      <Input
+                        placeholder="Filter models..."
+                        value={modelQuery}
+                        onChange={(e) => setModelQuery(e.target.value)}
+                        className="h-7 font-mono text-xs"
+                        autoFocus
+                      />
+                    </div>
+                    <div className="flex max-h-64 flex-col overflow-y-auto overscroll-contain pt-1">
+                      {(() => {
+                        const q = modelQuery.trim().toLowerCase();
+                        const filtered = q ? models.filter((m) => m.toLowerCase().includes(q)) : models;
+                        if (filtered.length === 0) {
+                          return <p className="px-2 py-2 text-center text-muted-foreground text-xs">No matching models</p>;
+                        }
+                        return filtered.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className="w-full shrink-0 rounded-md px-2 py-1.5 text-left font-mono text-xs hover:bg-accent hover:text-accent-foreground"
+                            onClick={() => {
+                              setModel(m);
+                              setModelsOpen(false);
+                            }}
+                          >
+                            {m}
+                          </button>
+                        ));
+                      })()}
+                    </div>
                   </PopoverContent>
                 )}
               </Popover>
@@ -744,7 +800,13 @@ function ProfileSheet({
             </Label>
             <Input
               id="p-api-key"
+              name="provider-token-field"
               type="password"
+              autoComplete="new-password"
+              data-1p-ignore="true"
+              data-lpignore="true"
+              data-bwignore="true"
+              spellCheck={false}
               placeholder={keyPlaceholder}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
@@ -777,6 +839,38 @@ function ProfileSheet({
             Rate limits of 0 mean unlimited, shared across all agents. The context window is in K (thousand tokens); 0 = the 200K default, capped at 1000 (i.e.
             1M). Setting it too high keeps compression from ever triggering.
           </p>
+
+          <div className="grid gap-3 rounded-lg border p-3">
+            <div className="grid gap-0.5">
+              <Label className="text-sm">Pricing (EUR / 1M tokens)</Label>
+              <p className="text-muted-foreground text-xs">
+                Optional token pricing rates used for cost reporting. Leave blank to keep built-in defaults.
+              </p>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {[
+                { id: "p-price-input", label: "Input", value: priceInput, setter: setPriceInput },
+                { id: "p-price-output", label: "Output", value: priceOutput, setter: setPriceOutput },
+                { id: "p-price-cache-read", label: "Cache read", value: priceCacheRead, setter: setPriceCacheRead },
+                { id: "p-price-cache-write", label: "Cache write", value: priceCacheWrite, setter: setPriceCacheWrite },
+              ].map((field) => (
+                <div key={field.id} className="grid gap-1.5">
+                  <Label htmlFor={field.id} className="text-xs">
+                    {field.label}
+                  </Label>
+                  <Input
+                    id={field.id}
+                    type="number"
+                    min={0}
+                    step="any"
+                    placeholder="Default"
+                    value={field.value}
+                    onChange={(e) => field.setter(e.target.value)}
+                  />
+                </div>
+              ))}
+            </div>
+          </div>
 
           <div className="grid gap-3 rounded-lg border p-3">
             <div className="flex items-center justify-between gap-4">

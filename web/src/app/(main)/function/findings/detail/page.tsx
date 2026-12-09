@@ -23,9 +23,9 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { statusMeta } from "@/lib/status";
-import type { Finding, FindingStatus, Severity } from "@/lib/types";
+import type { Finding, FindingStatus, ReportState, Severity } from "@/lib/types";
 
-import { VerificationBadge } from "../_components/findings-table";
+import { REPORT_STATES, VerificationBadge } from "../_components/findings-table";
 import { FindingLineageView } from "./lineage";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
@@ -112,6 +112,23 @@ function FindingDetailInner() {
     [finding, id],
   );
 
+  const changeReportState = React.useCallback(
+    async (next: ReportState) => {
+      if (!finding || finding.inherited || next === (finding.report_state ?? "none")) return;
+      const prev = finding.report_state;
+      setFinding({ ...finding, report_state: next });
+      try {
+        const updated = await api.setFindingReportState(id, next);
+        setFinding(updated);
+        toast.success(`Report state changed to "${statusMeta("reportState", next).label}"`);
+      } catch (e) {
+        setFinding((cur) => (cur ? { ...cur, report_state: prev } : cur));
+        toast.error("Update failed: " + (e as Error).message);
+      }
+    },
+    [finding, id],
+  );
+
   if (!finding) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center">
@@ -148,6 +165,9 @@ function FindingDetailInner() {
           <Separator orientation="vertical" className="mx-1 h-4" />
           <StatusBadge domain="severity" value={finding.severity} dot />
           <StatusBadge domain="finding" value={finding.status} dot />
+          {finding.report_state && finding.report_state !== "none" && (
+            <StatusBadge domain="reportState" value={finding.report_state} dot />
+          )}
           <VerificationBadge finding={finding} />
           {finding.inherited && finding.source_task_id && (
             <Badge variant="outline">Source task #{finding.source_task_id} · read-only</Badge>
@@ -286,6 +306,31 @@ function FindingDetailInner() {
                           {FINDING_STATUSES.map((st) => (
                             <SelectItem key={st} value={st}>
                               {statusMeta("finding", st).label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                  )}
+                </FieldRow>
+
+                {/* Report state */}
+                <FieldRow label="Report state">
+                  {finding.inherited ? (
+                    <StatusBadge domain="reportState" value={finding.report_state ?? "none"} dot />
+                  ) : (
+                    <Select
+                      value={finding.report_state ?? "none"}
+                      onValueChange={(v) => changeReportState(v as ReportState)}
+                    >
+                      <SelectTrigger size="sm" className="h-7 w-auto border-none px-1 shadow-none focus-visible:ring-0">
+                        <StatusBadge domain="reportState" value={finding.report_state ?? "none"} dot />
+                      </SelectTrigger>
+                      <SelectContent position="popper" align="end">
+                        <SelectGroup>
+                          {REPORT_STATES.map((rs) => (
+                            <SelectItem key={rs} value={rs}>
+                              {statusMeta("reportState", rs).label}
                             </SelectItem>
                           ))}
                         </SelectGroup>

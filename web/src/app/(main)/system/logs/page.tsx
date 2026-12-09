@@ -1,6 +1,7 @@
 "use client";
 
 import * as React from "react";
+import { ScrollToEndButton } from "@/components/scroll-to-end-button";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { sseUrl } from "@/lib/api";
@@ -43,6 +44,8 @@ export default function LogsPage() {
   const [paused, setPaused] = React.useState(false);
   const [loadingHistory, setLoadingHistory] = React.useState(false);
   const [hasMore, setHasMore] = React.useState(false);
+  const [showScrollToEnd, setShowScrollToEnd] = React.useState(false);
+  const scrollContainerRef = React.useRef<HTMLDivElement>(null);
   const bottom = React.useRef<HTMLDivElement>(null);
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
@@ -184,47 +187,62 @@ export default function LogsPage() {
           </span>
         </div>
 
-        <div
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-          }}
-          className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
-        >
-          {hasMore && (
-            <div className="flex justify-center py-2">
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-7 text-xs"
-                disabled={loadingHistory}
-                onClick={loadOlderHistory}
-              >
-                {loadingHistory ? "Loading…" : "Load older logs"}
-              </Button>
-            </div>
-          )}
-          {filtered.length === 0 ? (
-            <p className="py-10 text-center text-muted-foreground">No logs yet.</p>
-          ) : (
-            filtered.map((l) => {
-              const body =
-                l.tag && l.text.startsWith("[" + l.tag + "]")
-                  ? l.text.slice(l.tag.length + 2).trimStart()
-                  : l.text;
-              return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
-                  <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
-                  <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
-                  {l.tag && (
-                    <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-foreground/70">{l.tag}</span>
-                  )}
-                  <span className={cn("min-w-0 whitespace-pre-wrap break-words", levelTone[l.level])}>{body}</span>
-                </div>
-              );
-            })
-          )}
-          <div ref={bottom} />
+        <div className="relative">
+          <div
+            ref={scrollContainerRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+              stick.current = atBottom;
+              setShowScrollToEnd(!atBottom && el.scrollHeight > el.clientHeight + 40);
+            }}
+            className="h-[calc(100vh-14rem)] overflow-auto rounded-lg border bg-card p-2 font-mono text-xs leading-relaxed"
+          >
+            {hasMore && (
+              <div className="flex justify-center py-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 text-xs"
+                  disabled={loadingHistory}
+                  onClick={loadOlderHistory}
+                >
+                  {loadingHistory ? "Loading…" : "Load older logs"}
+                </Button>
+              </div>
+            )}
+            {filtered.length === 0 ? (
+              <p className="py-10 text-center text-muted-foreground">No logs yet.</p>
+            ) : (
+              filtered.map((l) => {
+                const body =
+                  l.tag && l.text.startsWith("[" + l.tag + "]")
+                    ? l.text.slice(l.tag.length + 2).trimStart()
+                    : l.text;
+                return (
+                  <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                    <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
+                    <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
+                    {l.tag && (
+                      <span className="shrink-0 rounded bg-muted px-1 text-[10px] text-foreground/70">{l.tag}</span>
+                    )}
+                    <span className={cn("min-w-0 whitespace-pre-wrap break-words", levelTone[l.level])}>{body}</span>
+                  </div>
+                );
+              })
+            )}
+            <div ref={bottom} />
+          </div>
+          <ScrollToEndButton
+            visible={showScrollToEnd}
+            onClick={() => {
+              const el = scrollContainerRef.current;
+              if (!el) return;
+              el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+              stick.current = true;
+              setShowScrollToEnd(false);
+            }}
+          />
         </div>
       </div>
     </div>

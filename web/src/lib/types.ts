@@ -502,6 +502,9 @@ export type FindingStatus =
 // human triage status above. "blocked" is produced by no path yet but is displayed when present.
 export type VerificationStatus = "verified" | "unverified" | "blocked" | "not_assessed" | "false_positive";
 
+// ReportState tracks external bug-bounty / client reporting lifecycle independently of triage status.
+export type ReportState = "none" | "submitted" | "accepted" | "rejected" | "duplicate";
+
 // FindingAsset is an asset bound to a vulnerability (label pre-rendered by the backend).
 export interface FindingAsset {
   id: string;
@@ -519,6 +522,7 @@ export interface Finding {
   verification_note?: string; // why the status was reached; empty when verified
   counterevidence?: string; // what was tested and did not work; optional, omitted when empty
   confidence_rationale?: string; // why the conclusion holds; optional, omitted when empty
+  report_state?: ReportState;
   id: string;
   finding_id?: string; // row id in the standalone findings table, the handle for status updates (may be missing for old in-task nodes)
   vulnclass: string;
@@ -602,6 +606,7 @@ export interface FindingQuery {
   severity?: "all" | Severity;
   status?: "all" | FindingStatus;
   verificationStatus?: "all" | VerificationStatus;
+  report_state?: ReportState | "all";
   vulnclass?: string;
   task?: string; // task id; "all"/empty = no task filter
   query?: string;
@@ -903,6 +908,16 @@ export interface Audit {
 }
 
 // ---- Traffic ----
+export type TrafficPhase = "request" | "response" | "both";
+
+export interface TrafficRewriteRecord {
+  source?: string;
+  name?: string;
+  phase?: string;
+  action?: string;
+  detail?: string;
+}
+
 export interface TrafficExchange {
   id: string;
   ts: string;
@@ -912,6 +927,9 @@ export interface TrafficExchange {
   status: number;
   content_type: string;
   resp_len: number;
+  rewrites?: Array<{ source?: string; name?: string; phase?: string; action?: string; detail?: string }>;
+  rewrite_count?: number;
+  resp_content_encoding?: string;
 }
 
 export interface TrafficResp {
@@ -932,6 +950,100 @@ export interface TrafficDetail {
   stream_dropped_messages?: number;
   req: string;
   resp: string;
+  rewrites?: Array<{ source?: string; name?: string; phase?: string; action?: string; detail?: string }>;
+  rewrite_count?: number;
+  resp_content_encoding?: string;
+}
+
+export interface TrafficRewriteRule {
+  id: number;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  phase: TrafficPhase;
+  match_host: string;
+  match_path: string;
+  match_method: string;
+  action: string;
+  target: string;
+  value: string;
+  replace_with: string;
+  note: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrafficHook {
+  id: number;
+  name: string;
+  description: string;
+  enabled: boolean;
+  phase: TrafficPhase;
+  match_host: string;
+  match_path: string;
+  priority: number;
+  active_version: number;
+  code?: string;
+  note?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TrafficHookInput {
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  phase: TrafficPhase;
+  match_host?: string;
+  match_path?: string;
+  priority?: number;
+  code: string;
+  note?: string;
+}
+
+export interface TrafficHookVersion {
+  id: number;
+  hook_id: number;
+  version: number;
+  code: string;
+  note: string;
+  created_by: string;
+  created_at: string;
+}
+
+export interface HookDryRunSample {
+  method?: string;
+  url?: string;
+  host?: string;
+  path?: string;
+  status?: number;
+  headers?: Record<string, string> | [string, string][];
+  body?: string;
+}
+
+export interface HookDryRunResult {
+  ok: boolean;
+  applied?: boolean;
+  before?: unknown;
+  after?: unknown;
+  diff?: string;
+  logs?: string[];
+  error?: string;
+}
+
+export interface ProxyPoolEntry {
+  id: number;
+  name: string;
+  url: string;
+  note: string;
+  enabled: boolean;
+  is_active: boolean;
+  last_test_ok?: boolean | null;
+  last_test_ms?: number | null;
+  last_test_error?: string;
+  last_tested_at?: string | null;
+  created_at: string;
+  updated_at: string;
 }
 
 // ---- Repeater (manual replay) ----
@@ -942,6 +1054,7 @@ export interface ReplayRequest {
   headers: [string, string][];
   body?: string; // utf-8 text body
   body_base64?: string; // binary body; overrides `body` when present
+  apply_rules?: boolean;
 }
 
 export interface ReplayResponse {
@@ -952,6 +1065,7 @@ export interface ReplayResponse {
   duration_ms: number;
   truncated: boolean;
   error?: string; // present only on transport failure (status 0)
+  applied_rules?: Array<{ source?: string; name?: string; phase?: string; action?: string; detail?: string }>;
 }
 
 // One distinct recorded host with its exchange count (target picker).
@@ -1121,11 +1235,11 @@ export interface LLMProfile {
   pool_exclude?: boolean;
   // true (default) = streaming (SSE) | false = genuinely non-streaming (stream:false, one-shot response).
   streaming?: boolean;
-  // Cost ledger: EUR per 1M tokens (0/absent = unset).
-  price_input_per_m?: number;
-  price_output_per_m?: number;
-  price_cache_read_per_m?: number;
-  price_cache_write_per_m?: number;
+  // Cost ledger: EUR per 1M tokens (0/null/absent = unset).
+  price_input_per_m?: number | null;
+  price_output_per_m?: number | null;
+  price_cache_read_per_m?: number | null;
+  price_cache_write_per_m?: number | null;
   // Output cap per reply (tokens). 0 = do not send the field; the server default decides.
   // Note the distinction from context_window_k: that is the model's total capacity, used locally only for the compression threshold.
   max_tokens?: number;
@@ -1412,7 +1526,8 @@ export type AssetInterceptKind =
   | "fuzzy_domain"
   | "fuzzy_ip"
   | "fuzzy_url"
-  | "cidr";
+  | "cidr"
+  | "domain_suffix";
 
 // action is only for task-level rules: block = intercept (forbid testing), allow = permit (allowlist).
 export type AssetInterceptAction = "block" | "allow";

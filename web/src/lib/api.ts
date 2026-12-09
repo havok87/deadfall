@@ -49,6 +49,8 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  HookDryRunResult,
+  HookDryRunSample,
   IntentAsset,
   InterceptApprovalFilter,
   InterceptApprovalRow,
@@ -74,8 +76,10 @@ import type {
   NotificationMeta,
   PromptVar,
   PromptVersion,
+  ProxyPoolEntry,
   ReplayRequest,
   ReplayResponse,
+  ReportState,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -106,8 +110,13 @@ import type {
   TrafficDetail,
   TrafficEvidenceRef,
   TrafficEvidenceRole,
+  TrafficHook,
+  TrafficHookInput,
+  TrafficHookVersion,
   TrafficHost,
+  TrafficPhase,
   TrafficResp,
+  TrafficRewriteRule,
   UsageStats,
   WorkspaceFile,
   WorkspaceListing,
@@ -225,6 +234,7 @@ function findingFilterParams(q: Omit<FindingQuery, "page" | "pageSize">): URLSea
   if (q.severity && q.severity !== "all") p.set("severity", q.severity);
   if (q.status && q.status !== "all") p.set("status", q.status);
   if (q.verificationStatus && q.verificationStatus !== "all") p.set("verification_status", q.verificationStatus);
+  if (q.report_state && q.report_state !== "all") p.set("report_state", q.report_state);
   if (q.vulnclass && q.vulnclass !== "all") p.set("vulnclass", q.vulnclass);
   if (q.task && q.task !== "all") p.set("task_id", q.task);
   if (q.query?.trim()) p.set("q", q.query.trim());
@@ -254,8 +264,14 @@ export const api = {
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
   // ---- tasks ----
-  tasks: () =>
-    get<{ tasks: Task[]; active: string }>("/tasks").then((r) => ({ tasks: arr(r.tasks), active: r.active ?? "" })),
+  tasks: (opts?: number | { company_id?: number }) => {
+    const companyId = typeof opts === "number" ? opts : opts?.company_id;
+    const qs = companyId ? `?company_id=${encodeURIComponent(String(companyId))}` : "";
+    return get<{ tasks: Task[]; active: string }>(`/tasks${qs}`).then((r) => ({
+      tasks: arr(r.tasks),
+      active: r.active ?? "",
+    }));
+  },
   task: (id: string) => get<Task>(`/tasks/${encodeURIComponent(id)}`),
   createTask: (input: {
     name?: string;
@@ -462,7 +478,10 @@ export const api = {
     post<{ ok: boolean; path: string }>(`/workspace/write`, { path, content }),
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
   workspaceDelete: (path: string) => del<{ ok: boolean }>(`/workspace/delete?path=${encodeURIComponent(path)}`),
-  workspaceUpload: async (dir: string, files: File[]) => {
+  workspaceUpload: async (
+    dir: string,
+    files: File[],
+  ): Promise<{ uploaded: Array<{ name: string; path: string; size: number }> | number }> => {
     if (MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
@@ -473,7 +492,7 @@ export const api = {
       body: fd,
     });
     if (!r.ok) throw new Error(`Upload failed: ${r.status}`);
-    return r.json() as Promise<{ uploaded: number }>;
+    return r.json() as Promise<{ uploaded: Array<{ name: string; path: string; size: number }> | number }>;
   },
   workspaceDownload: async (path: string) => {
     let blob: Blob;
@@ -499,16 +518,21 @@ export const api = {
 
   // ---- assets ----
   // Server-side paginated: pass limit/offset, get back the page + full match total.
-  assets: (type = "", limit = 50, offset = 0) =>
-    get<{ count: number; total: number; assets: Asset[] }>(`/assets?type=${type}&limit=${limit}&offset=${offset}`).then(
-      (r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 }),
-    ),
-  searchAssets: (dsl: string, type = "", limit = 50, offset = 0) =>
+  assets: (type = "", limit = 50, offset = 0, company_id?: number) =>
     get<{ count: number; total: number; assets: Asset[] }>(
-      `/assets?dsl=${encodeURIComponent(dsl)}${type ? `&type=${encodeURIComponent(type)}` : ""}&limit=${limit}&offset=${offset}`,
+      `/assets?type=${type}&limit=${limit}&offset=${offset}${company_id ? `&company_id=${encodeURIComponent(String(company_id))}` : ""}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  assetCounts: (taskId = "") =>
-    get<Record<string, number>>(`/assets/counts${taskId ? `?task_id=${encodeURIComponent(taskId)}` : ""}`),
+  searchAssets: (dsl: string, type = "", limit = 50, offset = 0, company_id?: number) =>
+    get<{ count: number; total: number; assets: Asset[] }>(
+      `/assets?dsl=${encodeURIComponent(dsl)}${type ? `&type=${encodeURIComponent(type)}` : ""}${company_id ? `&company_id=${encodeURIComponent(String(company_id))}` : ""}&limit=${limit}&offset=${offset}`,
+    ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
+  assetCounts: (taskId = "", company_id?: number) => {
+    const sp = new URLSearchParams();
+    if (taskId) sp.set("task_id", taskId);
+    if (company_id) sp.set("company_id", String(company_id));
+    const qs = sp.toString();
+    return get<Record<string, number>>(`/assets/counts${qs ? `?${qs}` : ""}`);
+  },
   deleteAssets: (ids: number[]) =>
     http<{ deleted: number }>("/assets", { method: "DELETE", body: JSON.stringify({ ids }) }),
   // task-scoped view of the same endpoint — server-side paginated like `assets`
@@ -687,12 +711,26 @@ export const api = {
   // Vulnerability lineage: the subgraph (nodes + edges) from the vulnerability node back to the task's initial node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   setFindingStatus: (id: string, status: FindingStatus) => patch<Finding>(`/exploration/findings/${id}`, { status }),
+  setFindingReportState: (id: string, report_state: ReportState) =>
+    patch<Finding>(`/exploration/findings/${id}`, { report_state }),
   setFindingSeverity: (id: string, severity: Severity) => patch<Finding>(`/exploration/findings/${id}`, { severity }),
   // Save a vulnerability's name/class/severity in one call (inline edit in the findings list); only present fields are sent.
   updateFinding: (
     id: string,
-    fields: { name?: string; vulnclass?: string; severity?: Severity; status?: FindingStatus },
+    fields: {
+      name?: string;
+      vulnclass?: string;
+      severity?: Severity;
+      status?: FindingStatus;
+      report_state?: ReportState;
+    },
   ) => patch<Finding>(`/exploration/findings/${id}`, fields),
+  bulkUpdateFindings: (input: {
+    ids: string[];
+    status?: FindingStatus;
+    report_state?: ReportState;
+    severity?: Severity;
+  }) => post<{ updated: number; items?: Finding[] }>("/exploration/findings/bulk", input),
   // Delete a vulnerability: removes the findings record + the source exploration node (gone from the findings list, the task findings tab, and the exploration graph together).
   deleteFinding: (id: string) => del<{ deleted: boolean; id: number }>(`/exploration/findings/${id}`),
   findingRetests: (id: string) =>
@@ -811,6 +849,7 @@ export const api = {
       respMax?: string;
       sort?: string;
       order?: string;
+      rewritten?: boolean;
     } = {},
   ) =>
     get<TrafficResp>(
@@ -824,9 +863,125 @@ export const api = {
         (opts.respMin ? `&resp_min=${encodeURIComponent(opts.respMin)}` : "") +
         (opts.respMax ? `&resp_max=${encodeURIComponent(opts.respMax)}` : "") +
         (opts.sort ? `&sort=${encodeURIComponent(opts.sort)}` : "") +
-        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : ""),
+        (opts.order ? `&order=${encodeURIComponent(opts.order)}` : "") +
+        (opts.rewritten ? "&rewritten=true" : ""),
     ),
-  trafficStream: (exchange: string, offset = 0, limit = 50) => get<TrafficStreamPage>(`/traffic/stream?exchange=${encodeURIComponent(exchange)}&offset=${offset}&limit=${limit}`),
+  trafficStream: (exchange: string, offset = 0, limit = 50, direction?: string) =>
+    get<TrafficStreamPage>(
+      `/traffic/stream?exchange=${encodeURIComponent(exchange)}&offset=${offset}&limit=${limit}` +
+        (direction && direction !== "all" ? `&direction=${encodeURIComponent(direction)}` : ""),
+    ),
+  importHar: (har: unknown, taskId?: number) =>
+    post<{ imported: number; failed?: number; skipped?: number }>("/traffic/import/har", {
+      har,
+      ...(taskId !== undefined ? { task_id: taskId } : {}),
+    }),
+  exportHarUrl: (params?: {
+    host?: string;
+    method?: string;
+    q?: string;
+    status?: string;
+    rewritten?: boolean;
+    ids?: string[];
+  }) => {
+    const sp = new URLSearchParams();
+    if (params?.host) sp.set("host", params.host);
+    if (params?.method && params.method !== "all") sp.set("method", params.method);
+    if (params?.q) sp.set("q", params.q);
+    if (params?.status && params.status !== "all") sp.set("status", params.status);
+    if (params?.rewritten) sp.set("rewritten", "true");
+    if (params?.ids?.length) sp.set("ids", params.ids.join(","));
+    const qs = sp.toString();
+    return `/api/traffic/export/har${qs ? `?${qs}` : ""}`;
+  },
+  exportHar: async (params?: {
+    host?: string;
+    method?: string;
+    q?: string;
+    status?: string;
+    rewritten?: boolean;
+    ids?: string[];
+  }) => {
+    if (MOCK) {
+      const blob = new Blob([JSON.stringify({ log: { version: "1.2", entries: [] } }, null, 2)], {
+        type: "application/json",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "traffic-export.har";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      return;
+    }
+    const token = getToken();
+    const r = await fetch(api.exportHarUrl(params), {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!r.ok) throw new Error(`HAR export failed: ${r.status}`);
+    const blob = await r.blob();
+    const disp = r.headers.get("Content-Disposition") ?? "";
+    const m = disp.match(/filename="?([^"]+)"?/);
+    const filename = m?.[1] ?? "traffic-export.har";
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  },
+  // ---- traffic rewrite rules & hooks ----
+  trafficRewriteRules: () =>
+    get<{ rules?: TrafficRewriteRule[] } | TrafficRewriteRule[]>("/traffic/rewrite-rules").then((r) =>
+      Array.isArray(r) ? r : arr(r?.rules),
+    ),
+  createTrafficRewriteRule: (rule: Omit<TrafficRewriteRule, "id" | "created_at" | "updated_at">) =>
+    post<TrafficRewriteRule>("/traffic/rewrite-rules", rule),
+  updateTrafficRewriteRule: (
+    id: number,
+    rule: Partial<Omit<TrafficRewriteRule, "id" | "created_at" | "updated_at">>,
+  ) => put<TrafficRewriteRule>(`/traffic/rewrite-rules/${id}`, rule),
+  deleteTrafficRewriteRule: (id: number) => del<{ deleted?: number; ok?: boolean }>(`/traffic/rewrite-rules/${id}`),
+  toggleTrafficRewriteRule: (id: number, enabled?: boolean) =>
+    post<{ ok?: boolean; enabled: boolean }>(`/traffic/rewrite-rules/${id}/toggle`, enabled === undefined ? {} : { enabled }),
+  trafficHooks: () =>
+    get<{ hooks?: TrafficHook[] } | TrafficHook[]>("/traffic/hooks").then((r) =>
+      Array.isArray(r) ? r : arr(r?.hooks),
+    ),
+  getTrafficHook: (id: number) => get<TrafficHook & { versions?: TrafficHookVersion[] }>(`/traffic/hooks/${id}`),
+  createTrafficHook: (input: TrafficHookInput) => post<TrafficHook>("/traffic/hooks", input),
+  updateTrafficHook: (id: number, input: Partial<TrafficHookInput>) => put<TrafficHook>(`/traffic/hooks/${id}`, input),
+  deleteTrafficHook: (id: number) => del<{ deleted?: number; ok?: boolean }>(`/traffic/hooks/${id}`),
+  toggleTrafficHook: (id: number, enabled?: boolean) =>
+    post<{ ok?: boolean; enabled: boolean }>(`/traffic/hooks/${id}/toggle`, enabled === undefined ? {} : { enabled }),
+  trafficHookVersions: (id: number) =>
+    get<{ versions?: TrafficHookVersion[] } | TrafficHookVersion[]>(`/traffic/hooks/${id}/versions`).then((r) =>
+      Array.isArray(r) ? r : arr(r?.versions),
+    ),
+  rollbackTrafficHook: (id: number, version: number) =>
+    post<TrafficHook>(`/traffic/hooks/${id}/rollback`, { version }),
+  dryRunTrafficHook: (input: { code: string; phase: TrafficPhase; sample: HookDryRunSample }) =>
+    post<HookDryRunResult>("/traffic/hooks/dry-run", input),
+  // ---- proxy pool & test ----
+  proxies: () =>
+    get<{ proxies?: ProxyPoolEntry[] } | ProxyPoolEntry[]>("/proxies").then((r) =>
+      Array.isArray(r) ? r : arr(r?.proxies),
+    ),
+  createProxy: (input: { name: string; url: string; note?: string; enabled?: boolean }) =>
+    post<ProxyPoolEntry>("/proxies", input),
+  updateProxy: (id: number, input: Partial<{ name: string; url: string; note: string; enabled: boolean }>) =>
+    put<ProxyPoolEntry>(`/proxies/${id}`, input),
+  deleteProxy: (id: number) => del<{ deleted?: number; ok?: boolean }>(`/proxies/${id}`),
+  activateProxy: (id: number) => post<{ ok?: boolean; proxy?: ProxyPoolEntry }>(`/proxies/${id}/activate`, {}),
+  testProxy: (input: { id?: number; url?: string; target_url?: string }) =>
+    post<{ ok: boolean; latency_ms?: number; status_code?: number; error?: string; tested_at?: string }>(
+      "/proxies/test",
+      input,
+    ),
   noiseStatus: () => get<NoiseStatus>("/settings/noise"),
   targetPins: (kind: "tasks" | "conversations", id: string) => get<{pins: TargetPin[]}>(`/${kind}/${id}/target-pins`),
   targetGateState: (kind: "tasks" | "conversations", id: string) =>
@@ -1028,6 +1183,10 @@ export const api = {
     cache_ttl?: string;
     auth_mode?: string;
     aws_region?: string;
+    price_input_per_m?: number | null;
+    price_output_per_m?: number | null;
+    price_cache_read_per_m?: number | null;
+    price_cache_write_per_m?: number | null;
     retry?: LLMRetryOverride; // this profile's retry override; all zeros = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),
   previewLLMAffinity: (body: {
