@@ -25,6 +25,11 @@ _BY_AGENT = {
         "list_findings",
         "report_finding",
         "record_fact",
+        "record_hypothesis",
+        "list_hypotheses",
+        "record_capability",
+        "list_capabilities",
+        "knowledge_lookup",
         "ingest_bbot",
         "ingest_scan_output",
         "record_coverage",
@@ -45,6 +50,11 @@ _BY_AGENT = {
         "kill_work",
         "steer_work",
         "report_finding",
+        "record_hypothesis",
+        "list_hypotheses",
+        "record_capability",
+        "list_capabilities",
+        "knowledge_lookup",
         "list_companies",
         "list_assets",
         "add_company_scope",
@@ -64,11 +74,16 @@ _BY_AGENT = {
         "list_assets",
         "report_finding",
         "record_fact",
+        "record_hypothesis",
+        "list_hypotheses",
+        "record_capability",
+        "list_capabilities",
+        "knowledge_lookup",
         "add_task_scope",
         "list_untested_assets",
     },
     "goals": {"set_goals", "set_constraints", "add_task_scope"},
-    "auto": {"report_finding", "insert_assets", "add_company_scope", "list_assets", "list_companies"},
+    "auto": {"report_finding", "insert_assets", "add_company_scope", "list_assets", "list_companies", "knowledge_lookup"},
     "pentest": {
         "list_assets",
         "insert_assets",
@@ -77,6 +92,7 @@ _BY_AGENT = {
         "list_companies",
         "save_task_credential",
         "list_task_credentials",
+        "knowledge_lookup",
     },
 }
 _BY_AGENT["main"] = _BY_AGENT["mainagent"]
@@ -165,6 +181,8 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         # Writer identity is assigned by the server, never accepted from tool data.
         payload.pop("origin", None)
         if kind == "fact":
+            if item.get("assets") is not None:
+                raise ValueError("record_fact records facts only; use insert_assets for discovered assets")
             payload["source"] = normalize_source(item.get("source", ""))
         if kind == "intent":
             from deadfall.agent.skill_policy import mode_for_task, selection, validate_selection
@@ -199,6 +217,29 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
             if tid:
                 await lock_task(conn, tid, shared=True)
             await assert_owner(conn)
+            if kind == "fact":
+                from deadfall.agent.fact_provenance import verify_fact_evidence
+
+                prov = await verify_fact_evidence(
+                    conn,
+                    exploration_id=eid,
+                    task_id=tid,
+                    source=payload["source"],
+                    confidence=payload.get("confidence", ""),
+                    evidence=str(payload.get("evidence", "")),
+                    summary=summary,
+                    intent_id=owner or None,
+                    traffic_refs=item.get("traffic_refs"),
+                    activity_ids=item.get("activity_ids"),
+                )
+                payload["confidence"] = prov["confidence"]
+                payload["provenance_tier"] = prov["provenance_tier"]
+                if prov["evidence_verified"] is not None:
+                    payload["evidence_verified"] = prov["evidence_verified"]
+                if prov["verified_activity_ids"]:
+                    payload["verified_activity_ids"] = prov["verified_activity_ids"]
+                if prov["verified_traffic_ids"]:
+                    payload["verified_traffic_ids"] = prov["verified_traffic_ids"]
             if kind == "fact" and deduplicate:
                 await conn.execute("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", f"scan-facts:{eid}")
                 existing = await conn.fetchval(
@@ -314,6 +355,15 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         return await write_nodes(p, "intent", "intents")
 
     async def goals(p):
+        items = p.get("goals")
+        if items is not None:
+            if not isinstance(items, list) or not items:
+                raise ValueError("set_goals requires a non-empty structured goals array")
+            for idx, item in enumerate(items):
+                if not isinstance(item, dict) or len(str(item.get("text") or item.get("summary") or "").strip()) < 10:
+                    raise ValueError(f"goal[{idx}] must be a structured object with concrete text (min 10 chars)")
+        elif len(str(p.get("text") or p.get("summary") or "").strip()) < 10:
+            raise ValueError("set_goals requires concrete goal text (min 10 chars)")
         return await write_nodes(p, "goal", "goals")
 
     async def hints(p):
@@ -388,6 +438,10 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         async with pool().acquire() as conn, conn.transaction():
             goal = await node(p["goal_id"], ("goal",), conn=conn)
             ev = await node(p["evidence_id"], ("fact", "finding"), inherited=True, conn=conn)
+            if ev.get("kind") == "finding":
+                finding_status = await conn.fetchval("SELECT status FROM findings WHERE node_id=$1", ev["id"])
+                if finding_status is not None:
+                    ev = {**ev, "status": finding_status}
             validate_proof(ev)
             await conn.execute(
                 "INSERT INTO exploration_edges(exploration_id,src_id,dst_id,rel) VALUES($1,$2,$3,'proves') ON CONFLICT DO NOTHING",
@@ -835,11 +889,12 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
 
     node_props = {
         "summary": STR, "detail": STR, "evidence": STR, "confidence": STR, "intent_id": ID, "asset_ids": IDS,
+        "activity_ids": IDS, "traffic_refs": TRAFFIC_REFS,
         "source": {"type": "string", "enum": list(SOURCES), "description": "Declared evidence source; defaults to inference."},
     }
     add(
         "record_fact",
-        "Persist observed or inferred exploration conclusions and evidence, including negative results; link them to their producing intent.",
+        "Persist observed or inferred exploration conclusions and evidence only (use insert_assets for assets); tie tool_output facts to activity_ids or traffic_refs.",
         {**node_props, "facts": {"type": "array", "items": schema(node_props)}},
         facts,
     )
@@ -980,6 +1035,137 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         "Persist discovered assets and their producing intent lineage.",
         {"assets": ITEMS, "type": STR, "domain": STR, "ip": STR, "url": STR, "intent_id": ID},
         insert_assets,
+    )
+    async def rec_hypothesis(p):
+        from deadfall.db.ledgers import record_hypothesis
+
+        tid, eid = await context()
+        ctx = current.get()
+        return await record_hypothesis(
+            tid,
+            eid,
+            title=p.get("title", ""),
+            statement=p.get("statement", ""),
+            vulnclass=p.get("vulnclass", ""),
+            target=p.get("target", ""),
+            status=p.get("status", "open"),
+            evidence_refs=p.get("evidence_refs"),
+            capability_ids=p.get("capability_ids"),
+            priority=int(p.get("priority") or 5),
+            intent_id=p.get("intent_id") or (ctx.intent_id if ctx else None),
+            origin=ctx.agent_key if ctx else "worker",
+            hypothesis_id=p.get("id") or p.get("hypothesis_id"),
+        )
+
+    async def get_hypotheses(p):
+        from deadfall.db.ledgers import list_hypotheses
+
+        tid, _ = await context()
+        return await list_hypotheses(tid, status=p.get("status"), limit=int(p.get("limit") or 50))
+
+    async def rec_capability(p):
+        from deadfall.db.ledgers import record_capability
+
+        tid, eid = await context()
+        ctx = current.get()
+        return await record_capability(
+            tid,
+            eid,
+            name=p.get("name", ""),
+            kind=p.get("kind", "access"),
+            scope=p.get("scope", ""),
+            detail=p.get("detail", ""),
+            evidence_refs=p.get("evidence_refs"),
+            active=bool(p.get("active", True)),
+            intent_id=p.get("intent_id") or (ctx.intent_id if ctx else None),
+            origin=ctx.agent_key if ctx else "worker",
+            capability_id=p.get("id") or p.get("capability_id"),
+        )
+
+    async def get_capabilities(p):
+        from deadfall.db.ledgers import list_capabilities
+
+        tid, _ = await context()
+        return await list_capabilities(tid, active_only=bool(p.get("active_only", True)), limit=int(p.get("limit") or 50))
+
+    from deadfall.db.ledgers import HYPOTHESIS_STATUSES, CAPABILITY_KINDS
+
+    add(
+        "record_hypothesis",
+        "Create or update a structured exploitation hypothesis (open, testing, confirmed, refuted, superseded) for chained exploitation.",
+        {
+            "id": ID,
+            "title": STR,
+            "statement": STR,
+            "vulnclass": STR,
+            "target": STR,
+            "status": {"type": "string", "enum": list(HYPOTHESIS_STATUSES)},
+            "evidence_refs": ITEMS,
+            "capability_ids": IDS,
+            "priority": ID,
+            "intent_id": ID,
+        },
+        rec_hypothesis,
+    )
+    add(
+        "list_hypotheses",
+        "List task exploitation hypotheses with status, target, and linked capabilities.",
+        {"status": {"type": "string", "enum": list(HYPOTHESIS_STATUSES)}, "limit": ID},
+        get_hypotheses,
+    )
+    add(
+        "record_capability",
+        "Record or update a concrete capability gained during testing (credential, session, access, code_exec, file_read, ssrf, info_leak).",
+        {
+            "id": ID,
+            "name": STR,
+            "kind": {"type": "string", "enum": list(CAPABILITY_KINDS)},
+            "scope": STR,
+            "detail": STR,
+            "evidence_refs": ITEMS,
+            "active": {"type": "boolean"},
+            "intent_id": ID,
+        },
+        rec_capability,
+    )
+    add(
+        "list_capabilities",
+        "List gained capabilities available for chained exploitation in this task.",
+        {"active_only": {"type": "boolean"}, "limit": ID},
+        get_capabilities,
+    )
+    async def knowledge(p):
+        from dataclasses import asdict
+        from deadfall.knowledge import default as knowledge_pack
+
+        pack = knowledge_pack()
+        source = str(p.get("source") or "").strip().lower()
+        query = str(p.get("query") or "").strip()
+        limit = int(p.get("limit") or 5)
+        if not source:
+            return {
+                "sources": [asdict(pack.source_info(name)) for name in pack.source_names() if pack.source_info(name)],
+            }
+        entries, total = pack.search(source, query, limit=limit)
+        info = pack.source_info(source)
+        return {
+            "source": source,
+            "query": query,
+            "total": total,
+            "returned": len(entries),
+            "entries": entries,
+            "attribution": asdict(info) if info else None,
+        }
+
+    add(
+        "knowledge_lookup",
+        "Look up authoritative security taxonomy entries by ID or keywords from the bundled MITRE ATT&CK (attack), OWASP WSTG (wstg), or MITRE CWE (cwe) pack.",
+        {
+            "source": {"type": "string", "enum": ["attack", "wstg", "cwe"], "description": "Taxonomy source (omit to list sources)."},
+            "query": STR,
+            "limit": ID,
+        },
+        knowledge,
     )
     add(
         "report_finding",

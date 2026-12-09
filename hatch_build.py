@@ -19,6 +19,9 @@ class CustomBuildHook(BuildHookInterface):
         # SQL migrations under deadfall/ are included by package discovery.
         # Force-including them again creates duplicate wheel archive paths.
         build_data["force_include"][str(root / "skills")] = "deadfall/bundled/skills"
+        wordlists = root / "wordlists"
+        if wordlists.is_dir():
+            build_data["force_include"][str(wordlists)] = "deadfall/bundled/wordlists"
         resources = root / "scripts" / "poc"
         if resources.is_dir():
             build_data["force_include"][str(resources)] = "deadfall/bundled/scripts/poc"
