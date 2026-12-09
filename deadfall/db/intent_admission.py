@@ -50,7 +50,8 @@ async def admit_intent(
                     "  JOIN assets a ON a.id = $2"
                     "  WHERE ts.task_id = $1"
                     "  AND ("
-                    "    (ts.domain IS NOT NULL AND a.domain ILIKE '%' || ts.domain)"
+                    "    (ts.domain IS NOT NULL AND ("
+                    "lower(a.domain) = lower(ts.domain) OR lower(a.domain) LIKE '%.' || lower(ts.domain)))"
                     "    OR (ts.net IS NOT NULL AND try_inet(a.ip) <<= ts.net)"
                     "  )"
                     ")",

@@ -148,7 +148,19 @@ async def save(body, request):
             if val not in ("", "bearer", "x-api-key"):
                 raise ValueError("auth_mode must be '', 'bearer', or 'x-api-key'")
             data["auth_mode"] = val
-    except (ValueError, AttributeError) as exc:
+        for price_key in ("price_input_per_m", "price_output_per_m", "price_cache_read_per_m", "price_cache_write_per_m"):
+            if price_key in data:
+                raw_price = data[price_key]
+                if raw_price is None or (isinstance(raw_price, str) and not raw_price.strip()):
+                    data[price_key] = None
+                elif isinstance(raw_price, bool):
+                    raise ValueError(f"{price_key} must be a non-negative number or null")
+                else:
+                    parsed = float(raw_price)
+                    if not (parsed >= 0):
+                        raise ValueError(f"{price_key} must be a non-negative number")
+                    data[price_key] = parsed
+    except (ValueError, TypeError, AttributeError) as exc:
         raise HTTPException(400, str(exc)) from exc
     preset = str(data.pop("preset", "") or "").strip().lower()
     for key in ("created_at", "updated_at"):

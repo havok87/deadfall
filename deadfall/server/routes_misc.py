@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
+import time
 from datetime import datetime, timezone
+from urllib.parse import unquote, urlsplit
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
@@ -480,34 +483,298 @@ async def gc():
 
 
 @router.get("/report", response_class=PlainTextResponse)
-async def report(task: int | None = None):
+async def report(task: int | None = None, include_dismissed: bool = False):
     if task is None:
         task = await pool().fetchval("SELECT id FROM tasks WHERE deleted_at IS NULL ORDER BY id DESC LIMIT 1")
-    from deadfall.report.generator import generate_task_report
+    if task is None:
+        raise HTTPException(404, "task not found")
+    from deadfall.report.generator import generate_task_report, render_task_report_markdown
 
     try:
-        data = await generate_task_report(task)
+        data = await generate_task_report(task, include_dismissed=include_dismissed)
     except ValueError:
         raise HTTPException(404, "task not found")
-    title = data["task"]["description"] or "Security report"
-    parts = [f"# {title}", f"Generated: {datetime.now(timezone.utc).isoformat()}", f"Findings: {data['finding_count']}"]
-    parts.append("## Goal\n\n" + (data["task"]["goal"] or "No goal specified"))
-    parts.append("## Assets\n\n" + (
-        "\n".join(f"- {kind}: {count}" for kind, count in data["asset_counts"].items()) or "No assets recorded"
-    ))
-    if not data["findings"]:
-        parts.append("No findings recorded.")
-    for finding in data["findings"]:
-        parts.extend(
-            [f"## {finding['name']} ({finding['severity']})",
-             f"Verification: {finding['verification_status']} (POE L{finding['poe_level']}). {finding['verification_note']}",
-             finding["summary"] or "", finding["evidence"] or "", finding["report"] or ""]
-        )
-        for key, heading in (("counterevidence", "Counterevidence"), ("confidence_rationale", "Confidence rationale")):
-            if finding.get(key):
-                parts.append(f"### {heading}\n\n{finding[key]}")
-    if data["coverage"] is not None:
-        from deadfall.db.coverage_ledger import markdown
+    return PlainTextResponse(render_task_report_markdown(data), media_type="text/markdown")
 
-        parts.append(markdown(data["coverage"]))
-    return PlainTextResponse("\n\n".join(parts), media_type="text/markdown")
+
+_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+
+
+def _validate_proxy_url(url: str) -> str:
+    if not isinstance(url, str):
+        raise ValueError("proxy URL must be a string")
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("proxy URL is required")
+    if any(ord(ch) < 32 or ch.isspace() for ch in cleaned):
+        raise ValueError("proxy URL cannot contain whitespace or control characters")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in _PROXY_SCHEMES or not parsed.hostname:
+        raise ValueError("proxy URL must use http://, https://, socks5://, or socks5h:// with a hostname")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid proxy URL port") from exc
+    return cleaned
+
+
+def _mask_pool_row(row) -> dict:
+    from deadfall.db.records import decoded
+    from deadfall.server.secrets import mask_proxy
+
+    data = dict(row) if isinstance(row, dict) else (decoded(row) or {})
+    data["url"] = mask_proxy(data.get("url", ""))
+    return data
+
+
+def _sanitize_proxy_error(exc: Exception, proxy_url: str = "") -> str:
+    text = str(exc) or type(exc).__name__
+    text = re.sub(r"://[^/@\s]+@", "://***@", text)
+    if proxy_url:
+        parsed = urlsplit(proxy_url)
+        for secret in (parsed.password, parsed.username):
+            if secret:
+                for variant in (secret, unquote(secret)):
+                    if variant:
+                        text = text.replace(variant, "***")
+    return text[:500]
+
+
+async def _reload_llm_pool(request: Request) -> None:
+    llm_pool = getattr(getattr(request, "app", None), "state", None)
+    pool_obj = getattr(llm_pool, "llm_pool", None)
+    if pool_obj is not None:
+        await pool_obj.reload_from_db()
+
+
+@router.get("/proxies")
+async def list_proxies():
+    rows = await pool().fetch("SELECT * FROM proxy_pool ORDER BY is_active DESC, id ASC")
+    return {"proxies": [_mask_pool_row(r) for r in rows]}
+
+
+@router.post("/proxies", status_code=201)
+async def create_proxy(body: dict, request: Request):
+    from asyncpg import UniqueViolationError
+    from deadfall.db.records import insert
+
+    name = str(body.get("name") or "").strip()
+    if not name or len(name) > 200:
+        raise HTTPException(400, "name is required and must be at most 200 characters")
+    try:
+        url = _validate_proxy_url(body.get("url", ""))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    note = str(body.get("note") or "").strip()
+    enabled = body.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise HTTPException(400, "enabled must be boolean")
+    activate = body.get("activate", False)
+    if not isinstance(activate, bool):
+        raise HTTPException(400, "activate must be boolean")
+    if activate and not enabled:
+        raise HTTPException(400, "cannot activate a disabled proxy")
+
+    try:
+        async with pool().acquire() as conn, conn.transaction():
+            if activate:
+                await conn.execute("UPDATE proxy_pool SET is_active = FALSE, updated_at = now() WHERE is_active = TRUE")
+            row = await insert(
+                "proxy_pool",
+                {
+                    "name": name,
+                    "url": url,
+                    "note": note,
+                    "enabled": enabled,
+                    "is_active": activate,
+                },
+                connection=conn,
+            )
+            if activate:
+                await conn.execute(
+                    "INSERT INTO settings(key,value) VALUES('global_proxy',$1) "
+                    "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                    json.dumps(url),
+                )
+    except UniqueViolationError as exc:
+        raise HTTPException(409, "proxy name already exists") from exc
+
+    if activate:
+        await _reload_llm_pool(request)
+    return _mask_pool_row(row)
+
+
+@router.post("/proxies/test")
+async def test_proxy(body: dict):
+    from deadfall.db.records import get
+    from deadfall.server.secrets import MASK, mask_proxy, masked, restore_proxy
+
+    pid = body.get("id")
+    saved_row = None
+    if pid is not None:
+        if isinstance(pid, bool):
+            raise HTTPException(400, "invalid proxy id")
+        try:
+            pid = int(pid)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "invalid proxy id") from exc
+        saved_row = await get("proxy_pool", pid)
+        if not saved_row:
+            raise HTTPException(404, "proxy not found")
+
+    raw_url = (body.get("url") or "").strip() if isinstance(body.get("url"), str) else ""
+    if saved_row is not None:
+        if not raw_url:
+            proxy_url = saved_row["url"]
+        elif masked(raw_url) or MASK in raw_url:
+            proxy_url = restore_proxy(raw_url, saved_row["url"])
+        else:
+            try:
+                proxy_url = _validate_proxy_url(raw_url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+    else:
+        if not raw_url or masked(raw_url) or MASK in raw_url:
+            raise HTTPException(400, "proxy url or id is required")
+        try:
+            proxy_url = _validate_proxy_url(raw_url)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    target_url = str(body.get("target_url") or "https://example.com").strip()
+    parsed_target = urlsplit(target_url)
+    if parsed_target.scheme.lower() not in ("http", "https") or not parsed_target.hostname:
+        raise HTTPException(400, "target_url must be an http(s) URL")
+
+    start = time.monotonic()
+    ok = False
+    status_code = 0
+    error = ""
+    try:
+        async with httpx.AsyncClient(proxy=proxy_url, timeout=10, trust_env=False) as client:
+            resp = await client.head(target_url, follow_redirects=False)
+            status_code = resp.status_code
+            ok = True
+    except Exception as exc:
+        error = _sanitize_proxy_error(exc, proxy_url)
+    latency_ms = int((time.monotonic() - start) * 1000)
+
+    if pid is not None:
+        await pool().execute(
+            "UPDATE proxy_pool SET last_test_ok = $2, last_test_ms = $3, last_test_error = $4, "
+            "last_tested_at = now(), updated_at = now() WHERE id = $1",
+            pid,
+            ok,
+            latency_ms,
+            error,
+        )
+
+    return {
+        "ok": ok,
+        "status_code": status_code,
+        "latency_ms": latency_ms,
+        "error": error,
+        "url": mask_proxy(proxy_url),
+        "tested_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@router.put("/proxies/{pid}")
+@router.patch("/proxies/{pid}")
+async def update_proxy(pid: int, body: dict, request: Request):
+    from asyncpg import UniqueViolationError
+    from deadfall.db.records import get, update
+    from deadfall.server.secrets import restore_proxy
+
+    current = await get("proxy_pool", pid)
+    if not current:
+        raise HTTPException(404, "proxy not found")
+
+    changes: dict = {}
+    if "name" in body:
+        name = str(body["name"] or "").strip()
+        if not name or len(name) > 200:
+            raise HTTPException(400, "name is required and must be at most 200 characters")
+        changes["name"] = name
+    if "url" in body:
+        raw_url = str(body["url"] or "").strip()
+        restored = restore_proxy(raw_url, current["url"])
+        try:
+            changes["url"] = _validate_proxy_url(restored)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+    if "note" in body:
+        changes["note"] = str(body["note"] or "").strip()
+    if "enabled" in body:
+        if not isinstance(body["enabled"], bool):
+            raise HTTPException(400, "enabled must be boolean")
+        changes["enabled"] = body["enabled"]
+        if not body["enabled"] and current["is_active"]:
+            changes["is_active"] = False
+
+    try:
+        async with pool().acquire() as conn, conn.transaction():
+            updated = await update("proxy_pool", pid, changes, connection=conn)
+            if current["is_active"]:
+                if changes.get("is_active") is False:
+                    await conn.execute(
+                        "INSERT INTO settings(key,value) VALUES('global_proxy',$1) "
+                        "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                        json.dumps(""),
+                    )
+                elif "url" in changes:
+                    await conn.execute(
+                        "INSERT INTO settings(key,value) VALUES('global_proxy',$1) "
+                        "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                        json.dumps(changes["url"]),
+                    )
+    except UniqueViolationError as exc:
+        raise HTTPException(409, "proxy name already exists") from exc
+
+    if current["is_active"] and ("url" in changes or changes.get("is_active") is False):
+        await _reload_llm_pool(request)
+    masked_row = _mask_pool_row(updated)
+    return {"ok": True, "proxy": masked_row, **masked_row}
+
+
+@router.delete("/proxies/{pid}")
+async def delete_proxy(pid: int, request: Request):
+    was_active = False
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT id, is_active FROM proxy_pool WHERE id = $1 FOR UPDATE", pid)
+        if not row:
+            raise HTTPException(404, "proxy not found")
+        was_active = bool(row["is_active"])
+        await conn.execute("DELETE FROM proxy_pool WHERE id = $1", pid)
+        if was_active:
+            await conn.execute(
+                "INSERT INTO settings(key,value) VALUES('global_proxy',$1) "
+                "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+                json.dumps(""),
+            )
+    if was_active:
+        await _reload_llm_pool(request)
+    return {"deleted": pid}
+
+
+@router.post("/proxies/{pid}/activate")
+async def activate_proxy(pid: int, request: Request):
+    async with pool().acquire() as conn, conn.transaction():
+        row = await conn.fetchrow("SELECT * FROM proxy_pool WHERE id = $1 FOR UPDATE", pid)
+        if not row:
+            raise HTTPException(404, "proxy not found")
+        if not row["enabled"]:
+            raise HTTPException(400, "cannot activate a disabled proxy")
+        await conn.execute("UPDATE proxy_pool SET is_active = FALSE, updated_at = now() WHERE is_active = TRUE")
+        updated = await conn.fetchrow(
+            "UPDATE proxy_pool SET is_active = TRUE, updated_at = now() WHERE id = $1 RETURNING *",
+            pid,
+        )
+        await conn.execute(
+            "INSERT INTO settings(key,value) VALUES('global_proxy',$1) "
+            "ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",
+            json.dumps(row["url"]),
+        )
+    await _reload_llm_pool(request)
+    masked_row = _mask_pool_row(updated)
+    return {"ok": True, "proxy": masked_row, **masked_row}

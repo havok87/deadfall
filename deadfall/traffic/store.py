@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import io
 import logging
 import os
-import tempfile
-import weakref
-from urllib.parse import urlsplit
 import re
+import tempfile
+import time
+import uuid
+import weakref
+import zlib
 from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
 
 import aiosqlite
 
@@ -19,6 +25,115 @@ log = logging.getLogger("deadfall.traffic.store")
 _BLOB_THRESHOLD = 256 * 1024
 _BLOB_PREFIX = "blob:"
 _LOOP_LOCKS = weakref.WeakKeyDictionary()
+_RAW_PREVIEW_LIMIT = 4096
+
+
+def _traffic_port(url: str | None) -> int | None:
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if parsed.port is not None:
+            return parsed.port
+        scheme = parsed.scheme.lower()
+        if scheme in ("https", "wss"):
+            return 443
+        if scheme in ("http", "ws"):
+            return 80
+        return None
+    except ValueError:
+        return None
+
+
+def _extract_content_encoding(head: str) -> str:
+    for line in (head or "").splitlines():
+        if ":" not in line:
+            continue
+        name, val = line.split(":", 1)
+        if name.strip().lower() == "content-encoding":
+            return val.strip().lower()
+    return ""
+
+
+def _decompress_zlib(raw: bytes, wbits: int, limit: int) -> bytes:
+    decomp = zlib.decompressobj(wbits)
+    out = bytearray()
+    chunk = raw
+    while chunk and len(out) < limit:
+        remaining = limit - len(out)
+        out.extend(decomp.decompress(chunk, remaining))
+        chunk = decomp.unconsumed_tail
+    if len(out) < limit:
+        out.extend(decomp.flush(limit - len(out)))
+    return bytes(out[:limit])
+
+
+def _decompress_single(enc: str, raw: bytes, limit: int) -> bytes:
+    if enc in ("gzip", "x-gzip"):
+        return _decompress_zlib(raw, 16 + zlib.MAX_WBITS, limit)
+    if enc == "deflate":
+        try:
+            return _decompress_zlib(raw, zlib.MAX_WBITS, limit)
+        except zlib.error:
+            return _decompress_zlib(raw, -zlib.MAX_WBITS, limit)
+    if enc == "zstd":
+        try:
+            try:
+                from compression.zstd import ZstdDecompressor  # type: ignore[import-not-found]
+            except ImportError:
+                from backports.zstd import ZstdDecompressor  # type: ignore[import-not-found]
+            decomp = ZstdDecompressor()
+            out = bytearray()
+            chunk = raw
+            while chunk and len(out) < limit:
+                piece = decomp.decompress(chunk, max_length=limit - len(out))
+                out.extend(piece)
+                if decomp.eof:
+                    chunk = decomp.unused_data
+                    if chunk:
+                        decomp = ZstdDecompressor()
+                else:
+                    break
+            return bytes(out[:limit])
+        except ImportError:
+            import zstandard  # type: ignore[import-not-found]
+
+            dctx = zstandard.ZstdDecompressor()
+            with dctx.stream_reader(io.BytesIO(raw)) as reader:
+                return reader.read(limit)
+    if enc == "br":
+        try:
+            import brotli  # type: ignore[import-not-found]
+        except ImportError:
+            import brotlicffi as brotli  # type: ignore[import-not-found]
+        decomp = brotli.Decompressor()
+        out = bytearray()
+        chunk = raw
+        while len(out) < limit:
+            out.extend(decomp.process(chunk, output_buffer_limit=limit - len(out)))
+            if decomp.can_accept_more_data():
+                break
+            chunk = b""
+        return bytes(out[:limit])
+    raise ValueError(f"unsupported content encoding: {enc}")
+
+
+def decode_http_body(resp_head: str, raw: bytes, limit: int = 4 * 1024 * 1024) -> tuple[bytes, str]:
+    """Decode compressed HTTP response bodies up to limit bytes with safe fallback."""
+    enc_header = _extract_content_encoding(resp_head)
+    if not enc_header or enc_header == "identity" or not raw:
+        return (raw[:limit] if len(raw) > limit else raw), enc_header
+    encodings = [part.strip().lower() for part in enc_header.split(",") if part.strip() and part.strip().lower() != "identity"]
+    if not encodings:
+        return (raw[:limit] if len(raw) > limit else raw), enc_header
+    current = raw
+    try:
+        for enc in reversed(encodings):
+            current = _decompress_single(enc, current, limit)
+        return current[:limit], enc_header
+    except Exception:
+        return (raw[:limit] if len(raw) > limit else raw), enc_header
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS exchanges (
@@ -56,6 +171,49 @@ CREATE TABLE IF NOT EXISTS stream_messages (
 );
 CREATE TRIGGER IF NOT EXISTS delete_stream_messages AFTER DELETE ON exchanges
 BEGIN DELETE FROM stream_messages WHERE exchange_id=OLD.id; END;
+CREATE TABLE IF NOT EXISTS exchange_rewrites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    exchange_id TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    source TEXT NOT NULL,
+    rule_id INTEGER,
+    name TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exchange_rewrites_exch ON exchange_rewrites(exchange_id, id);
+CREATE TRIGGER IF NOT EXISTS delete_exchange_rewrites AFTER DELETE ON exchanges
+BEGIN DELETE FROM exchange_rewrites WHERE exchange_id=OLD.id; END;
+CREATE TABLE IF NOT EXISTS raw_tcp_streams (
+    id TEXT PRIMARY KEY,
+    protocol TEXT NOT NULL DEFAULT 'socks5',
+    src TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    host TEXT NOT NULL DEFAULT '',
+    port INTEGER NOT NULL DEFAULT 0,
+    tx_bytes INTEGER NOT NULL DEFAULT 0,
+    rx_bytes INTEGER NOT NULL DEFAULT 0,
+    preview_tx BLOB NOT NULL DEFAULT x'',
+    preview_rx BLOB NOT NULL DEFAULT x'',
+    started_at REAL NOT NULL,
+    ended_at REAL NOT NULL,
+    task_id INTEGER,
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_raw_tcp_time ON raw_tcp_streams(started_at DESC);
+CREATE TABLE IF NOT EXISTS raw_udp_datagrams (
+    id TEXT PRIMARY KEY,
+    client TEXT NOT NULL,
+    dst TEXT NOT NULL,
+    host TEXT NOT NULL DEFAULT '',
+    port INTEGER NOT NULL DEFAULT 0,
+    direction TEXT NOT NULL DEFAULT 'c2s',
+    size INTEGER NOT NULL DEFAULT 0,
+    preview BLOB NOT NULL DEFAULT x'',
+    ts REAL NOT NULL,
+    task_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_raw_udp_time ON raw_udp_datagrams(ts DESC);
 CREATE TABLE IF NOT EXISTS import_receipts (
     operation_id INTEGER NOT NULL,
     exchange_id TEXT NOT NULL,
@@ -85,9 +243,7 @@ class TrafficStore:
         self._db = await aiosqlite.connect(str(self._db_path))
         await self._db.execute("PRAGMA auto_vacuum=INCREMENTAL")
         await self._db.execute("PRAGMA journal_mode=WAL")
-        await self._db.create_function(
-            "traffic_port", 1, lambda url: urlsplit(url).port or (443 if urlsplit(url).scheme == "https" else 80)
-        )
+        await self._db.create_function("traffic_port", 1, _traffic_port)
         await self._db.executescript(_SCHEMA)
         async with self._db.execute("PRAGMA table_info(exchanges)") as cursor:
             columns = {row[1] for row in await cursor.fetchall()}
@@ -116,13 +272,15 @@ class TrafficStore:
                 ) as cur:
                     rows = await cur.fetchall()
                 for ident, reqhead, resphead, reqref, respref, ct in rows:
-                    req = self._resolve_ref(reqref).encode()
-                    resp = self._resolve_ref(respref).encode()
+                    req = self._read_raw_ref(reqref)
+                    resp = self._read_raw_ref(respref)
                     await self._index(ident, reqhead, resphead, req, resp, ct)
                 await self._db.execute("PRAGMA user_version=3")
             except BaseException:
                 await self._db.rollback()
                 raise
+        if version < 4:
+            await self._db.execute("PRAGMA user_version=4")
         await self._db.commit()
 
     async def close(self) -> None:
@@ -155,6 +313,17 @@ class TrafficStore:
                 Path(temporary).unlink(missing_ok=True)
         return f"{_BLOB_PREFIX}{digest}"
 
+    def _read_raw_ref(self, ref: str) -> bytes:
+        if not ref:
+            return b""
+        if ref.startswith(_BLOB_PREFIX):
+            digest = ref[len(_BLOB_PREFIX) :]
+            blob_path = self._blob_dir / digest
+            if blob_path.exists():
+                return blob_path.read_bytes()
+            return b""
+        return ref.encode("utf-8")
+
     def _resolve_ref(self, ref: str) -> str:
         if not ref:
             return ""
@@ -166,9 +335,61 @@ class TrafficStore:
             return ""
         return ref
 
+    async def _insert_rewrites(self, exchange_id: str, rewrites: list[dict[str, Any]]) -> int:
+        assert self._db is not None
+        inserted = 0
+        now = time.time()
+        for item in rewrites:
+            if not isinstance(item, dict):
+                continue
+            detail = str(item.get("detail") or "")
+            if not detail:
+                action = str(item.get("action") or "").strip()
+                target = str(item.get("target") or "").strip()
+                detail = f"{action} {target}".strip()
+            await self._db.execute(
+                "INSERT INTO exchange_rewrites(exchange_id,phase,source,rule_id,name,detail,created_at) "
+                "VALUES(?,?,?,?,?,?,?)",
+                (
+                    exchange_id,
+                    str(item.get("phase") or "request"),
+                    str(item.get("source") or "rewrite_rule"),
+                    item.get("rule_id"),
+                    str(item.get("name") or ""),
+                    detail,
+                    float(item.get("created_at") or now),
+                ),
+            )
+            inserted += 1
+        return inserted
+
+    async def record_rewrites(self, exchange_id: str, rewrites: list[dict[str, Any]]) -> int:
+        assert self._db is not None
+        if not rewrites:
+            return 0
+        async with self._write_lock:
+            await self._db.execute("BEGIN IMMEDIATE")
+            try:
+                inserted = await self._insert_rewrites(exchange_id, rewrites)
+                await self._db.commit()
+                return inserted
+            except BaseException:
+                await self._db.rollback()
+                raise
+
+    async def get_rewrites(self, exchange_id: str) -> list[dict[str, Any]]:
+        assert self._db is not None
+        async with self._db.execute(
+            "SELECT id,exchange_id,phase,source,rule_id,name,detail,created_at "
+            "FROM exchange_rewrites WHERE exchange_id=? ORDER BY id",
+            (exchange_id,),
+        ) as cur:
+            cols = [d[0] for d in cur.description]
+            return [dict(zip(cols, row)) for row in await cur.fetchall()]
+
     async def record(self, entry: TrafficEntry) -> str:
         assert self._db is not None
-        ts = entry.captured_at.timestamp()
+        ts = entry.captured_at.timestamp() if hasattr(entry.captured_at, "timestamp") else float(entry.captured_at)
 
         async with self._write_lock:
             await self._db.execute("BEGIN IMMEDIATE")
@@ -205,6 +426,9 @@ class TrafficStore:
                 kind = "websocket" if entry.status == 101 or ct == "websocket" else "sse" if "text/event-stream" in ct else ""
                 if kind:
                     await self._db.execute("UPDATE exchanges SET stream_kind=? WHERE id=?", (kind, entry.id))
+                rewrites = getattr(entry, "rewrites", None)
+                if rewrites:
+                    await self._insert_rewrites(entry.id, rewrites)
 
                 await self._db.commit()
             except BaseException:
@@ -232,7 +456,8 @@ class TrafficStore:
             )
             return "" if binary else raw[: 4 * 1024 * 1024].decode("utf-8", "replace")
 
-        text = "\n".join((reqhead, readable(req, ""), resphead, readable(resp, content_type)))
+        decoded_resp, _ = decode_http_body(resphead, resp)
+        text = "\n".join((reqhead, readable(req, ""), resphead, readable(decoded_resp, content_type)))
         await self._db.execute("INSERT INTO exchanges_fts(id,content) VALUES(?,?)", (ident, text))
 
     async def search(self, *, host="", method="", status=None, path="", body_text="", task_id=None, limit=50, offset=0):
@@ -266,6 +491,8 @@ class TrafficStore:
         rec["req_body"] = self._resolve_ref(rec.pop("req_body_ref"))
         rec["resp_body"] = self._resolve_ref(rec.pop("resp_body_ref"))
         rec["stream_count"] = (await self.stream_messages(entry_id, limit=1))["total"]
+        rec["rewrites"] = await self.get_rewrites(entry_id)
+        rec["rewrite_count"] = len(rec["rewrites"])
         if not rec["stream_kind"]:
             ct = rec["content_type"].lower()
             rec["stream_kind"] = "websocket" if rec["status"] == 101 or ct == "websocket" else "sse" if "text/event-stream" in ct else ""
@@ -304,13 +531,22 @@ class TrafficStore:
                 (int(complete), error[:1000], req_bytes, resp_bytes, dropped_messages, dropped_bytes, ident))
             await self._db.commit()
 
-    async def stream_messages(self, ident, *, offset=0, limit=50, preview=4096):
-        import base64
+    async def stream_messages(self, ident, *, offset=0, limit=50, preview=4096, direction=""):
         limit, offset, preview = min(200, max(1, limit)), max(0, offset), min(4096, max(1, preview))
-        async with self._db.execute("SELECT count(*) FROM stream_messages WHERE exchange_id=?", (ident,)) as cursor:
+        direction = (direction or "").strip()
+        if direction and direction not in ("c2s", "s2c", "meta"):
+            raise ValueError("direction must be c2s, s2c, or meta")
+        if direction:
+            where = "exchange_id=? AND direction=?"
+            params: tuple[Any, ...] = (ident, direction)
+        else:
+            where = "exchange_id=?"
+            params = (ident,)
+        async with self._db.execute(f"SELECT count(*) FROM stream_messages WHERE {where}", params) as cursor:
             total = (await cursor.fetchone())[0]
         async with self._db.execute(
-            "SELECT * FROM stream_messages WHERE exchange_id=? ORDER BY seq LIMIT ? OFFSET ?", (ident, limit, offset)
+            f"SELECT * FROM stream_messages WHERE {where} ORDER BY seq LIMIT ? OFFSET ?",
+            (*params, limit, offset),
         ) as cursor:
             columns = [d[0] for d in cursor.description]
             rows = [dict(zip(columns, row)) for row in await cursor.fetchall()]
@@ -459,6 +695,7 @@ class TrafficStore:
         offset=None,
         exact_host=False,
         port=None,
+        rewritten: bool | None = None,
     ):
         assert self._db is not None
         conditions, args = [], []
@@ -484,6 +721,10 @@ class TrafficStore:
         if port is not None:
             conditions.append("traffic_port(url)=?")
             args.append(port)
+        if rewritten is True:
+            conditions.append("EXISTS (SELECT 1 FROM exchange_rewrites w WHERE w.exchange_id = exchanges.id)")
+        elif rewritten is False:
+            conditions.append("NOT EXISTS (SELECT 1 FROM exchange_rewrites w WHERE w.exchange_id = exchanges.id)")
         q, body = q.strip(), body.strip()
         if q:
             meta = "host LIKE ? OR url LIKE ? OR method LIKE ? OR content_type LIKE ? OR CAST(status AS TEXT) LIKE ?"
@@ -515,7 +756,9 @@ class TrafficStore:
         async with self._db.execute(f"SELECT count(*) FROM exchanges WHERE {where}", args) as cursor:
             total = (await cursor.fetchone())[0]
         async with self._db.execute(
-            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at,task_id FROM exchanges WHERE {where} ORDER BY {column} {direction},id DESC LIMIT ? OFFSET ?",
+            f"SELECT id,host,url,method,status,content_type,req_len,resp_len,captured_at,task_id,"
+            f"(SELECT count(*) FROM exchange_rewrites w WHERE w.exchange_id = exchanges.id) AS rewrite_count "
+            f"FROM exchanges WHERE {where} ORDER BY {column} {direction},id DESC LIMIT ? OFFSET ?",
             [*args, size, max(0, offset if offset is not None else (page - 1) * size)],
         ) as cursor:
             columns = [d[0] for d in cursor.description]
@@ -525,6 +768,142 @@ class TrafficStore:
 
             row["ts"] = datetime.fromtimestamp(row["captured_at"], timezone.utc).isoformat()
         return {"count": count, "total": total, "page": page, "size": size, "exchanges": rows}
+
+    async def record_raw_tcp(self, record: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        assert self._db is not None
+        data = {**(record or {}), **kwargs}
+        ident = str(data.get("id") or uuid.uuid4().hex)
+        now = time.time()
+        preview_tx = bytes(data.get("preview_tx") or b"")[:_RAW_PREVIEW_LIMIT]
+        preview_rx = bytes(data.get("preview_rx") or b"")[:_RAW_PREVIEW_LIMIT]
+        async with self._write_lock:
+            await self._db.execute(
+                "INSERT OR REPLACE INTO raw_tcp_streams"
+                "(id,protocol,src,dst,host,port,tx_bytes,rx_bytes,preview_tx,preview_rx,started_at,ended_at,task_id,error) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ident,
+                    str(data.get("protocol") or "socks5"),
+                    str(data.get("src") or ""),
+                    str(data.get("dst") or ""),
+                    str(data.get("host") or ""),
+                    int(data.get("port") or 0),
+                    int(data.get("tx_bytes") or 0),
+                    int(data.get("rx_bytes") or 0),
+                    preview_tx,
+                    preview_rx,
+                    float(data.get("started_at") or now),
+                    float(data.get("ended_at") or now),
+                    data.get("task_id"),
+                    str(data.get("error") or ""),
+                ),
+            )
+            await self._db.commit()
+        return ident
+
+    async def record_raw_udp(self, record: dict[str, Any] | None = None, **kwargs: Any) -> str:
+        assert self._db is not None
+        data = {**(record or {}), **kwargs}
+        ident = str(data.get("id") or uuid.uuid4().hex)
+        now = time.time()
+        preview = bytes(data.get("preview") or b"")[:_RAW_PREVIEW_LIMIT]
+        async with self._write_lock:
+            await self._db.execute(
+                "INSERT OR REPLACE INTO raw_udp_datagrams"
+                "(id,client,dst,host,port,direction,size,preview,ts,task_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ident,
+                    str(data.get("client") or ""),
+                    str(data.get("dst") or ""),
+                    str(data.get("host") or ""),
+                    int(data.get("port") or 0),
+                    str(data.get("direction") or "c2s"),
+                    int(data.get("size") or len(preview)),
+                    preview,
+                    float(data.get("ts") or now),
+                    data.get("task_id"),
+                ),
+            )
+            await self._db.commit()
+        return ident
+
+    async def list_raw_tcp(
+        self,
+        *,
+        task_id: int | None = None,
+        host: str = "",
+        protocol: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        assert self._db is not None
+        limit = min(500, max(1, int(limit)))
+        offset = max(0, int(offset))
+        conditions, args = [], []
+        if task_id is not None:
+            conditions.append("task_id=?")
+            args.append(task_id)
+        if host:
+            conditions.append("host LIKE ?")
+            args.append(f"%{host}%")
+        if protocol:
+            conditions.append("protocol=?")
+            args.append(protocol)
+        where = " AND ".join(conditions) or "1=1"
+        async with self._db.execute(f"SELECT count(*) FROM raw_tcp_streams WHERE {where}", args) as cur:
+            total = (await cur.fetchone())[0]
+        async with self._db.execute(
+            f"SELECT * FROM raw_tcp_streams WHERE {where} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ) as cur:
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in await cur.fetchall()]
+        for row in rows:
+            tx_raw = bytes(row.get("preview_tx") or b"")
+            rx_raw = bytes(row.get("preview_rx") or b"")
+            row["preview_tx"] = tx_raw.decode("utf-8", errors="replace")
+            row["preview_rx"] = rx_raw.decode("utf-8", errors="replace")
+            row["preview_tx_base64"] = base64.b64encode(tx_raw).decode("ascii")
+            row["preview_rx_base64"] = base64.b64encode(rx_raw).decode("ascii")
+        return {"items": rows, "total": total}
+
+    async def list_raw_udp(
+        self,
+        *,
+        task_id: int | None = None,
+        host: str = "",
+        direction: str = "",
+        limit: int = 100,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        assert self._db is not None
+        limit = min(500, max(1, int(limit)))
+        offset = max(0, int(offset))
+        conditions, args = [], []
+        if task_id is not None:
+            conditions.append("task_id=?")
+            args.append(task_id)
+        if host:
+            conditions.append("host LIKE ?")
+            args.append(f"%{host}%")
+        if direction:
+            conditions.append("direction=?")
+            args.append(direction)
+        where = " AND ".join(conditions) or "1=1"
+        async with self._db.execute(f"SELECT count(*) FROM raw_udp_datagrams WHERE {where}", args) as cur:
+            total = (await cur.fetchone())[0]
+        async with self._db.execute(
+            f"SELECT * FROM raw_udp_datagrams WHERE {where} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?",
+            [*args, limit, offset],
+        ) as cur:
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in await cur.fetchall()]
+        for row in rows:
+            raw = bytes(row.get("preview") or b"")
+            row["preview"] = raw.decode("utf-8", errors="replace")
+            row["preview_base64"] = base64.b64encode(raw).decode("ascii")
+        return {"items": rows, "total": total}
 
     async def delete_matching(self, *, host=None, hosts=None, all_entries=False, task_id=None):
         assert self._db is not None

@@ -5,6 +5,19 @@ from urllib.parse import urlsplit
 
 from deadfall.db.connection import pool
 
+_KINDS = frozenset(
+    {
+        "exact_domain",
+        "exact_ip",
+        "exact_url",
+        "fuzzy_domain",
+        "fuzzy_ip",
+        "fuzzy_url",
+        "cidr",
+        "domain_suffix",
+    }
+)
+
 
 async def load_asset_intercept_rules() -> list[dict]:
     rows = await pool().fetch(
@@ -38,6 +51,17 @@ def matches_asset_rule(
         return ip != "" and pattern in ip
     if mt == "fuzzy_url":
         return url != "" and pattern.lower() in url.lower()
+
+    if mt == "domain_suffix":
+        p = pattern.strip().lower().lstrip("*").strip(".")
+        if not p or "*" in p or ".." in p:
+            return False
+        host = domain.strip().lower().rstrip(".")
+        if not host and url:
+            host = (urlsplit(url.strip()).hostname or "").lower().rstrip(".")
+        if not host:
+            return False
+        return host == p or host.endswith("." + p)
 
     if mt == "cidr":
         if not ip:

@@ -60,6 +60,8 @@ def tools(store=None):
         )
 
     async def get(p):
+        from deadfall.traffic.store import decode_http_body
+
         row = await get_store().get(p.get("id", ""))
         if row is None:
             raise ValueError("traffic exchange not found")
@@ -67,13 +69,17 @@ def tools(store=None):
         length = int(p.get("length") or 8192)
         length = 8192 if length <= 0 else min(8192, length)
         for role in ("req", "resp"):
-            raw = await get_store().body(row["id"], role)
-            raw = raw or b""
+            orig_raw = await get_store().body(row["id"], role) or b""
+            raw = orig_raw
+            if role == "resp":
+                raw, enc = decode_http_body(row.get("resp_head", ""), orig_raw)
+                if enc:
+                    row["resp_content_encoding"] = enc
             binary = b"\0" in raw[:512]
-            if len(raw) > length or binary:
+            if len(orig_raw) > length or len(raw) > length or binary:
                 import hashlib
 
-                digest = hashlib.sha256(raw).hexdigest()
+                digest = hashlib.sha256(orig_raw).hexdigest()
                 path = get_store().blob_path(digest)
                 if path.exists():
                     row[role + "_blob"] = digest
@@ -138,8 +144,16 @@ def tools(store=None):
         ident = p.get("id") or p.get("exchange") or ""
         if not await get_store().get(ident):
             raise ValueError("traffic exchange not found")
-        result = await get_store().stream_messages(ident, offset=max(0, int(p.get("offset") or 0)),
-                                                 limit=min(50, max(1, int(p.get("limit") or 20))), preview=1024)
+        direction = (p.get("direction") or "").strip()
+        if direction and direction not in ("c2s", "s2c", "meta"):
+            raise ValueError("direction must be c2s or s2c")
+        result = await get_store().stream_messages(
+            ident,
+            offset=max(0, int(p.get("offset") or 0)),
+            limit=min(50, max(1, int(p.get("limit") or 20))),
+            preview=1024,
+            direction=direction,
+        )
         return json.dumps(result)
 
     specs = [
@@ -147,8 +161,14 @@ def tools(store=None):
             "traffic_messages",
             "Read saved WebSocket/SSE messages without contacting a target. Ordered pages of up to 50 "
             "messages, 1024-byte previews; use traffic_blob with the blob hash for the remaining captured payload.",
-            {"id": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
-            ["id"], messages,
+            {
+                "id": {"type": "string"},
+                "offset": {"type": "integer"},
+                "limit": {"type": "integer"},
+                "direction": {"type": "string", "enum": ["c2s", "s2c"]},
+            },
+            ["id"],
+            messages,
         ),
         (
             "traffic_search",

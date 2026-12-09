@@ -7,16 +7,22 @@ from publicsuffix2 import get_sld, get_tld
 
 
 def domain(value):
-    return value.strip().lower().rstrip(".")
+    v = value.strip().lower().rstrip(".")
+    if v.startswith("*."):
+        v = v[2:].lstrip(".")
+    return v
 
 
 def root_domain(value):
-    value = domain(value)
-    try:
-        ipaddress.ip_address(value)
-        return value
-    except ValueError:
-        pass
+    raw = value.strip().lower().rstrip(".")
+    had_wildcard = raw.startswith("*.")
+    value = domain(raw)
+    if not had_wildcard:
+        try:
+            ipaddress.ip_address(value)
+            return value
+        except ValueError:
+            pass
     return get_sld(value, strict=True) or value
 
 
@@ -43,21 +49,39 @@ def url_keys(value):
 
 
 def scope_host(value):
+    if not isinstance(value, str):
+        raise ValueError("invalid scope domain")
+    value = value.strip()
+    had_wildcard = False
     if value.startswith("*."):
-        value = value[2:]
+        value = value[2:].strip()
+        had_wildcard = True
+    if not value:
+        raise ValueError("invalid scope domain")
     u = urlsplit(value if "://" in value else "http:" + value if value.startswith("//") else "http://" + value)
     if not u.hostname:
         raise ValueError("invalid scope domain")
     host = u.hostname.rstrip(".")
+    if not had_wildcard and host.startswith("*."):
+        host = host[2:]
+        had_wildcard = True
+    if not host or "*" in host:
+        raise ValueError("invalid scope domain")
+    is_ip = False
     try:
-        return str(ipaddress.ip_address(host))
+        addr = str(ipaddress.ip_address(host))
+        is_ip = True
     except ValueError:
-        pass
+        addr = None
+    if is_ip:
+        if had_wildcard:
+            raise ValueError("invalid scope domain")
+        return addr
     try:
         host = idna.encode(host, uts46=True).decode().lower()
     except idna.IDNAError:
         raise ValueError("invalid scope domain") from None
-    if len(host) > 253 or "." not in host:
+    if len(host) > 253 or "." not in host or "*" in host:
         raise ValueError("invalid scope domain")
     if get_tld(host, strict=True) == host:
         raise ValueError("public suffix cannot be a scope")

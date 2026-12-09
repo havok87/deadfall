@@ -25,6 +25,7 @@ class TrafficEntry:
     task_id: int | None = None
     stream_messages: list[dict] = field(default_factory=list)
     stream_state: dict = field(default_factory=dict)
+    rewrites: list[dict] = field(default_factory=list)
 
 
 class TrafficRecorder:
@@ -176,6 +177,8 @@ class TrafficRecorder:
                 except (TypeError, ValueError):
                     pass
 
+            await self._apply_request_transforms(flow)
+
             policy = parse_policy({
                 "mode": await get_setting("pacing_mode", "off"),
                 "base_ms": await get_setting("pacing_base_ms", 0),
@@ -217,6 +220,146 @@ class TrafficRecorder:
             if parsed.scheme not in ("socks5", "socks5h"):
                 flow.response = Response.make(502, b"Unsupported upstream proxy scheme")
 
+        @staticmethod
+        def _set_headers(hdrs, pairs: list[tuple[str, str]]) -> None:
+            if hasattr(hdrs, "clear") and hasattr(hdrs, "add"):
+                hdrs.clear()
+                for k, v in pairs:
+                    hdrs.add(k, v)
+            else:
+                hdrs.clear()
+                for k, v in pairs:
+                    hdrs[k] = v
+
+        async def _apply_request_transforms(self, flow) -> None:
+            from deadfall.traffic.hookvm import apply_hooks, load_enabled_hooks
+            from deadfall.traffic.rewrites import apply_request_rules, load_enabled_rewrite_rules
+
+            provenance = list(flow.metadata.get("deadfall_rewrites") or [])
+            try:
+                method = flow.request.method
+                url = flow.metadata.get("deadfall_original_url") or flow.request.pretty_url
+                headers = list(flow.request.headers.items(multi=True))
+                body = flow.request.raw_content or b""
+
+                rules = await load_enabled_rewrite_rules()
+                if rules:
+                    new_method, new_url, new_headers, new_body, applied = apply_request_rules(
+                        rules, method=method, url=url, headers=headers, body=body
+                    )
+                    if applied:
+                        method, url, headers, body = new_method, new_url, new_headers, new_body
+                        provenance.extend(applied)
+
+                hooks = await load_enabled_hooks()
+                if hooks:
+                    method, url, _, headers, body, hook_applied = apply_hooks(
+                        hooks,
+                        phase="request",
+                        method=method,
+                        url=url,
+                        headers=headers,
+                        body=body,
+                    )
+                    provenance.extend(hook_applied)
+
+                if provenance:
+                    flow.metadata["deadfall_rewrites"] = provenance
+                    flow.request.method = method
+                    if hasattr(flow.request, "url") and not flow.metadata.get("deadfall_original_url"):
+                        flow.request.url = url
+                    elif flow.metadata.get("deadfall_original_url"):
+                        flow.metadata["deadfall_original_url"] = url
+                    self._set_headers(flow.request.headers, headers)
+                    if body != (flow.request.raw_content or b""):
+                        flow.request.raw_content = body
+                        if "content-length" in {k.lower() for k, _ in headers}:
+                            flow.request.headers["Content-Length"] = str(len(body))
+            except Exception:
+                log.exception("request rewrite/hook pipeline failed; forwarding original request")
+
+        def _apply_response_transforms(self, flow) -> None:
+            from urllib.parse import urlsplit
+            from deadfall.traffic.hookvm import apply_hooks, get_cached_hooks
+            from deadfall.traffic.rewrites import apply_response_rules, get_cached_rewrite_rules
+
+            provenance = list(flow.metadata.get("deadfall_rewrites") or [])
+            try:
+                rules = get_cached_rewrite_rules()
+                hooks = [
+                    h
+                    for h in get_cached_hooks()
+                    if (h.get("phase") or "request").lower() in ("response", "both")
+                ]
+                if not rules and not hooks:
+                    return
+
+                url = flow.metadata.get("deadfall_original_url") or flow.request.pretty_url
+                parsed = urlsplit(url)
+                host = (parsed.hostname or flow.request.host or "").lower()
+                path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+                method = flow.request.method
+                status = int(flow.response.status_code)
+                if hasattr(flow.response.headers, "items"):
+                    try:
+                        headers = list(flow.response.headers.items(multi=True))
+                    except TypeError:
+                        headers = list(flow.response.headers.items())
+                else:
+                    headers = []
+                orig_body = flow.response.raw_content or b""
+                body = orig_body
+                used_decoded_content = False
+                if flow.response.headers.get("content-encoding") and hasattr(type(flow.response), "content"):
+                    try:
+                        body = flow.response.content or b""
+                        used_decoded_content = True
+                    except Exception:
+                        body = orig_body
+                initial_body = body
+
+                resp_applied: list[dict] = []
+                if rules:
+                    new_status, new_headers, new_body, applied = apply_response_rules(
+                        rules,
+                        host=host,
+                        path=path,
+                        method=method,
+                        status=status,
+                        headers=headers,
+                        body=body,
+                    )
+                    if applied:
+                        status, headers, body = new_status, new_headers, new_body
+                        resp_applied.extend(applied)
+
+                if hooks:
+                    _, _, status, headers, body, hook_applied = apply_hooks(
+                        hooks,
+                        phase="response",
+                        method=method,
+                        url=url,
+                        status=status,
+                        headers=headers,
+                        body=body,
+                    )
+                    resp_applied.extend(hook_applied)
+
+                if resp_applied:
+                    provenance.extend(resp_applied)
+                    flow.metadata["deadfall_rewrites"] = provenance
+                    flow.response.status_code = status
+                    self._set_headers(flow.response.headers, headers)
+                    if body != initial_body:
+                        if used_decoded_content and hasattr(type(flow.response), "content"):
+                            flow.response.content = body
+                        else:
+                            flow.response.raw_content = body
+                            if "content-length" in {k.lower() for k, _ in headers}:
+                                flow.response.headers["Content-Length"] = str(len(body))
+            except Exception:
+                log.exception("response rewrite/hook pipeline failed; forwarding original response")
+
         def _entry(self, flow):
             import uuid
             from urllib.parse import urlsplit
@@ -234,6 +377,7 @@ class TrafficRecorder:
                 req_body=flow.request.raw_content or b"",
                 resp_body=flow.response.raw_content or b"",
                 task_id=flow.metadata.get("deadfall_task"),
+                rewrites=list(flow.metadata.get("deadfall_rewrites") or []),
             )
 
         def responseheaders(self, flow):
@@ -322,6 +466,7 @@ class TrafficRecorder:
                 return
             if not self._recorder.capture_enabled or flow.metadata.get("deadfall_stream") or flow.response.status_code == 101:
                 return
+            self._apply_response_transforms(flow)
             entry = self._entry(flow)
             if self._recorder._store is not None:
                 from deadfall.traffic.lifecycle import record

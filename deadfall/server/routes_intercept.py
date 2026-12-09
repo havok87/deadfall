@@ -52,15 +52,9 @@ def validate(data, table):
         if data.get("action") not in ("allow", "deny", "ask"):
             raise HTTPException(400, "action must be allow / deny / ask")
     else:
-        if data.get("kind") not in {
-            "exact_domain",
-            "exact_ip",
-            "exact_url",
-            "fuzzy_domain",
-            "fuzzy_ip",
-            "fuzzy_url",
-            "cidr",
-        }:
+        from deadfall.db.asset_intercept_match import _KINDS
+
+        if data.get("kind") not in _KINDS:
             raise HTTPException(400, "invalid rule kind")
         if not data.get("pattern"):
             raise HTTPException(400, "pattern required")
@@ -69,6 +63,15 @@ def validate(data, table):
                 ipaddress.ip_network(data["pattern"], strict=False)
             except ValueError as exc:
                 raise HTTPException(400, "invalid CIDR") from exc
+        if data["kind"] == "domain_suffix":
+            raw_p = str(data["pattern"]).strip().lower()
+            if raw_p.startswith("*."):
+                raw_p = raw_p[2:]
+            elif raw_p.startswith("*"):
+                raw_p = raw_p[1:]
+            suffix = raw_p.strip(".")
+            if not suffix or "*" in suffix or ".." in suffix or any(ch.isspace() for ch in suffix):
+                raise HTTPException(400, "invalid domain suffix pattern")
 
 
 @router.get("/intercept/rules")
