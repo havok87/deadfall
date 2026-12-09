@@ -163,6 +163,13 @@ async def save(body, request):
             if ident
             else await insert("llm_profiles", data, connection=conn)
         )
+        provider_fields = (
+            "format", "model", "api_key", "base_url", "proxy", "streaming",
+            "max_tokens_field", "reasoning_effort", "thinking_type",
+            "session_header_key", "user_agent",
+        )
+        if current and any(current.get(key) != row[key] for key in provider_fields):
+            await conn.execute("DELETE FROM llm_profile_health WHERE profile_id=$1", ident)
     await request.app.state.llm_pool.reload_from_db()
     return {"id": row["id"]}
 

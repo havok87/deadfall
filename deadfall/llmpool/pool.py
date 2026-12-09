@@ -3,15 +3,35 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Any, AsyncIterator
+from typing import Any
 
-from deadfall.llmpool.health import CircuitBreaker
-from deadfall.llmpool.provider import AnthropicProvider, Chunk, LLMProvider, OpenAIProvider, ResponsesProvider, ollama_base_url
-from deadfall.llmpool.retry import RetryPolicy, EmptyResponseError, retry_category, quota_exhausted
+from deadfall.llmpool.health import BreakerState, CircuitBreaker
+from deadfall.llmpool.provider import (
+    AnthropicProvider,
+    Chunk,
+    LLMProvider,
+    OpenAIProvider,
+    ResponsesProvider,
+    ollama_base_url,
+)
+from deadfall.llmpool.retry import (
+    EmptyResponseError,
+    RetryPolicy,
+    authentication_error,
+    quota_exhausted,
+    request_error,
+    retry_category,
+)
 
 log = logging.getLogger("deadfall.llmpool.pool")
+
+
+class RecoveryProbeInProgress(RuntimeError):
+    pass
 
 
 class ProviderKind(Enum):
@@ -117,6 +137,11 @@ class LLMPool:
 
         global_retry = await get_setting("llm.retry_policy") or {}
         global_proxy = await get_setting("global_proxy", "")
+        health_rows = await pool().fetch("SELECT profile_id,fails,trips,open_until FROM llm_profile_health")
+        health = {row["profile_id"]: row for row in health_rows}
+        breaker_attempts = global_retry.get("breaker", {}).get("attempts", 5)
+        breaker_threshold = 10**9 if breaker_attempts == -1 else max(1, breaker_attempts or 5)
+        breaker_interval = max(0, global_retry.get("breaker", {}).get("interval_ms", 0) or 0) / 1000
         profiles = []
         for row in rows:
             policy = RetryPolicy()
@@ -127,35 +152,32 @@ class LLMPool:
                     setattr(policy, f"retry_{group}", max(1, attempts))
                 if interval:
                     setattr(policy, f"interval_{group}", interval / 1000)
-            profiles.append(
-                LLMProfile(
-                    id=row["id"],
-                    name=row["name"],
-                    kind=ProviderKind(row["format"]),
-                    model=row["model"],
-                    api_key=row["api_key"] or "",
-                    base_url=row["base_url"] or "",
-                    priority=row["priority"],
-                    is_default=row["is_default"],
-                    pool_exclude=row["pool_exclude"],
-                    rate_limit=RateLimit(row["rate_per_second"], row["rate_per_minute"]),
-                    retry_policy=policy,
-                    max_tokens=row["max_tokens"],
-                    context_window_k=row["context_window_k"],
-                    user_agent=row.get("user_agent", "") or "",
-                    **{
-                        k: (row[k] or global_proxy) if k == "proxy" else row[k]
-                        for k in (
-                            "proxy",
-                            "streaming",
-                            "max_tokens_field",
-                            "reasoning_effort",
-                            "thinking_type",
-                            "session_header_key",
-                        )
-                    },
-                )
+            profile = LLMProfile(
+                id=row["id"],
+                name=row["name"],
+                kind=ProviderKind(row["format"]),
+                model=row["model"],
+                api_key=row["api_key"] or "",
+                base_url=row["base_url"] or "",
+                priority=row["priority"],
+                is_default=row["is_default"],
+                pool_exclude=row["pool_exclude"],
+                rate_limit=RateLimit(row["rate_per_second"], row["rate_per_minute"]),
+                retry_policy=policy,
+                max_tokens=row["max_tokens"],
+                context_window_k=row["context_window_k"],
+                user_agent=row.get("user_agent", "") or "",
+                **{
+                    k: (row[k] or global_proxy) if k == "proxy" else row[k]
+                    for k in (
+                        "proxy", "streaming", "max_tokens_field",
+                        "reasoning_effort", "thinking_type", "session_header_key",
+                    )
+                },
             )
+            profile.breaker.threshold = breaker_threshold
+            profile.breaker.fixed_cooldown_seconds = breaker_interval
+            profiles.append(profile)
         if not any(self.usable(profile) for profile in profiles):
             fallback = environment_profile()
             if fallback:
@@ -163,7 +185,7 @@ class LLMPool:
         # Retain providers until shutdown so in-flight requests survive a config refresh.
         for profile in profiles:
             previous = next((p for p in self._profiles if p.id == profile.id), None)
-            if previous and (
+            same_config = previous is not None and (
                 previous.kind,
                 previous.model,
                 previous.api_key,
@@ -187,8 +209,11 @@ class LLMPool:
                 profile.thinking_type,
                 profile.session_header_key,
                 profile.user_agent,
-            ):
+            )
+            if same_config:
                 profile.breaker = previous.breaker
+                profile.breaker.threshold = breaker_threshold
+                profile.breaker.fixed_cooldown_seconds = breaker_interval
                 previous.rate_limit.per_second = profile.rate_limit.per_second
                 previous.rate_limit.per_minute = profile.rate_limit.per_minute
                 profile.rate_limit = previous.rate_limit
@@ -196,11 +221,50 @@ class LLMPool:
                 provider = self._providers.pop(previous.name, None)
                 if provider:
                     self._retired_providers.append(provider)
+                if profile.id in health:
+                    await pool().execute("DELETE FROM llm_profile_health WHERE profile_id=$1", profile.id)
+                    health.pop(profile.id)
+            saved = health.get(profile.id) if not same_config else None
+            if saved:
+                profile.breaker._consecutive_failures = (
+                    max(breaker_threshold, saved["fails"]) if saved["open_until"] else saved["fails"]
+                )
+                profile.breaker._trips = saved["trips"]
+                if saved["open_until"]:
+                    remaining = max(0.0, (saved["open_until"] - datetime.now(UTC)).total_seconds())
+                    profile.breaker._open_until = time.monotonic() + remaining if remaining else 0.0
         active_names = {p.name for p in profiles}
         for name in list(self._providers):
             if name not in active_names:
                 self._retired_providers.append(self._providers.pop(name))
         self._profiles = profiles
+
+    async def _persist_health(self, profile: LLMProfile, error: Exception | None = None) -> None:
+        if profile.id is None or not any(
+            active.id == profile.id and active.breaker is profile.breaker for active in self._profiles
+        ):
+            return
+        from deadfall.db.connection import pool
+
+        try:
+            db = pool()
+        except RuntimeError:
+            return  # Standalone provider fixtures do not have a database.
+        try:
+            if error is None:
+                await db.execute("DELETE FROM llm_profile_health WHERE profile_id=$1", profile.id)
+            else:
+                remaining = max(0.0, profile.breaker._open_until - time.monotonic())
+                deadline = datetime.now(UTC) + timedelta(seconds=remaining) if remaining else None
+                await db.execute(
+                    "INSERT INTO llm_profile_health(profile_id,fails,trips,open_until,last_error,last_at) "
+                    "VALUES($1,$2,$3,$4,$5,now()) ON CONFLICT(profile_id) DO UPDATE SET "
+                    "fails=$2,trips=$3,open_until=$4,last_error=$5,last_at=now()",
+                    profile.id, profile.breaker._consecutive_failures, profile.breaker._trips,
+                    deadline, str(error)[:1000],
+                )
+        except Exception:
+            log.warning("could not persist LLM profile health for %s", profile.name, exc_info=True)
 
     def _get_provider(self, profile: LLMProfile) -> LLMProvider:
         if profile.name in self._providers:
@@ -286,7 +350,10 @@ class LLMPool:
                 from deadfall.db.task_context import task_chain_snapshot
                 task, rows = await task_chain_snapshot(task_id)
                 active = task["active_llm_profile_id"] if task else None
-                active_entry = next((row for row in rows if row["profile_id"] == active and row["status"] == "ready"), None)
+                active_entry = next(
+                    (row for row in rows if row["profile_id"] == active and row["status"] == "ready"),
+                    None,
+                )
                 if rows and active_entry is None and not preferred:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted")
                 for row in rows:
@@ -372,15 +439,24 @@ class LLMPool:
                 raise RuntimeError("the selected LLM profile is unavailable")
         else:
             chain = await self.candidates(preferred)
+        from deadfall.llmpool.context_budget import ContextBudgetError, check_context_budget
+
         profile_index = 0
+        budget_error = None
+        last_provider_error = None
         while profile_index < len(chain):
             profile = chain[profile_index]
-            if context_window_limit is not None:
-                from deadfall.llmpool.context_budget import check_context_budget
+            try:
                 check_context_budget(
-                    messages, system, tools, min(profile.context_window, context_window_limit),
+                    messages, system, tools,
+                    min(profile.context_window, context_window_limit) if context_window_limit is not None
+                    else profile.context_window,
                     profile.max_tokens if max_tokens is None else max_tokens,
                 )
+            except ContextBudgetError as exc:
+                budget_error = exc
+                profile_index += 1
+                continue
             revision = None
             if ctx and ctx.task_id and not preferred:
                 from deadfall.db.connection import pool
@@ -399,14 +475,22 @@ class LLMPool:
                 chunks = []
                 started = time.monotonic()
                 failure = None
+                from deadfall.db.settings import get_setting
                 from deadfall.llmrec.wire import capture_wire
                 from deadfall.sidequestion.snapshots import checkpoint
-                from deadfall.db.settings import get_setting
 
                 wire_scope = capture_wire(enabled=ctx is not None and await get_setting("llm_record", False))
                 wire = wire_scope.__enter__()
                 await checkpoint(profile, messages, system, tools, max_tokens)
+                probe_claimed = False
                 try:
+                    breaker_state = profile.breaker.state
+                    if breaker_state == BreakerState.OPEN:
+                        raise RecoveryProbeInProgress("LLM profile is cooling down")
+                    if breaker_state == BreakerState.HALF_OPEN:
+                        probe_claimed = profile.breaker.claim_probe()
+                        if not probe_claimed:
+                            raise RecoveryProbeInProgress("LLM recovery probe already in progress")
                     async for chunk in provider.complete(
                         messages,
                         model=profile.model,
@@ -425,13 +509,19 @@ class LLMPool:
                     if not emitted:
                         raise EmptyResponseError("provider returned no response")
                     profile.breaker.record_success()
+                    await self._persist_health(profile)
                     if revision is not None:
                         self._failure_streaks.pop((ctx.task_id, profile.id), None)
                     await checkpoint(profile, messages, system, tools, max_tokens, chunks=chunks)
                     return
+                except RecoveryProbeInProgress:
+                    raise
                 except Exception as exc:
                     failure = exc
-                    if revision is not None and quota_exhausted(exc):
+                    is_quota = quota_exhausted(exc)
+                    if request_error(exc) and not is_quota:
+                        raise
+                    if revision is not None and is_quota:
                         await self._exhaust_task_profile(ctx.task_id, profile.id, revision, exc)
                     # Once output is delivered, replay would duplicate text/tool calls.
                     category = retry_category(exc)
@@ -440,7 +530,7 @@ class LLMPool:
                         if counts[category] < max(1, getattr(profile.retry_policy, f"retry_{category}")):
                             await asyncio.sleep(getattr(profile.retry_policy, f"interval_{category}"))
                             continue
-                    if revision is not None and not emitted and not quota_exhausted(exc):
+                    if revision is not None and not emitted and not is_quota and not authentication_error(exc):
                         key = (ctx.task_id, profile.id)
                         streak = self._failure_streaks.get(key, 0) + 1
                         self._failure_streaks[key] = streak
@@ -453,15 +543,22 @@ class LLMPool:
                             revision,
                             RuntimeError(f"profile #{profile.id} failed 3 consecutive calls (last: {exc})"),
                         )
-                    profile.breaker.record_failure()
+                    if is_quota or authentication_error(exc):
+                        profile.breaker.trip()
+                    else:
+                        profile.breaker.record_failure()
+                    await self._persist_health(profile, exc)
                     if emitted or (revision is None and profile_index == len(chain) - 1):
                         raise
+                    last_provider_error = exc
                     break
                 except BaseException as exc:
                     failure = exc
                     raise
                 finally:
                     try:
+                        if probe_claimed:
+                            profile.breaker.release_probe()
                         if ctx is not None:
                             from deadfall.llmrec.capture import meter
 
@@ -475,6 +572,10 @@ class LLMPool:
                 profile_index = 0
             else:
                 profile_index += 1
+        if last_provider_error is not None:
+            raise last_provider_error
+        if budget_error is not None:
+            raise budget_error
 
     async def close(self) -> None:
         for provider in [*self._providers.values(), *self._retired_providers]:

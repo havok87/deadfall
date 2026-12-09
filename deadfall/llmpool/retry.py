@@ -87,6 +87,17 @@ def retry_category(exc: Exception) -> str | None:
     return None
 
 
+def request_error(exc: Exception) -> bool:
+    """A client/request error needs correction, not another provider."""
+    status = getattr(exc, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (401, 402, 403, 408, 429)
+
+
+def authentication_error(exc: Exception) -> bool:
+    """Rejected credentials belong to this profile and may be bypassed."""
+    return getattr(exc, "status_code", None) in (401, 403)
+
+
 def quota_exhausted(exc: Exception) -> bool:
     """Account exhaustion is permanent; request/token-rate limits are not."""
     status = getattr(exc, "status_code", None)
