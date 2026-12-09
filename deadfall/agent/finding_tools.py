@@ -140,7 +140,13 @@ async def finish(conversation_id, status, error=""):
 
             if finding:
                 await insert(
-                "notification_events",
-                {"kind": "finding_status_changed", "finding_id": finding["id"], "snapshot": decoded(finding)},
-                connection=conn,
-            )
+                    "notification_events",
+                    {"kind": "finding_status_changed", "finding_id": finding["id"], "snapshot": decoded(finding)},
+                    connection=conn,
+                )
+        if status == "completed":
+            retest_task_id = await conn.fetchval("SELECT task_id FROM findings WHERE id=$1", row["finding_id"])
+            if retest_task_id:
+                from deadfall.db.lessons import extract as extract_lessons
+
+                await extract_lessons(retest_task_id, connection=conn)

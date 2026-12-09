@@ -87,6 +87,9 @@ class Guard:
         self._audit: deque[AuditEntry] = deque(maxlen=_MAX_AUDIT)
         self._attributions: dict[str, int] = {"blocked": 0, "error": 0, "ok": 0}
         self._lock = threading.Lock()
+        from deadfall.guard.stateful import AntiPollTracker
+
+        self._anti_poll = AntiPollTracker()
 
     def hooks(self) -> HookRegistry:
         registry = HookRegistry()
@@ -104,6 +107,15 @@ class Guard:
 
     async def _pre_tool_use(self, event: HookEvent) -> HookResult:
         command = self._extract_command(event)
+        if command or event.tool_name in ("http_request", "WebFetch"):
+            poll_key = command or str((event.input or {}).get("url") or "")
+            poll_action, poll_msg = self._anti_poll.check_command(event.tool_name, poll_key)
+            if poll_action == "block":
+                with self._lock:
+                    self._attributions["blocked"] += 1
+                if self._interceptor is not None:
+                    self._interceptor.attributions[self._task_id]["blocked"] += 1
+                return HookResult(decision="block", message=system_block_message(poll_msg))
         decision = self._apply_intercept(event)
         if self._interceptor is not None:
             from deadfall.db.asset_intercept_match import gate_inputs

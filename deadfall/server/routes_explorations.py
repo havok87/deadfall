@@ -529,6 +529,29 @@ async def patch_finding(ident: int, body: dict):
                         "INSERT INTO exploration_anchors(node_id,asset_id) VALUES($1,$2)", row["node_id"], asset_id
                     )
         if body.get("status", row["status"]) != row["status"]:
+            new_status = str(body.get("status", "")).strip().lower()
+            if row["node_id"] and new_status in ("false_positive", "duplicate", "ignored"):
+                # Reopen goals proved exclusively by this invalidated finding (#447).
+                await conn.execute(
+                    """UPDATE exploration_nodes g
+                       SET state='open', updated_at=now()
+                       WHERE g.kind='goal' AND g.state='met'
+                       AND EXISTS(
+                           SELECT 1 FROM exploration_edges e
+                           WHERE e.src_id=$1 AND e.dst_id=g.id AND e.rel='proves'
+                       )
+                       AND NOT EXISTS(
+                           SELECT 1 FROM exploration_edges e
+                           JOIN exploration_nodes ev ON ev.id=e.src_id
+                           LEFT JOIN findings f ON f.node_id=ev.id
+                           WHERE e.dst_id=g.id AND e.rel='proves' AND e.src_id<>$1
+                           AND (ev.kind<>'finding' OR COALESCE(f.status,'pending') NOT IN ('false_positive','duplicate','ignored'))
+                       )""",
+                    row["node_id"],
+                )
+            from deadfall.db.lessons import extract as extract_lessons
+
+            await extract_lessons(row["task_id"], connection=conn)
             await insert(
                 "notification_events",
                 {

@@ -573,3 +573,31 @@ async def register_scope(task_id, items):
         "scopes_added": added,
         "scopes_existing": existing,
     }
+
+
+@router.get("/tasks/{task_id}/ledgers")
+async def task_ledgers(task_id: int):
+    await _task_or_404(task_id)
+    from deadfall.db.ledgers import list_capabilities, list_hypotheses
+
+    return {
+        "hypotheses": await list_hypotheses(task_id),
+        "capabilities": await list_capabilities(task_id, active_only=False),
+    }
+
+
+@router.post("/tasks/{task_id}/retarget")
+async def task_retarget(task_id: int, body: dict):
+    await _task_or_404(task_id)
+    from deadfall.guard.stateful import retarget_task
+
+    try:
+        result = await retarget_task(
+            task_id,
+            str(body.get("old_host") or ""),
+            str(body.get("new_host") or ""),
+            reason=str(body.get("reason") or ""),
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return result

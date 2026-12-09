@@ -54,6 +54,8 @@ class AgentSession:
     _settling: bool = field(default=False, init=False, repr=False)
     _budget_settling: bool = field(default=False, init=False, repr=False)
     _last_assistant: dict | None = field(default=None, init=False, repr=False)
+    _fail_loop: Any = field(default=None, init=False, repr=False)
+    _fail_loop_reason: str = field(default="", init=False, repr=False)
 
     def _budget(self):
         from deadfall.agent.run_context import current
@@ -139,7 +141,11 @@ class AgentSession:
         self._cancelled = True
 
     def _prepare(self):
+        from deadfall.agent.fail_loop import FailLoopDetector
+
         self.generated_messages = []
+        self._fail_loop = FailLoopDetector()
+        self._fail_loop_reason = ""
         self.registry = self.registry.copy()
         if self._model_compaction is not None:
             self.registry._tools.pop("Compress", None)
@@ -290,6 +296,18 @@ class AgentSession:
                     "content": tool_results,
                 }
             )
+            if self._fail_loop is not None:
+                for tc, res in zip(tool_calls, tool_results):
+                    reason = self._fail_loop.record(
+                        tc.get("name", ""),
+                        tc.get("input"),
+                        str(res.get("content", "")),
+                        bool(res.get("is_error")),
+                    )
+                    if reason:
+                        self.stop_reason = "fail_loop"
+                        self._fail_loop_reason = reason
+                        return reason
 
         if not self.stop_reason:
             self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"
@@ -378,6 +396,19 @@ class AgentSession:
 
             tool_results = await self._execute_tools(parsed_calls)
             self._append_message({"role": "user", "content": tool_results})
+            if self._fail_loop is not None:
+                for tc, res in zip(parsed_calls, tool_results):
+                    reason = self._fail_loop.record(
+                        tc.get("name", ""),
+                        tc.get("input"),
+                        str(res.get("content", "")),
+                        bool(res.get("is_error")),
+                    )
+                    if reason:
+                        self.stop_reason = "fail_loop"
+                        self._fail_loop_reason = reason
+                        yield Chunk(delta_text=f"\n[Paused: {reason}]")
+                        return
 
         if not self.stop_reason:
             self.stop_reason = "budget" if self._budget_exhausted() else "max_turns"

@@ -93,31 +93,71 @@ class PlannerAgent:
     worker_bundle: Any = None
     prompt_loader: Callable[[], Awaitable[str]] | None = None
 
+    async def _set_planner_state(self, state: str, round_num: int, empty_rounds: int = 0, last_error: str = "") -> None:
+        if not str(self.graph.exploration_id).isdigit():
+            return
+        try:
+            from deadfall.db.connection import pool as db_pool
+
+            await db_pool().execute(
+                "UPDATE tasks SET planner_state=$2, planner_round=$3, planner_empty_rounds=$4, "
+                "planner_last_error=$5, planner_updated_at=now() WHERE exploration_id=$1",
+                int(self.graph.exploration_id),
+                state,
+                int(round_num),
+                int(empty_rounds),
+                str(last_error or "")[:1000],
+            )
+        except Exception:
+            log.debug("could not persist planner progress state", exc_info=True)
+
     async def run(self) -> list[IntentResult]:
         from deadfall.agent.run_context import current
 
         ctx = current.get()
         budget = ctx.budget_ledger if ctx else None
         all_results: list[IntentResult] = []
+        empty_rounds = 0
+        max_empty_rounds = 2
 
+        await self._set_planner_state("running", 0, 0)
         for round_num in range(self.max_rounds):
             if budget and not budget.can_dispatch():
+                await self._set_planner_state("budget_exhausted", round_num, empty_rounds)
                 break
+            await self._set_planner_state("planning", round_num, empty_rounds)
             if str(self.graph.exploration_id).isdigit():
                 from deadfall.agent.graph_compactor import on_planner_round
 
                 await on_planner_round(int(self.graph.exploration_id), self.pool)
             pending = self.graph.pending_intents()
             if not pending:
-                if self.graph.goals:
-                    bootstrap = await self._replan()
+                open_goals = [g for g in self.graph.goals if g.get("state", "open") != "met"]
+                if open_goals:
+                    bootstrap = await self._replan(recovery_attempt=empty_rounds)
                     if bootstrap:
+                        empty_rounds = 0
                         self.graph.intents.extend(bootstrap)
                         log.info("bootstrapped %d intents from goals", len(bootstrap))
+                    else:
+                        empty_rounds += 1
                     pending = self.graph.pending_intents()
                 if not pending:
-                    log.info("no pending intents, planner done after %d rounds", round_num)
+                    if open_goals and empty_rounds <= max_empty_rounds:
+                        await self._set_planner_state(
+                            "recovering_empty_round",
+                            round_num,
+                            empty_rounds,
+                            f"empty planning round {empty_rounds}/{max_empty_rounds}",
+                        )
+                        continue
+                    final_state = "stalled" if open_goals else "done"
+                    await self._set_planner_state(final_state, round_num, empty_rounds)
+                    log.info("no pending intents, planner %s after %d rounds", final_state, round_num)
                     break
+
+            empty_rounds = 0
+            await self._set_planner_state("dispatching", round_num, 0)
 
             batch = pending[: self.max_concurrent_workers]
             log.info("round %d: dispatching %d intents", round_num, len(batch))
@@ -228,6 +268,9 @@ class PlannerAgent:
                 if result.stop_reason == "skill_blocked":
                     intent["state"] = "blocked"
                     intent["blocked_reason"] = result.final_text
+                elif result.stop_reason == "fail_loop":
+                    intent["state"] = "paused"
+                    intent["blocked_reason"] = result.final_text or "paused: repeated tool failure loop"
                 elif result.timed_out or result.stop_reason in ("max_turns", "budget"):
                     intent["state"] = "exhausted"
                     intent["end_reason"] = result.stop_reason
@@ -244,13 +287,16 @@ class PlannerAgent:
 
             if persistent:
                 await save_graph(self.graph)
+            await self._set_planner_state("replanning", round_num, empty_rounds)
             new_intents = await self._replan() if not budget or budget.can_dispatch() else []
             if new_intents:
+                empty_rounds = 0
                 self.graph.intents.extend(new_intents)
                 log.info("replanned: added %d new intents", len(new_intents))
                 if persistent:
                     await save_graph(self.graph)
 
+        await self._set_planner_state("idle", self.max_rounds, empty_rounds)
         return all_results
 
     async def _build_worker_prompt(self) -> str:
@@ -309,12 +355,16 @@ class PlannerAgent:
         except (ValueError, json.JSONDecodeError):
             return []
 
-    async def _replan(self) -> list[dict[str, Any]]:
+    async def _replan(self, *, recovery_attempt: int = 0) -> list[dict[str, Any]]:
         if self.graph.exploration_id.isdigit():
             from deadfall.agent.coldgraph import load_graph
 
             loaded = await load_graph(int(self.graph.exploration_id))
             self.graph.__dict__.update(loaded.__dict__)
+        if not (self.graph.goals or self.graph.intents or self.graph.facts or self.graph.assets or self.graph.hints):
+            await self._set_planner_state("error", 0, recovery_attempt, "refused empty planning context")
+            log.warning("refusing empty planning context for exploration %s", self.graph.exploration_id)
+            return []
         from deadfall.agent.skill_instructions import planner_catalog
 
         skill_prompt = planner_catalog(getattr(self.worker_bundle.catalog, "skills", {})) if self.worker_bundle else ""
@@ -345,9 +395,18 @@ class PlannerAgent:
 
         session.system_prompt = system_tail(session.system_prompt, "planner")
 
-        response = await session.run(
-            "Current graph snapshot:\n" + overview(await planning_view(self.graph))
-        )
+        snapshot_text = overview(await planning_view(self.graph))
+        if not snapshot_text.strip():
+            await self._set_planner_state("error", 0, recovery_attempt, "refused empty planning snapshot")
+            return []
+        user_msg = "Current graph snapshot:\n" + snapshot_text
+        if recovery_attempt > 0:
+            user_msg += (
+                f"\n\n[Recovery attempt {recovery_attempt}] The previous planning round produced no intents while "
+                "goals remain open. Inspect remaining open goals and either propose concrete next intents as JSON "
+                "or prove/close completed goals."
+            )
+        response = await session.run(user_msg)
         if self.graph.exploration_id.isdigit():
             loaded = await load_graph(int(self.graph.exploration_id))
             self.graph.__dict__.update(loaded.__dict__)
