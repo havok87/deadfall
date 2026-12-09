@@ -19,6 +19,30 @@ _capture_state = ContextVar("side_capture_state", default=None)
 _last_run_id = 0
 
 
+def _safe_json(obj) -> str:
+    """Serialize *obj* to a JSON string safe for Postgres text/jsonb columns.
+
+    LLM responses can contain characters that produce invalid JSON escape
+    sequences when serialised, which Postgres's jsonb parser then rejects:
+
+    - ``\\u0000`` — the null character U+0000, invalid in Postgres text/jsonb.
+    - ``\\ `` and other ``\\<char>`` where <char> is not a valid JSON escape
+      character (["\\/bfnrtu]) — Postgres raises InvalidTextRepresentationError
+      with "Escape sequence \\ <char> is invalid."
+
+    We strip both classes from the serialised string. The original Python
+    objects are not mutated and the resulting string remains valid JSON.
+    """
+    import re
+    s = json.dumps(obj)
+    # Remove \u0000 (null byte escape).
+    s = s.replace("\\u0000", "")
+    # Remove any backslash not followed by a valid JSON escape character.
+    # Valid: \\ \" \/ \b \f \n \r \t \uXXXX
+    s = re.sub(r'\\(?!["\\/bfnrtu])', "", s)
+    return s
+
+
 def capture_state(parent):
     global _last_run_id
     owner = asyncio.current_task()
@@ -139,7 +163,7 @@ async def checkpoint(profile, messages, system="", tools=None, max_tokens=None, 
                 "WHERE (side_question_sessions.run_id,side_question_sessions.version)<(EXCLUDED.run_id,EXCLUDED.version)",
                 session_key(parent), parent.get("conversation_id"), parent.get("task_id"),
                 parent.get("exploration_id"), parent.get("intent_id"), snapshot["run_id"],
-                snapshot["version"], json.dumps(snapshot),
+                snapshot["version"], _safe_json(snapshot),
             )
     except Exception:
         # Checkpoints are observability; inability to save one must not fail the parent.
@@ -164,7 +188,7 @@ async def finish(messages):
             snapshot["version"] = state["version"]
             await conn.execute(
                 "UPDATE side_question_sessions SET snapshot=$2::jsonb,version=$3 WHERE session_key=$1 AND run_id=$4 AND version<$3",
-                key, json.dumps(snapshot), state["version"], state["run_id"],
+                key, _safe_json(snapshot), state["version"], state["run_id"],
             )
     except Exception:
         log.exception("could not finish side-question checkpoint")
