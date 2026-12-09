@@ -149,15 +149,28 @@ class PlannerAgent:
                         intent.update(claimed)
                     else:
                         intent["state"] = "running"
+                    from deadfall.agent.run_context import current, scope
+                    run_ctx = current.get()
+                    task_id = run_ctx.task_id if run_ctx else None
+                    pin = (await self.pool.next_worker_profile(task_id)
+                           if task_id and not worker.preferred_profile
+                           and hasattr(self.pool, "next_worker_profile") else None)
+                    if persistent and pin is not None:
+                        from deadfall.db.connection import pool as db_pool
+                        await db_pool().execute(
+                            "INSERT INTO activity(exploration_id,node_id,worker,kind,detail) "
+                            "VALUES($1,$2,'worker','llm_profile_pin',$3)",
+                            int(self.graph.exploration_id), int(intent["id"]), str(pin),
+                        )
                     if persistent:
                         from deadfall.db.intent_leases import heartbeat
-                        from deadfall.agent.run_context import scope
 
                         # Worker finalizers run after its inner scope exits too.
-                        with scope(intent_id=int(intent["id"]), lease_token=intent["lease_token"]):
+                        with scope(intent_id=int(intent["id"]), lease_token=intent["lease_token"], llm_profile_pin=pin):
                             async with heartbeat(int(intent["id"]), intent["lease_token"]):
                                 return await worker.execute_intent(hydrate(intent), prompt)
-                    return await worker.execute_intent(hydrate(intent), prompt)
+                    with scope(llm_profile_pin=pin):
+                        return await worker.execute_intent(hydrate(intent), prompt)
                 finally:
                     if worker.budget_meter:
                         worker.budget_meter.finish()

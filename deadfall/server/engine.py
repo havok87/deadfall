@@ -304,6 +304,10 @@ class TaskEngine:
                     "SELECT detail FROM activity WHERE node_id=$1 AND kind='transcript' ORDER BY id DESC LIMIT 1",
                     intent_id,
                 )
+                profile_pin = await db_pool().fetchval(
+                    "SELECT detail FROM activity WHERE node_id=$1 AND kind='llm_profile_pin' ORDER BY id DESC LIMIT 1",
+                    intent_id,
+                )
                 intent = hydrate(dict(node))
                 intent["messages"] = [message]
                 work_dir = Path(self.data_dir) / "tasks" / str(task_id)
@@ -321,6 +325,7 @@ class TaskEngine:
                     budget_ledger=budget,
                     budget_meter=meter,
                     lease_token=lease_token,
+                    llm_profile_pin=int(profile_pin) if profile_pin and not bundle.preferred_profile else None,
                 ):
                     remaining = (
                         max(0, task["deadline_at"].timestamp() - time.time())

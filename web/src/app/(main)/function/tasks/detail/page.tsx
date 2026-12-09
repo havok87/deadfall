@@ -33,6 +33,7 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -78,6 +79,7 @@ function taskProfileIDs(task: Task): string[] {
 function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: LLMProfile[]; onUpdated: () => void }) {
   const [open, setOpen] = React.useState(false);
   const [profileIDs, setProfileIDs] = React.useState<string[]>(() => taskProfileIDs(task));
+  const [llmRotate, setLLMRotate] = React.useState(Boolean(task.llm_rotate));
   const [activeProfileID, setActiveProfileID] = React.useState(
     task.active_llm_profile_id ? String(task.active_llm_profile_id) : (taskProfileIDs(task)[0] ?? ""),
   );
@@ -113,6 +115,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   const syncDraft = React.useCallback(() => {
     const next = taskProfileIDs(task);
     setProfileIDs(next);
+    setLLMRotate(Boolean(task.llm_rotate));
     setActiveProfileID(task.active_llm_profile_id ? String(task.active_llm_profile_id) : (next[0] ?? ""));
   }, [task]);
 
@@ -133,6 +136,7 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
         task.id,
         profileIDs.map(Number),
         activeProfileID ? Number(activeProfileID) : undefined,
+        llmRotate,
       );
       if (result.switch_event) {
         toast.info(result.switch_event.summary, { id: `task-${task.id}-llm-${result.switch_event.seq}` });
@@ -192,6 +196,10 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
           disabled={saving}
           portalContainer={popoverContentRef}
         />
+        <label className="flex items-center justify-between gap-3 text-sm" htmlFor="task-llm-rotate">
+          Rotate profiles across worker intents
+          <Switch id="task-llm-rotate" checked={llmRotate} onCheckedChange={setLLMRotate} disabled={saving || profileIDs.length < 2} />
+        </label>
 
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" size="sm" onClick={() => setOpen(false)}>

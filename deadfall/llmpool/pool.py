@@ -102,6 +102,7 @@ class LLMPool:
         self._providers: dict[str, LLMProvider] = {}
         self._retired_providers: list[LLMProvider] = []
         self._rotation: dict[int, int] = {}
+        self._rotation_locks: dict[int, asyncio.Lock] = {}
         self._failure_streaks: dict[tuple[int, int], int] = {}
 
     def add(self, profile: LLMProfile) -> None:
@@ -250,6 +251,22 @@ class LLMPool:
                 return p
         raise RuntimeError("no available LLM profile configured")
 
+    async def next_worker_profile(self, task_id: int) -> int | None:
+        """Reserve one profile for a claimed worker intent, not for each model call."""
+        from deadfall.db.task_context import task_chain_snapshot
+
+        async with self._rotation_locks.setdefault(task_id, asyncio.Lock()):
+            task, rows = await task_chain_snapshot(task_id)
+            if not task or not task["llm_rotate"]:
+                return None
+            available = {p.id for p in self._profiles if p.breaker.available and self.usable(p)}
+            ready = [r["profile_id"] for r in rows if r["status"] == "ready" and r["profile_id"] in available]
+            if not ready:
+                return None
+            index = self._rotation.get(task_id, 0)
+            self._rotation[task_id] = index + 1
+            return ready[index % len(ready)]
+
     async def candidates(self, preferred=None, *, task_id=None, rotate=True):
         from deadfall.agent.run_context import current
 
@@ -278,14 +295,13 @@ class LLMPool:
                 if rows and not preferred and not task_chain:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted or unavailable")
                 if task_chain and not preferred:
-                    round_robin = task["llm_rotate"]
-                    if not round_robin and active_entry:
+                    pin = ctx.llm_profile_pin if ctx and ctx.agent_key == "worker" else None
+                    pinned = next((p for p in task_chain if p.id == pin), None) if pin else None
+                    if pinned:
+                        task_chain = [pinned] + [p for p in task_chain if p is not pinned]
+                    elif active_entry:
                         eligible = {row["profile_id"] for row in rows if row["position"] >= active_entry["position"]}
                         task_chain = [p for p in task_chain if p.id in eligible]
-                    if round_robin and rotate:
-                        index = self._rotation.get(task_id, 0) % len(task_chain)
-                        self._rotation[task_id] = index + 1
-                        task_chain = task_chain[index:] + task_chain[:index]
             if preferred:
                 chain = ([bound] if bound else []) + (
                     [p for p in global_chain if p is not bound] if fallback and bind_fallback else []

@@ -200,6 +200,8 @@ async def delete_credential(task_id: int, cid: int):
 @router.put("/tasks/{task_id}/llm")
 async def llm_chain(task_id: int, body: dict):
     await _task_or_404(task_id)
+    if "llm_rotate" in body and type(body["llm_rotate"]) is not bool:
+        raise HTTPException(400, "llm_rotate must be a boolean")
     ids = list(dict.fromkeys(int(i) for i in body.get("llm_profile_ids", [])))
     active = int(body["active_llm_profile_id"]) if body.get("active_llm_profile_id") else (ids[0] if ids else None)
     if any(i <= 0 for i in ids) or active is not None and active not in ids:
@@ -213,10 +215,12 @@ async def llm_chain(task_id: int, body: dict):
                 "INSERT INTO task_llm_profiles(task_id,profile_id,position) VALUES($1,$2,$3)", task_id, ident, pos
             )
         await conn.execute(
-            "UPDATE tasks SET llm_profile_id=$2,active_llm_profile_id=$3,llm_chain_revision=llm_chain_revision+1 WHERE id=$1",
+            "UPDATE tasks SET llm_profile_id=$2,active_llm_profile_id=$3,"
+            "llm_rotate=coalesce($4,llm_rotate),llm_chain_revision=llm_chain_revision+1 WHERE id=$1",
             task_id,
             ids[0] if ids else None,
             active,
+            body.get("llm_rotate"),
         )
     return await task_dto(await _task_or_404(task_id))
 

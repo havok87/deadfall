@@ -12,6 +12,7 @@ class RunContext:
     exploration_id: int | None = None
     conversation_id: int | None = None
     intent_id: int | None = None
+    llm_profile_pin: int | None = None
     agent_key: str = ""
     session_id: str = ""
     run_id: str = ""
