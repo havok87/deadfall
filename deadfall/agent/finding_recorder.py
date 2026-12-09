@@ -119,8 +119,8 @@ async def record_finding(
 
         await assert_owner(db)
         refs = list(traffic_refs or [])
-        if evidence_hint_id is not None:
-            if int(evidence_hint_id) <= 0:
+        if evidence_hint_id is not None and int(evidence_hint_id) != 0:
+            if int(evidence_hint_id) < 0:
                 raise ValueError("evidence_hint_id must be a valid hint node ID")
             hint = await db.fetchrow(
                 "SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='hint' FOR SHARE",
@@ -128,15 +128,24 @@ async def record_finding(
                 task["exploration_id"],
             )
             if hint is None:
-                raise ValueError("evidence_hint_id must be a hint node of this task; inherited hints are read-only")
-            payload = json.loads(hint["payload"]) if isinstance(hint["payload"], str) else hint["payload"]
-            refs.extend(payload.get("traffic_refs") or [])
+                # Degrade gracefully when a stale hint ID was passed alongside explicit traffic_refs.
+                if not refs:
+                    raise ValueError("evidence_hint_id must be a hint node of this task; inherited hints are read-only")
+            else:
+                payload = json.loads(hint["payload"]) if isinstance(hint["payload"], str) else hint["payload"]
+                refs.extend(payload.get("traffic_refs") or [])
         prepared = await prepare_traffic_evidence(refs)
+        canonical_severity = str(severity or "info").strip().lower() or "info"
+        from deadfall.agent.finding_dedup import finding_fingerprint
+
+        fingerprint = finding_fingerprint(vulnclass, name, evidence, summary, asset_ids)
         existing = await db.fetchval(
-            "SELECT id FROM findings WHERE task_id=$1 AND vulnclass=$2 AND evidence=$3",
+            "SELECT id FROM findings WHERE task_id=$1 AND ("
+            "(vulnclass=$2 AND evidence=$3) OR ($4<>'' AND fingerprint=$4))",
             task_id,
             vulnclass,
             evidence,
+            fingerprint,
         )
         if existing is not None:
             return None
@@ -148,12 +157,13 @@ async def record_finding(
         data = {
             "vulnclass": vulnclass,
             "name": name,
-            "severity": severity,
+            "severity": canonical_severity,
             "summary": summary,
             "counterevidence": counterevidence,
             "confidence_rationale": confidence_rationale,
             "evidence": evidence,
             "asset_ids": asset_ids or [],
+            "fingerprint": fingerprint,
         }
         if node_id is not None:
             node = await db.fetchrow(
@@ -185,19 +195,20 @@ async def record_finding(
                 asset_id,
             )
         finding = await db.fetchrow(
-            "INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale) "
-            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11) RETURNING *",
+            "INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,counterevidence,confidence_rationale,fingerprint) "
+            "VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$11,$12) RETURNING *",
             task_id,
             node_id,
             vulnclass,
             name,
-            severity,
+            canonical_severity,
             summary,
             evidence,
             worker,
             json.dumps(asset_ids or []),
             counterevidence,
             confidence_rationale,
+            fingerprint,
         )
         await persist_prepared_evidence(db, finding["id"], prepared)
         snapshot = {
