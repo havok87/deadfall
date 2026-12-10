@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
-import secrets
 import os
-from datetime import datetime, timezone
+import secrets
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,53 @@ from deadfall.server.login_limit import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 _ALGORITHM = "RS256"
+_JWT_ISSUER = "deadfall"
+_JWT_AUDIENCE = "deadfall-api"
 _TOKEN_EXPIRY_SECONDS = 86400
+
+ROLE_PERMISSIONS: dict[str, frozenset[str]] = {
+    "admin": frozenset({"*"}),
+    "operator": frozenset(
+        {
+            "tasks:read",
+            "tasks:write",
+            "findings:read",
+            "findings:write",
+            "traffic:read",
+            "traffic:write",
+            "chat:use",
+            "browser:use",
+            "approvals:decide",
+            "archives:manage",
+        }
+    ),
+    "viewer": frozenset({"tasks:read", "findings:read", "traffic:read"}),
+}
+
+ROUTE_PERMISSIONS: dict[str, str] = {
+    "POST /api/auth/logout": "auth:session",
+    "GET /api/auth/sessions": "auth:session",
+    "DELETE /api/auth/sessions/{session_id}": "auth:session",
+    "POST /api/auth/change-password": "auth:password",
+    "PUT /api/task-archives/storage": "archives:manage",
+    "PUT /api/chat-bridge/config": "system:admin",
+    "POST /api/browser/session/start": "browser:use",
+}
+
+
+def has_permission(role: str, permission: str) -> bool:
+    perms = ROLE_PERMISSIONS.get(str(role or "").strip().lower(), frozenset())
+    return "*" in perms or permission in perms
+
+
+def require_permission(permission: str):
+    async def _checker(claims: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+        role = str(claims.get("role") or "admin")
+        if not has_permission(role, permission):
+            raise HTTPException(status_code=403, detail=f"missing required permission: {permission}")
+        return claims
+
+    return _checker
 
 _private_key: bytes | None = None
 _public_key: bytes | None = None
@@ -165,9 +212,41 @@ def validate_password(password: str) -> None:
         raise ValueError("Password must be at most 72 UTF-8 bytes")
 
 
+async def _ensure_admin_user(password_hash: str = "") -> int:
+    from deadfall.db.connection import pool
+
+    user_id = await pool().fetchval(
+        "INSERT INTO users(username, display_name, role) VALUES('admin', 'Administrator', 'admin') "
+        "ON CONFLICT(username) DO UPDATE SET updated_at = users.updated_at RETURNING id"
+    )
+    if password_hash:
+        await pool().execute(
+            "INSERT INTO identities(user_id, provider, subject, password_hash) VALUES($1, 'local', 'admin', $2) "
+            "ON CONFLICT(provider, subject) DO UPDATE SET password_hash=EXCLUDED.password_hash, updated_at=now()",
+            user_id,
+            password_hash,
+        )
+    return int(user_id)
+
+
+async def revoke_user_sessions(user_id: int) -> None:
+    from deadfall.db.connection import pool
+
+    await pool().execute(
+        "UPDATE sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+        user_id,
+    )
+
+
 async def reset_password(password: str) -> None:
     validate_password(password)
-    await set_setting(_PASSWORD_KEY, await asyncio.to_thread(_hash_password, password))
+    hashed = await asyncio.to_thread(_hash_password, password)
+    await set_setting(_PASSWORD_KEY, hashed)
+    try:
+        user_id = await _ensure_admin_user(hashed)
+        await revoke_user_sessions(user_id)
+    except Exception:
+        logging.getLogger("deadfall.auth").debug("session revocation skipped during password reset", exc_info=True)
 
 
 def _hash_password(password: str) -> str:
@@ -181,21 +260,66 @@ def _verify_password(password: str, hashed: str) -> bool:
         return False
 
 
-def _create_token() -> TokenResponse:
+def _create_token(
+    *,
+    sub: str = "admin",
+    role: str = "admin",
+    session_id: str | None = None,
+) -> tuple[TokenResponse, str, datetime]:
     priv, _ = _load_or_generate_keys()
     now = datetime.now(timezone.utc)
-    exp = now.timestamp() + _TOKEN_EXPIRY_SECONDS
-    payload = {"iat": now.timestamp(), "exp": exp, "sub": "admin"}
+    exp_dt = now + timedelta(seconds=_TOKEN_EXPIRY_SECONDS)
+    sid = session_id or secrets.token_hex(16)
+    payload = {
+        "iat": now.timestamp(),
+        "exp": exp_dt.timestamp(),
+        "sub": sub,
+        "iss": _JWT_ISSUER,
+        "aud": _JWT_AUDIENCE,
+        "jti": sid,
+        "role": role,
+    }
     token = jwt.encode(payload, priv, algorithm=_ALGORITHM)
-    return TokenResponse(
-        token=token,
-        expires_at=datetime.fromtimestamp(exp, tz=timezone.utc).isoformat(),
+    return TokenResponse(token=token, expires_at=exp_dt.isoformat()), sid, exp_dt
+
+
+async def create_session_token(
+    request: Request,
+    *,
+    username: str = "admin",
+    role: str = "admin",
+    password_hash: str = "",
+) -> TokenResponse:
+    from deadfall.db.connection import pool
+
+    resp, sid, exp_dt = _create_token(sub=username, role=role)
+    user_id = await _ensure_admin_user(password_hash)
+    client_ip = resolved_client_ip(request, getattr(request.app.state, "trusted_proxies", ()))
+    ua = (request.headers.get("user-agent") or "")[:300]
+    token_hash = hashlib.sha256(resp.token.encode("utf-8")).hexdigest()
+    await pool().execute(
+        "INSERT INTO sessions(id, user_id, token_hash, ip, user_agent, expires_at) "
+        "VALUES($1, $2, $3, $4, $5, $6)",
+        sid,
+        user_id,
+        token_hash,
+        client_ip,
+        ua,
+        exp_dt,
     )
+    return resp
 
 
 def verify_token(token: str) -> dict[str, Any]:
     _, pub = _load_or_generate_keys()
-    return jwt.decode(token, pub, algorithms=[_ALGORITHM])
+    return jwt.decode(
+        token,
+        pub,
+        algorithms=[_ALGORITHM],
+        issuer=_JWT_ISSUER,
+        audience=_JWT_AUDIENCE,
+        options={"require": ["exp", "iat", "sub", "iss", "aud"]},
+    )
 
 
 async def require_auth(request: Request) -> dict[str, Any]:
@@ -206,11 +330,26 @@ async def require_auth(request: Request) -> dict[str, Any]:
     if not token:
         raise HTTPException(status_code=401, detail="Missing or invalid token")
     try:
-        return verify_token(token)
+        claims = verify_token(token)
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+    sid = claims.get("jti")
+    if sid:
+        from deadfall.db.connection import pool
+
+        row = await pool().fetchrow(
+            "SELECT s.id, s.revoked_at, s.expires_at, u.disabled, u.role "
+            "FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.id = $1",
+            str(sid),
+        )
+        if not row or row["revoked_at"] is not None or row["disabled"] or row["expires_at"] <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=401, detail="Session revoked or expired")
+        claims["role"] = row["role"]
+        await pool().execute("UPDATE sessions SET last_seen_at = now() WHERE id = $1", str(sid))
+    return claims
 
 
 @router.post("/init")
@@ -237,7 +376,7 @@ async def init_password(body: InitRequest, request: Request) -> TokenResponse:
         raise HTTPException(403, "Password already initialized")
     request.app.state.setup_token = ""
     _load_or_generate_keys()
-    return _create_token()
+    return await create_session_token(request, password_hash=hashed)
 
 
 @router.post("/login")
@@ -258,7 +397,64 @@ async def login(body: LoginRequest, request: Request) -> TokenResponse:
         raise HTTPException(status_code=401, detail="Invalid password")
 
     _progressive_success(client_ip)
-    return _create_token()
+    return await create_session_token(request, password_hash=stored_hash)
+
+
+@router.post("/logout")
+async def logout(claims: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+    from deadfall.db.connection import pool
+
+    sid = claims.get("jti")
+    if sid:
+        await pool().execute(
+            "UPDATE sessions SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL",
+            str(sid),
+        )
+    return {"ok": True}
+
+
+@router.get("/sessions")
+async def list_sessions(claims: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+    from deadfall.db.connection import pool
+
+    current_sid = str(claims.get("jti") or "")
+    rows = await pool().fetch(
+        "SELECT s.id, s.ip, s.user_agent, s.created_at, s.last_seen_at, s.expires_at "
+        "FROM sessions s JOIN users u ON u.id = s.user_id "
+        "WHERE u.username = $1 AND s.revoked_at IS NULL AND s.expires_at > now() "
+        "ORDER BY s.last_seen_at DESC",
+        str(claims.get("sub") or "admin"),
+    )
+    return {
+        "sessions": [
+            {
+                "id": r["id"],
+                "ip": r["ip"],
+                "user_agent": r["user_agent"],
+                "created_at": r["created_at"].isoformat() if r["created_at"] else "",
+                "last_seen_at": r["last_seen_at"].isoformat() if r["last_seen_at"] else "",
+                "expires_at": r["expires_at"].isoformat() if r["expires_at"] else "",
+                "current": r["id"] == current_sid,
+            }
+            for r in rows
+        ]
+    }
+
+
+@router.delete("/sessions/{session_id}")
+async def revoke_session(session_id: str, claims: dict[str, Any] = Depends(require_auth)) -> dict[str, Any]:
+    from deadfall.db.connection import pool
+
+    updated = await pool().fetchval(
+        "UPDATE sessions s SET revoked_at = now() "
+        "FROM users u WHERE s.user_id = u.id AND s.id = $1 AND u.username = $2 AND s.revoked_at IS NULL "
+        "RETURNING s.id",
+        session_id,
+        str(claims.get("sub") or "admin"),
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return {"ok": True, "revoked": session_id}
 
 
 @router.post("/change-password")

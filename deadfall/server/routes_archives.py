@@ -72,7 +72,31 @@ async def queue_job(row, operation):
                     return
                 await update("task_archives", ident, {"state": state, "phase": operation})
                 if operation == "archive":
-                    await create_archive(row["task_id"], str(Path(_data_dir) / "archives"))
+                    local_path = await create_archive(row["task_id"], str(Path(_data_dir) / "archives"))
+                    from deadfall.server.archive_s3 import S3ArchiveStore, load_s3_config
+
+                    s3_cfg = await load_s3_config()
+                    if s3_cfg.is_s3_active():
+                        s3_key = s3_cfg.make_key(row["task_id"])
+                        await update("task_archives", ident, {"phase": "uploading_s3", "progress": 90})
+                        await S3ArchiveStore(s3_cfg).upload_file(local_path, s3_key)
+                        await update(
+                            "task_archives",
+                            ident,
+                            {
+                                "storage_backend": "s3",
+                                "s3_bucket": s3_cfg.bucket,
+                                "s3_key": s3_key,
+                                "encryption_mode": s3_cfg.encryption_mode,
+                                "archive_path": "",
+                                "phase": "ready",
+                                "progress": 100,
+                            },
+                        )
+                        try:
+                            Path(local_path).unlink(missing_ok=True)
+                        except OSError:
+                            pass
                     return await archive(ident)
                 elif operation == "restore":
                     return await restore_now(ident)
@@ -92,7 +116,29 @@ def archive_dto(row):
     data = decoded(row)
     data["category_id"] = data.pop("category_id_snapshot", None)
     data["category_name"] = data.pop("category_name_snapshot", "")
+    data.setdefault("storage_backend", "local")
+    data.setdefault("s3_bucket", "")
+    data.setdefault("s3_key", "")
+    data.setdefault("encryption_mode", "")
     return data
+
+
+@router.get("/task-archives/storage")
+async def get_archive_storage():
+    from deadfall.server.archive_s3 import load_s3_config
+
+    return (await load_s3_config()).public_dict()
+
+
+@router.put("/task-archives/storage")
+async def save_archive_storage(body: dict):
+    from deadfall.server.archive_s3 import save_s3_config
+
+    try:
+        cfg = await save_s3_config(body)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return cfg.public_dict()
 
 
 @router.get("/task-archives")
@@ -158,21 +204,49 @@ async def restore(ident: int):
 
 async def restore_now(ident: int):
     row = await archive(ident)
-    path = managed_archive(row["archive_path"])
+    is_s3 = row.get("storage_backend") == "s3" and bool(row.get("s3_key"))
+    temp_download: Path | None = None
+    if is_s3:
+        from deadfall.server.archive_s3 import S3ArchiveStore, load_s3_config
+
+        s3_cfg = await load_s3_config()
+        if not s3_cfg.is_s3_active():
+            raise HTTPException(409, "S3 archive storage is not configured to restore this archive")
+        temp_download = Path(_data_dir).resolve() / "archives" / f".restore_{ident}.tar.zst"
+        await S3ArchiveStore(s3_cfg).download_file(
+            row["s3_key"], temp_download, encryption_mode=row.get("encryption_mode", "")
+        )
+        path = temp_download
+    else:
+        path = managed_archive(row["archive_path"])
     if not path.is_file() or file_hash(path) != row["sha256"]:
+        if temp_download is not None:
+            temp_download.unlink(missing_ok=True)
         raise HTTPException(409, "archive integrity check failed")
     try:
         task_id = await restore_archive(str(path), data_dir=_data_dir or None, expected_task_id=row["task_id"])
     except ValueError as exc:
+        if temp_download is not None:
+            temp_download.unlink(missing_ok=True)
         raise HTTPException(409, str(exc)) from exc
     from deadfall.server import task_file_operations as files
     saved = await archive(ident)
+    cleanup_paths = [str(path.relative_to(Path(_data_dir).resolve()))] if path.exists() else []
     async with pool().acquire() as conn, conn.transaction():
         operation = await files.prepare(task_id, "archive_cleanup", {
-            "cleanup": [str(path.relative_to(Path(_data_dir).resolve()))],
+            "cleanup": cleanup_paths,
             "warnings": saved.get("warnings", []), "result": "restored"}, connection=conn)
         await delete("task_archives", ident, connection=conn)
         await files.committed(conn, operation)
+    if is_s3:
+        try:
+            from deadfall.server.archive_s3 import S3ArchiveStore, load_s3_config
+
+            s3_cfg = await load_s3_config()
+            if s3_cfg.is_s3_active():
+                await S3ArchiveStore(s3_cfg).delete_object(row["s3_key"])
+        except Exception:
+            log.warning("failed to remove restored S3 archive %s", row.get("s3_key"), exc_info=True)
     warning = await files.finish(operation, _data_dir)
     return {**saved, "restored": task_id, "phase": "restored", "progress": 100,
             **({"warning": warning} if warning else {})}
@@ -234,6 +308,15 @@ async def _remove_now(ident, row):
             await conn.execute("DELETE FROM explorations WHERE id=$1", task["exploration_id"])
         await files.committed(conn, operation)
     warning = await files.finish(operation, _data_dir)
+    if row.get("storage_backend") == "s3" and row.get("s3_key"):
+        try:
+            from deadfall.server.archive_s3 import S3ArchiveStore, load_s3_config
+
+            s3_cfg = await load_s3_config()
+            if s3_cfg.is_s3_active():
+                await S3ArchiveStore(s3_cfg).delete_object(row["s3_key"])
+        except Exception:
+            log.warning("failed to delete S3 archive %s", row.get("s3_key"), exc_info=True)
     return {**row, "deleted": ident, "phase": "deleted", **({"warning": warning} if warning else {})}
 
 

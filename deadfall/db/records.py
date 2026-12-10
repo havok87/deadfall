@@ -18,6 +18,7 @@ TABLES = frozenset(
         "llm_records",
         "llm_usage",
         "activity",
+        "activity_outbox",
         "agent_prompts",
         "agent_prompt_vars",
         "agent_skill_visibility",
@@ -28,6 +29,9 @@ TABLES = frozenset(
         "assessment_receivers",
         "asset_intercept_rules",
         "assets",
+        "chat_bridge_configs",
+        "chat_bridge_messages",
+        "chat_bridge_users",
         "companies",
         "company_scope",
         "conversation_activities",
@@ -41,6 +45,7 @@ TABLES = frozenset(
         "coverage_ledger_history",
         "finding_traffic_bindings",
         "findings",
+        "identities",
         "intercept_pending",
         "intercept_rules",
         "llm_context",
@@ -56,6 +61,7 @@ TABLES = frozenset(
         "rsi_lesson_usage",
         "rsi_lessons",
         "server_logs",
+        "sessions",
         "settings",
         "side_question_requests",
         "side_question_sessions",
@@ -80,6 +86,7 @@ TABLES = frozenset(
         "traffic_hook_versions",
         "traffic_hooks",
         "traffic_rewrite_rules",
+        "users",
     }
 )
 _columns: dict[str, dict[str, dict]] = {}

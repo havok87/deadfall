@@ -54,6 +54,13 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.gather(noise_reporter, return_exceptions=True)
 
         stack.push_async_callback(stop_noise_reporter)
+        from deadfall.db.activity_outbox import configure_spool, replay_outbox
+
+        configure_spool(app.state.data_dir)
+        try:
+            await replay_outbox()
+        except Exception:
+            log.warning("activity_outbox startup replay skipped", exc_info=True)
         from deadfall.server.task_file_operations import recover as recover_task_files
 
         await recover_task_files(app.state.data_dir)
@@ -143,6 +150,15 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await notifier.start()
         stack.push_async_callback(notifier.stop)
 
+        from deadfall.chatbridge.service import ChatBridgeService, set_bridge
+
+        chat_bridge = ChatBridgeService()
+        app.state.chat_bridge = chat_bridge
+        set_bridge(chat_bridge)
+        stack.callback(set_bridge, None)
+        await chat_bridge.start()
+        stack.push_async_callback(chat_bridge.stop)
+
         engine = TaskEngine(pool=llm_pool, skill_dir=app.state.skill_dir, interceptor=interceptor)
         engine.data_dir = app.state.data_dir
         engine.proxy_addr = app.state.proxy_addr
@@ -195,6 +211,11 @@ def create_app(
     app.state.proxy_addr = proxy_addr
     app.state.skill_dir = skill_dir
 
+    from starlette.middleware.gzip import GZipMiddleware
+    from deadfall.server.security_headers import SecurityHeadersMiddleware
+
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
@@ -209,6 +230,8 @@ def create_app(
     from deadfall.server.routes_archives import router as archives_router
     from deadfall.server.routes_finding_traffic import router as finding_traffic_router
     from deadfall.server.routes_assets import router as assets_router
+    from deadfall.server.routes_browser import router as browser_router
+    from deadfall.server.routes_chat_bridge import router as chat_bridge_router
     from deadfall.server.routes_companies import router as companies_router
     from deadfall.server.routes_conversations import router as conversations_router
     from deadfall.server.routes_explorations import router as explorations_router
@@ -236,6 +259,8 @@ def create_app(
     app.include_router(tasks_router, prefix="/api")
     app.include_router(task_skills_router)
     app.include_router(assets_router, prefix="/api")
+    app.include_router(browser_router)
+    app.include_router(chat_bridge_router)
     app.include_router(companies_router)
     app.include_router(explorations_router)
     app.include_router(handoff_router)

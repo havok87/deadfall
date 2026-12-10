@@ -105,10 +105,15 @@ class TaskEngine:
             self._capacity.notify_all()
 
     async def shutdown(self) -> None:
+        import os
+
+        self._shutting_down = True
+        drain_timeout = max(1.0, float(os.getenv("DEADFALL_SHUTDOWN_DRAIN_SECONDS", "15")))
         handles = []
         if self._dispatcher_handle:
             self._dispatcher_handle.cancel()
             handles.append(self._dispatcher_handle)
+        active_task_ids = list(self._tasks.keys())
         for rt in list(self._tasks.values()):
             if rt.handle and not rt.handle.done():
                 rt.cancel_event.set()
@@ -118,7 +123,21 @@ class TaskEngine:
             handle.cancel()
             handles.append(handle)
         if handles:
-            await asyncio.gather(*handles, return_exceptions=True)
+            try:
+                await asyncio.wait_for(asyncio.gather(*handles, return_exceptions=True), timeout=drain_timeout)
+            except asyncio.TimeoutError:
+                log.warning("task engine shutdown drain timed out after %.1fs", drain_timeout)
+        # Reopen interrupted running intents cleanly so restarts resume without marking them done/blocked.
+        if active_task_ids:
+            try:
+                await db_pool().execute(
+                    "UPDATE exploration_nodes n SET state='open', updated_at=now() "
+                    "FROM tasks t WHERE n.exploration_id=t.exploration_id "
+                    "AND t.id = ANY($1::bigint[]) AND n.kind='intent' AND n.state='running'",
+                    active_task_ids,
+                )
+            except Exception:
+                log.debug("shutdown intent reset skipped", exc_info=True)
         self._dispatcher_handle = None
         self._tasks.clear()
         self._worker_runs.clear()
@@ -648,45 +667,50 @@ class TaskEngine:
             error = exc
             raise
         finally:
-            duration = rt.elapsed_duration()
-            goals_met = goals_met or await check_all_goals_met(exploration_id)
-            goal_statuses = await evaluate_goals(exploration_id)
-            reason = classify(
-                goals_met=goals_met,
-                clock=clock,
-                cancelled=cancelled,
-                error=error,
-                no_pending=True,
-            )
-            if budget_ended and not cancelled and error is None:
-                from deadfall.agent.terminalreason import TerminalReason
-
-                reason = TerminalReason.BUDGET
-            finding_count = (
-                await db.fetchval(
-                    "SELECT count(*) FROM findings WHERE task_id = $1",
-                    rt.task_id,
+            if getattr(self, "_shutting_down", False) and cancelled:
+                # Server shutdown drain: do not record a fake failure outcome or close the exploration.
+                await bundle.catalog.disconnect_mcp()
+                await worker_bundle.catalog.disconnect_mcp()
+            else:
+                duration = rt.elapsed_duration()
+                goals_met = goals_met or await check_all_goals_met(exploration_id)
+                goal_statuses = await evaluate_goals(exploration_id)
+                reason = classify(
+                    goals_met=goals_met,
+                    clock=clock,
+                    cancelled=cancelled,
+                    error=error,
+                    no_pending=True,
                 )
-                or 0
-            )
+                if budget_ended and not cancelled and error is None:
+                    from deadfall.agent.terminalreason import TerminalReason
 
-            await record_outcome(
-                task_id=rt.task_id,
-                reason=reason.value,
-                duration_seconds=duration,
-                finding_count=finding_count,
-                goals_met=sum(1 for g in goal_statuses if g.met),
-                goals_total=len(goal_statuses),
-                run_token=rt.run_token,
-            )
-            await db.execute(
-                "UPDATE explorations SET status = $1, updated_at = now() WHERE id = $2 "
-                "AND EXISTS(SELECT 1 FROM tasks WHERE exploration_id=$2 AND run_token=$3 AND deleted_at IS NULL AND deleting_at IS NULL AND NOT paused)",
-                "achieved" if goals_met else "failed",
-                exploration_id, rt.run_token,
-            )
-            await bundle.catalog.disconnect_mcp()
-            await worker_bundle.catalog.disconnect_mcp()
+                    reason = TerminalReason.BUDGET
+                finding_count = (
+                    await db.fetchval(
+                        "SELECT count(*) FROM findings WHERE task_id = $1",
+                        rt.task_id,
+                    )
+                    or 0
+                )
+
+                await record_outcome(
+                    task_id=rt.task_id,
+                    reason=reason.value,
+                    duration_seconds=duration,
+                    finding_count=finding_count,
+                    goals_met=sum(1 for g in goal_statuses if g.met),
+                    goals_total=len(goal_statuses),
+                    run_token=rt.run_token,
+                )
+                await db.execute(
+                    "UPDATE explorations SET status = $1, updated_at = now() WHERE id = $2 "
+                    "AND EXISTS(SELECT 1 FROM tasks WHERE exploration_id=$2 AND run_token=$3 AND deleted_at IS NULL AND deleting_at IS NULL AND NOT paused)",
+                    "achieved" if goals_met else "failed",
+                    exploration_id, rt.run_token,
+                )
+                await bundle.catalog.disconnect_mcp()
+                await worker_bundle.catalog.disconnect_mcp()
 
 
 _engine: Optional[TaskEngine] = None

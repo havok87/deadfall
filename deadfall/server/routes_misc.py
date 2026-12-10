@@ -67,10 +67,24 @@ async def health(request: Request):
         await require_auth(request)
     except HTTPException:
         return {"ok": True}
-    from deadfall import __version__
     from deadfall.server.release_notice import latest_release
+    from deadfall.server.security_headers import build_identity
 
-    return {"ok": True, "service": "deadfall", "version": __version__, **await latest_release()}
+    return {"ok": True, "service": "deadfall", **build_identity(), **await latest_release()}
+
+
+@public_router.get("/ready")
+async def ready():
+    from fastapi.responses import JSONResponse
+
+    try:
+        async with asyncio.timeout(5):
+            val = await pool().fetchval("SELECT 1")
+        if val != 1:
+            return JSONResponse({"ready": False, "db": "error"}, status_code=503)
+        return {"ready": True, "db": "ok"}
+    except Exception as exc:
+        return JSONResponse({"ready": False, "db": "error", "error": str(exc)[:200]}, status_code=503)
 
 
 @router.get("/stats")

@@ -19,18 +19,22 @@ async def insert_activity(*, activity_type, actor="", target_type="exploration",
         eid, node = target_id, None
     if not eid:
         raise ValueError("activity requires an exploration")
-    return await insert(
-        "activity",
-        dict(
-            exploration_id=eid,
-            node_id=node,
-            kind=activity_type,
-            worker=actor,
-            summary=data.get("summary", ""),
-            detail=data.get("detail", ""),
-            metadata=data,
-        ),
+    payload = dict(
+        exploration_id=eid,
+        node_id=node,
+        kind=activity_type,
+        worker=actor,
+        summary=data.get("summary", ""),
+        detail=data.get("detail", ""),
+        metadata=data,
     )
+    try:
+        return await insert("activity", payload)
+    except Exception as exc:
+        from deadfall.db.activity_outbox import enqueue_db_outbox
+
+        await enqueue_db_outbox(payload, error=str(exc))
+        return {**payload, "id": 0, "spooled": True}
 
 
 async def list_activities(
