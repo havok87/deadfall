@@ -1,0 +1,33 @@
+# Optional Ghidra static-analysis sidecar overlay (PARITY-044).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.ghidra.yml up -d
+services:
+  ghidra:
+    image: ${DEADFALL_GHIDRA_IMAGE:-ghcr.io/baarai/ghidra-headless-rest:latest}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=1g
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+    networks:
+      - ghidra_internal
+
+  deadfall:
+    environment:
+      DEADFALL_GHIDRA_URL: "http://ghidra:8080"
+      ARTEX_GHIDRA_URL: "http://ghidra:8080"
+    depends_on:
+      - ghidra
+    networks:
+      - default
+      - ghidra_internal
+
+networks:
+  ghidra_internal:
+    internal: true

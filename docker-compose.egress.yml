@@ -1,0 +1,34 @@
+# Optional DNS & egress-guard isolation overlay (PARITY-044).
+# Routes all outbound traffic through an explicit egress proxy on an internal-only bridge.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.egress.yml up -d
+services:
+  egress-guard:
+    image: ${DEADFALL_EGRESS_IMAGE:-ubuntu/squid:latest}
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - egress_internal
+      - egress_external
+
+  deadfall:
+    environment:
+      HTTP_PROXY: "http://egress-guard:3128"
+      HTTPS_PROXY: "http://egress-guard:3128"
+      NO_PROXY: "localhost,127.0.0.1,postgres,ghidra"
+    depends_on:
+      - egress-guard
+    networks:
+      - egress_internal
+
+  postgres:
+    networks:
+      - egress_internal
+
+networks:
+  egress_internal:
+    internal: true
+  egress_external:
+    driver: bridge

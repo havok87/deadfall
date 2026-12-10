@@ -1,0 +1,9 @@
+# Optional SELinux bind-mount relabeling overlay for Fedora/RHEL/CentOS hosts (PARITY-044).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.selinux.yml up -d
+services:
+  deadfall:
+    volumes:
+      - deadfall_data:/app/data:Z
+      - deadfall_skills:/app/skills:z
+    security_opt:
+      - label:type:container_runtime_t
