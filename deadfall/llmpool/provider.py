@@ -81,6 +81,21 @@ def validate_user_agent(value):
     return value
 
 
+def _pin_redirect_credentials(client, base_url: str, default_url: str):
+    """Ensure LLM API credentials are never forwarded across cross-origin redirects (PARITY-042)."""
+    from deadfall.guard.hardening import origin_of, strip_auth_on_cross_origin_redirect
+
+    initial = origin_of(base_url or default_url)
+
+    async def _guard_request(request):
+        strip_auth_on_cross_origin_redirect(initial, request)
+
+    hooks = getattr(client, "event_hooks", None)
+    if isinstance(hooks, dict):
+        hooks.setdefault("request", []).append(_guard_request)
+    return client
+
+
 def _anthropic_http_client(proxy=""):
     # Some SDK releases add environment proxy mounts even with trust_env=False.
     # Supplying a native transport bypasses that SDK default-construction branch.
@@ -140,7 +155,11 @@ class AnthropicProvider(LLMProvider):
             kwargs["http_client"] = _anthropic_http_client(options["proxy"])
         if options.get("http_client"):
             kwargs["http_client"] = options["http_client"]
-        kwargs["http_client"] = instrument(kwargs.get("http_client") or _anthropic_http_client())
+        kwargs["http_client"] = _pin_redirect_credentials(
+            instrument(kwargs.get("http_client") or _anthropic_http_client()),
+            base_url,
+            "https://api.anthropic.com",
+        )
         if base_url:
             kwargs["base_url"] = _base_url(base_url, anthropic_api=True)
         self._client = anthropic.AsyncAnthropic(**kwargs)
@@ -300,7 +319,11 @@ class OpenAIProvider(LLMProvider):
             kwargs["http_client"] = openai.DefaultAsyncHttpxClient(proxy=options["proxy"], trust_env=False)
         if options.get("http_client"):
             kwargs["http_client"] = options["http_client"]
-        kwargs["http_client"] = instrument(kwargs.get("http_client") or openai.DefaultAsyncHttpxClient(trust_env=False))
+        kwargs["http_client"] = _pin_redirect_credentials(
+            instrument(kwargs.get("http_client") or openai.DefaultAsyncHttpxClient(trust_env=False)),
+            base_url,
+            "https://api.openai.com/v1",
+        )
         if base_url:
             kwargs["base_url"] = _base_url(base_url)
         self._client = openai.AsyncOpenAI(**kwargs)

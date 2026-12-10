@@ -8,8 +8,6 @@ from typing import Any, Callable, Awaitable
 
 import httpx
 
-from deadfall.agent.egress import DEFAULT_TARGET_USER_AGENT
-
 log = logging.getLogger("deadfall.agent.tools")
 
 
@@ -54,12 +52,16 @@ class ToolRegistry:
 async def _bash(params: dict[str, Any]) -> str:
     from deadfall.agent.run_context import current
     from deadfall.agent.egress import bash_proxy_env
+    from deadfall.guard.hardening import apply_child_hardening, check_shell_pipe_denylist, sealed_subprocess_env
     import os
 
-    ctx = current.get()
-    env = dict(os.environ)
-    env.update(await bash_proxy_env(ctx.task_id if ctx else None, ctx.work_dir if ctx else None))
     cmd = params["command"]
+    denied = check_shell_pipe_denylist(cmd)
+    if denied:
+        raise PermissionError(denied)
+    ctx = current.get()
+    env = sealed_subprocess_env(os.environ)
+    env.update(await bash_proxy_env(ctx.task_id if ctx else None, ctx.work_dir if ctx else None))
     timeout = params.get("timeout", 120)
     proc = await asyncio.create_subprocess_shell(
         cmd,
@@ -68,6 +70,7 @@ async def _bash(params: dict[str, Any]) -> str:
         limit=1024 * 1024,
         cwd=ctx.work_dir if ctx and ctx.work_dir else None,
         start_new_session=True,
+        preexec_fn=apply_child_hardening,
         env=env,
     )
     try:

@@ -64,8 +64,13 @@ ALWAYS_ALLOW_DENIED = frozenset((
 
 
 def always_allow_prefix(tool_name, tool_input):
+    from deadfall.guard.hardening import check_shell_pipe_denylist
+
     if tool_name not in ("bash", "Bash") or not isinstance(tool_input, dict):
         raise ValueError("always allow applies to Bash commands only")
+    denied = check_shell_pipe_denylist(tool_input.get("command", ""))
+    if denied:
+        raise ValueError(denied)
     tokens = prefix(tool_input.get("command", ""))
     program = posixpath.basename(tokens[0]).lower()
     if program.startswith("mkfs."):

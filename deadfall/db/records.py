@@ -72,6 +72,8 @@ TABLES = frozenset(
         "task_categories",
         "task_constraints",
         "task_credentials",
+        "task_egress_decisions",
+        "task_egress_grants",
         "task_hypotheses",
         "task_intercept_rules",
         "task_llm_profiles",

@@ -2,17 +2,14 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from deadfall.guard.hardening import safe_resolve_within
+
 
 def within(root: Path, relative: str, *, allow_root=True) -> Path:
-    root = root.resolve()
-    if "\x00" in relative or Path(relative).is_absolute():
-        raise HTTPException(400, "invalid path")
-    path = (root / relative).resolve()
-    if root not in path.parents and path != root:
-        raise HTTPException(400, "path escapes root")
-    if path == root and not allow_root:
-        raise HTTPException(400, "operation on root directory is not permitted")
-    return path
+    try:
+        return safe_resolve_within(root, relative, allow_root=allow_root)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def entries(root, target, recursive=False):

@@ -1186,6 +1186,86 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         finding,
         ("name", "evidence"),
     )
+    async def request_network_scope(params):
+        from deadfall.guard.egress_grants import classify_target_entry, is_target_granted
+
+        raw_targets = params.get("targets") or []
+        if not isinstance(raw_targets, list) or not 1 <= len(raw_targets) <= 10:
+            raise ValueError("targets must be a list of 1 to 10 hostnames, IPs, CIDRs, or URLs")
+        reason = str(params.get("reason") or "").strip()[:500]
+        if not reason:
+            raise ValueError("reason is required when requesting network scope")
+
+        tid, _eid, _ctx = await context()
+        requester = getattr(_ctx, "worker_name", "") or "agent"
+        existing_rows = await pool().fetch(
+            "SELECT * FROM task_egress_grants WHERE task_id = $1 AND status = 'approved'",
+            tid,
+        )
+        approved = [decoded(r) for r in existing_rows]
+
+        already_granted: list[dict[str, str]] = []
+        pending_created: list[dict] = []
+        for raw in raw_targets:
+            kind, value = classify_target_entry(str(raw))
+            hit = is_target_granted(
+                approved,
+                host=value if kind in ("domain", "domain_suffix") else "",
+                ip=value if kind == "ip" else "",
+            )
+            if hit:
+                already_granted.append({"kind": kind, "value": value, "grant_id": str(hit["id"])})
+                continue
+            existing_pending = await pool().fetchrow(
+                "SELECT id FROM task_egress_grants WHERE task_id=$1 AND kind=$2 AND value=$3 AND status='pending'",
+                tid,
+                kind,
+                value,
+            )
+            if existing_pending:
+                pending_created.append({"id": existing_pending["id"], "kind": kind, "value": value, "status": "pending"})
+                continue
+            row = await pool().fetchrow(
+                "INSERT INTO task_egress_grants(task_id, kind, value, status, note, requested_by) "
+                "VALUES($1, $2, $3, 'pending', $4, $5) RETURNING id, kind, value, status",
+                tid,
+                kind,
+                value,
+                reason,
+                requester,
+            )
+            pending_created.append(dict(row))
+
+        return {
+            "task_id": tid,
+            "already_granted": already_granted,
+            "pending_approval": pending_created,
+            "message": (
+                "All requested targets are already granted."
+                if not pending_created
+                else f"Submitted {len(pending_created)} network scope request(s) for operator approval without touching the network."
+            ),
+        }
+
+    add(
+        "request_network_scope",
+        "Proactively request operator approval for additional network scope (domains, IPs, CIDRs, or URLs) before making outbound connections.",
+        {
+            "targets": {
+                "type": "array",
+                "items": STR,
+                "minItems": 1,
+                "maxItems": 10,
+                "description": "Hostnames, wildcard domains (*.example.com), IPs, CIDRs, or URLs to request.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Concise security rationale explaining why this network scope is needed.",
+            },
+        },
+        request_network_scope,
+        ("targets", "reason"),
+    )
     add(
         "expand_digest",
         "Read a cold graph digest and restore its original member nodes.",

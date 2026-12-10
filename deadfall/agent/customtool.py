@@ -13,7 +13,6 @@ from pathlib import Path
 
 import httpx
 
-from deadfall.agent.egress import DEFAULT_TARGET_USER_AGENT
 from deadfall.db.settings import get_setting
 
 
@@ -73,7 +72,9 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
         return {"output": f"{kind} is not an executable tool kind", "is_error": True}
     temp = None
     try:
-        env = dict(os.environ)
+        from deadfall.guard.hardening import apply_child_hardening, harden_python_argv, sealed_subprocess_env
+
+        env = sealed_subprocess_env(os.environ)
         from deadfall.agent.egress import bash_proxy_env
 
         env.update(await bash_proxy_env(work_dir=work_dir))
@@ -94,7 +95,7 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
             with tempfile.NamedTemporaryFile(mode="w", suffix=".py", prefix="tool-", dir=tool_dir, delete=False) as f:
                 f.write(code)
                 temp = Path(f.name)
-            argv = [await get_setting("python_interpreter") or sys.executable, str(temp)]
+            argv = harden_python_argv([await get_setting("python_interpreter") or sys.executable, str(temp)])
             env.update(
                 {
                     "TOOL_" + k.upper(): scalar(v)
@@ -115,6 +116,7 @@ async def execute(kind: str, spec: dict, params: dict, *, work_dir: str = "", re
             cwd=directory,
             env=env,
             start_new_session=True,
+            preexec_fn=apply_child_hardening,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
