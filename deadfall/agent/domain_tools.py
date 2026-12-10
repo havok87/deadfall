@@ -1196,8 +1196,9 @@ def register(reg: ToolRegistry, exploration_id: int, task_id: int, company_id: i
         if not reason:
             raise ValueError("reason is required when requesting network scope")
 
-        tid, _eid, _ctx = await context()
-        requester = getattr(_ctx, "worker_name", "") or "agent"
+        tid, _eid = await context()
+        _ctx = current.get()
+        requester = getattr(_ctx, "agent_key", "") or "agent"
         existing_rows = await pool().fetch(
             "SELECT * FROM task_egress_grants WHERE task_id = $1 AND status = 'approved'",
             tid,

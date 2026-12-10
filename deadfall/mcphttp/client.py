@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
@@ -8,6 +9,8 @@ from datetime import timedelta
 from typing import Any
 
 import httpx
+
+log = logging.getLogger("deadfall.mcphttp")
 
 
 @dataclass
@@ -106,9 +109,30 @@ class MCPServer:
                     if self.transport == "stdio":
                         if not self.command:
                             raise ValueError("stdio transport requires a command")
+                        cmd = self.command
+                        cmd_args = list(self.args)
+                        cmd_env = {**os.environ, **self.env}
+                        try:
+                            from deadfall.agent.run_context import current as current_run_ctx
+                            from deadfall.sandbox.runner import get_sandbox_runner
+
+                            sandbox = get_sandbox_runner()
+                            if sandbox.config.enabled:
+                                ctx = current_run_ctx.get()
+                                tid = int(ctx.task_id) if ctx and getattr(ctx, "task_id", None) else 0
+                                work_dir = getattr(ctx, "work_dir", "") if ctx else ""
+                                wrapped = sandbox.build_stdio_mcp_argv(
+                                    tid,
+                                    [cmd, *cmd_args],
+                                    work_dir=work_dir or os.getcwd(),
+                                    extra_env=self.env,
+                                )
+                                cmd, cmd_args = wrapped[0], wrapped[1:]
+                        except Exception:
+                            log.debug("sandbox stdio MCP wrap skipped", exc_info=True)
                         streams = await stack.enter_async_context(
                             stdio_client(
-                                StdioServerParameters(command=self.command, args=self.args, env={**os.environ, **self.env})
+                                StdioServerParameters(command=cmd, args=cmd_args, env=cmd_env)
                             )
                         )
                     elif self.transport in ("http", "sse"):

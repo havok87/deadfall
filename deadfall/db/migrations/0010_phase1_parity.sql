@@ -98,6 +98,9 @@ ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS cache_ttl TEXT NOT NULL DEFAUL
 -- PARITY-012: Bearer-authenticated Bedrock gateway profiles
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS auth_mode TEXT NOT NULL DEFAULT '';
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS aws_region TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_format_check;
+ALTER TABLE llm_profiles ADD CONSTRAINT llm_profiles_format_check
+    CHECK (format IN ('openai','anthropic','openai-responses','ollama','bedrock','bedrock-openai'));
 
 -- PARITY-016: Per-task scanner User-Agent for approved sites
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS scanner_user_agent TEXT NOT NULL DEFAULT '';

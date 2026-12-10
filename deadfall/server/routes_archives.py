@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 from deadfall.db.connection import pool
 from deadfall.db.records import decoded, get, delete, insert, update
-from deadfall.server.auth import require_auth
+from deadfall.server.auth import require_auth, require_permission
 from deadfall.server.task_archive_package import create_archive, restore_archive
 
 router = APIRouter(prefix="/api", tags=["archives"], dependencies=[Depends(require_auth)])
@@ -130,7 +130,7 @@ async def get_archive_storage():
     return (await load_s3_config()).public_dict()
 
 
-@router.put("/task-archives/storage")
+@router.put("/task-archives/storage", dependencies=[Depends(require_permission("archives:manage"))])
 async def save_archive_storage(body: dict):
     from deadfall.server.archive_s3 import save_s3_config
 

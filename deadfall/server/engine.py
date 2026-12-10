@@ -77,6 +77,7 @@ class TaskEngine:
         self.interceptor = interceptor or Interceptor()
         self._worker_runs: dict[int, tuple[int, asyncio.Task]] = {}
         self._budgets = {}
+        self._shutting_down = False
         self.data_dir = "data"
         self.proxy_addr = ""
 
@@ -138,6 +139,14 @@ class TaskEngine:
                 )
             except Exception:
                 log.debug("shutdown intent reset skipped", exc_info=True)
+        from deadfall.sandbox.runner import get_sandbox_runner
+
+        sandbox = get_sandbox_runner()
+        for tid in list(sandbox._proxies.keys()):
+            try:
+                await sandbox.cleanup_task(tid)
+            except Exception:
+                log.warning("sandbox cleanup failed on shutdown for task %s", tid, exc_info=True)
         self._dispatcher_handle = None
         self._tasks.clear()
         self._worker_runs.clear()
@@ -505,52 +514,11 @@ class TaskEngine:
 
         rt.duration_before_run = task_row["duration_seconds"] or 0.0
         rt.started_monotonic = time.monotonic()
-        bundle = await assemble_agent(
-            task_id=rt.task_id,
-            exploration_id=exploration_id,
-            agent_key="planner",
-            pool=self._pool,
-            skill_dir=self._skill_dir,
-            data_dir=self.data_dir,
-            proxy_addr=self.proxy_addr,
-        )
-        try:
-            worker_bundle = await assemble_agent(
-                task_id=rt.task_id,
-                exploration_id=exploration_id,
-                agent_key="worker",
-                pool=self._pool,
-                skill_dir=self._skill_dir,
-                data_dir=self.data_dir,
-                proxy_addr=self.proxy_addr,
-            )
-        except BaseException:
-            await bundle.catalog.disconnect_mcp()
-            raise
-
-        await self.interceptor.load_rules_from_db()
-        from deadfall.agent.goal_decomposition import initialize as initialize_goals
-
-        budget = self.budget_for(rt.task_id)
-        try:
-            # Goal extraction shares the task ledger. Preserve the existing
-            # reserved wrap-up path when there is already no work budget.
-            if budget is None or budget.can_dispatch():
-                await initialize_goals(rt.task_id, bundle, self._pool, data_dir=self.data_dir,
-                                       skill_dir=self._skill_dir, proxy_addr=self.proxy_addr)
-        except BaseException:
-            await bundle.catalog.disconnect_mcp()
-            await worker_bundle.catalog.disconnect_mcp()
-            raise
-        guard = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="worker")
-        worker_bundle.hooks = guard.hooks()
-        bundle.hooks = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="planner", target_only=True).hooks()
-
+        bundle = None
+        worker_bundle = None
         clock = TaskClock(
             timeout_seconds=task_row.get("timeout_seconds", 0),
             max_turns=0,
-            wrapup_prompt=bundle.task_timeout_wrapup_prompt or bundle.wrapup_prompt,
-            wrapup_max_turns=bundle.task_timeout_wrapup_max_turns,
             deadline_unix=task_row["deadline_at"].timestamp() if task_row["deadline_at"] else 0,
         )
         clock.start()
@@ -560,6 +528,41 @@ class TaskEngine:
         goals_met = False
         budget_ended = False
         try:
+            bundle = await assemble_agent(
+                task_id=rt.task_id,
+                exploration_id=exploration_id,
+                agent_key="planner",
+                pool=self._pool,
+                skill_dir=self._skill_dir,
+                data_dir=self.data_dir,
+                proxy_addr=self.proxy_addr,
+            )
+            worker_bundle = await assemble_agent(
+                task_id=rt.task_id,
+                exploration_id=exploration_id,
+                agent_key="worker",
+                pool=self._pool,
+                skill_dir=self._skill_dir,
+                data_dir=self.data_dir,
+                proxy_addr=self.proxy_addr,
+            )
+
+            await self.interceptor.load_rules_from_db()
+            from deadfall.agent.goal_decomposition import initialize as initialize_goals
+
+            budget = self.budget_for(rt.task_id)
+            # Goal extraction shares the task ledger. Preserve the existing
+            # reserved wrap-up path when there is already no work budget.
+            if budget is None or budget.can_dispatch():
+                await initialize_goals(rt.task_id, bundle, self._pool, data_dir=self.data_dir,
+                                       skill_dir=self._skill_dir, proxy_addr=self.proxy_addr)
+            guard = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="worker")
+            worker_bundle.hooks = guard.hooks()
+            bundle.hooks = Guard(interceptor=self.interceptor, task_id=rt.task_id, agent_name="planner", target_only=True).hooks()
+
+            clock.wrapup_prompt = bundle.task_timeout_wrapup_prompt or bundle.wrapup_prompt
+            clock.wrapup_max_turns = bundle.task_timeout_wrapup_max_turns
+
             while not rt.cancel_event.is_set():
                 await rt.pause_event.wait()
 
@@ -669,8 +672,10 @@ class TaskEngine:
         finally:
             if getattr(self, "_shutting_down", False) and cancelled:
                 # Server shutdown drain: do not record a fake failure outcome or close the exploration.
-                await bundle.catalog.disconnect_mcp()
-                await worker_bundle.catalog.disconnect_mcp()
+                if bundle is not None:
+                    await bundle.catalog.disconnect_mcp()
+                if worker_bundle is not None:
+                    await worker_bundle.catalog.disconnect_mcp()
             else:
                 duration = rt.elapsed_duration()
                 goals_met = goals_met or await check_all_goals_met(exploration_id)
@@ -709,8 +714,18 @@ class TaskEngine:
                     "achieved" if goals_met else "failed",
                     exploration_id, rt.run_token,
                 )
-                await bundle.catalog.disconnect_mcp()
-                await worker_bundle.catalog.disconnect_mcp()
+                if bundle is not None:
+                    await bundle.catalog.disconnect_mcp()
+                if worker_bundle is not None:
+                    await worker_bundle.catalog.disconnect_mcp()
+            from deadfall.sandbox.runner import get_sandbox_runner
+
+            sandbox = get_sandbox_runner()
+            if sandbox.config.enabled or rt.task_id in sandbox._proxies:
+                try:
+                    await sandbox.cleanup_task(rt.task_id)
+                except Exception:
+                    log.warning("sandbox cleanup failed for task %s", rt.task_id, exc_info=True)
 
 
 _engine: Optional[TaskEngine] = None

@@ -212,14 +212,13 @@ async def create_egress_grant(task_id: int, body: dict, actor: dict = Depends(re
             note,
             approver,
         )
-        # Mark any matching pending request as approved.
+        # Remove any matching pending request now superseded by the approved grant.
         await conn.execute(
-            "UPDATE task_egress_grants SET status='approved', approved_by=$4, approved_at=now(), updated_at=now() "
-            "WHERE task_id=$1 AND kind=$2 AND value=$3 AND status='pending' AND id<>$5",
+            "DELETE FROM task_egress_grants "
+            "WHERE task_id=$1 AND kind=$2 AND value=$3 AND status='pending' AND id<>$4",
             task_id,
             kind,
             value,
-            approver,
             row["id"],
         )
     return decoded(row)

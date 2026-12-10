@@ -26,6 +26,16 @@ def _clean_text(value: Any, *, limit: int = 0) -> str:
     return text[:limit] if limit > 0 else text
 
 
+def _strip_nuls(value: Any) -> Any:
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, dict):
+        return {_strip_nuls(k): _strip_nuls(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_strip_nuls(v) for v in value]
+    return value
+
+
 def _receiver_dto(row: Any) -> dict[str, Any]:
     return {
         "id": row["id"],
@@ -239,13 +249,13 @@ async def ingest_logs(task_id: int, body: dict) -> dict[str, Any]:
         else:
             raise HTTPException(400, "log headers must be an object")
 
-        headers_json = json.dumps(headers_obj, default=str).replace("\x00", "")
+        headers_json = json.dumps(_strip_nuls(headers_obj), default=lambda v: str(v).replace("\x00", ""))
         body_preview = _clean_text(
             entry.get("body_preview") if "body_preview" in entry else entry.get("body", ""),
             limit=4096,
         )
         marker = _clean_text(entry.get("marker") or "", limit=512).strip()
-        raw_json = json.dumps(entry, default=str).replace("\x00", "")
+        raw_json = json.dumps(_strip_nuls(entry), default=lambda v: str(v).replace("\x00", ""))
 
         rows_to_insert.append(
             (

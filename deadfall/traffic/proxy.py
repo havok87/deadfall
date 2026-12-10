@@ -177,6 +177,42 @@ class TrafficRecorder:
                 except (TypeError, ValueError):
                     pass
 
+            task_id = flow.metadata.get("deadfall_task")
+            if task_id:
+                try:
+                    from deadfall.db.connection import pool as db_pool
+                    from deadfall.db.records import decoded
+                    from deadfall.guard.egress_grants import is_target_granted, record_egress_decision
+
+                    grants = [
+                        decoded(r)
+                        for r in await db_pool().fetch(
+                            "SELECT * FROM task_egress_grants WHERE task_id = $1 AND status = 'approved'",
+                            task_id,
+                        )
+                    ]
+                    if grants:
+                        host = (flow.request.host or "").lower()
+                        port = int(flow.request.port or 0)
+                        hit = is_target_granted(grants, host=host)
+                        if hit is None:
+                            reason = f"host {host} is not in operator-approved egress allowlist"
+                            await record_egress_decision(
+                                task_id, host=host, port=port, decision="deny", reason=reason, source="capture_proxy"
+                            )
+                            flow.response = Response.make(403, f"Egress blocked: {reason}".encode("utf-8"))
+                            return
+                        await record_egress_decision(
+                            task_id,
+                            host=host,
+                            port=port,
+                            decision="allow",
+                            reason=f"matched grant #{hit['id']}",
+                            source="capture_proxy",
+                        )
+                except Exception:
+                    log.debug("egress grant check skipped in capture proxy", exc_info=True)
+
             await self._apply_request_transforms(flow)
 
             policy = parse_policy({
@@ -464,9 +500,10 @@ class TrafficRecorder:
                 capture.finish()
                 self._recorder._streams.discard(capture)
                 return
+            if flow.response.status_code != 101:
+                self._apply_response_transforms(flow)
             if not self._recorder.capture_enabled or flow.metadata.get("deadfall_stream") or flow.response.status_code == 101:
                 return
-            self._apply_response_transforms(flow)
             entry = self._entry(flow)
             if self._recorder._store is not None:
                 from deadfall.traffic.lifecycle import record

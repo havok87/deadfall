@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import Response
 
 from deadfall.browser.manager import get_browser_manager
-from deadfall.server.auth import require_auth
+from deadfall.server.auth import require_auth, require_permission
 
 router = APIRouter(prefix="/api/browser", tags=["browser"], dependencies=[Depends(require_auth)])
 
@@ -27,8 +27,8 @@ async def browser_config(body: dict[str, Any]) -> dict[str, Any]:
     return await get_browser_manager().status()
 
 
-@router.post("/start")
-@router.post("/session/start")
+@router.post("/start", dependencies=[Depends(require_permission("browser:use"))])
+@router.post("/session/start", dependencies=[Depends(require_permission("browser:use"))])
 async def browser_start(body: dict[str, Any] | None = None) -> dict[str, Any]:
     payload = body or {}
     try:

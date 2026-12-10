@@ -1919,7 +1919,7 @@ export interface ChatBridgeConfig {
   kind: string;
   enabled: boolean;
   bot_token?: string;
-  bot_token_set?: boolean;
+  token_set?: boolean;
   base_url: string;
   poll_interval_seconds: number;
   default_agent_key: string;

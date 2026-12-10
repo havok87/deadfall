@@ -107,27 +107,32 @@ class SharedBrowserManager:
             await self._close_locked()
             from playwright.async_api import async_playwright
 
-            self._pw = await async_playwright().start()
-            launch_kwargs: dict[str, Any] = {"headless": True}
             try:
-                from deadfall.agent.egress import execution_proxy
+                self._pw = await async_playwright().start()
+                launch_kwargs: dict[str, Any] = {"headless": True}
+                try:
+                    from deadfall.agent.egress import execution_proxy
 
-                proxy = await execution_proxy()
-                if proxy:
-                    launch_kwargs["proxy"] = {"server": proxy}
-            except Exception:
-                pass
-            self._browser = await self._pw.chromium.launch(**launch_kwargs)
-            self._context = await self._browser.new_context(
-                viewport={"width": w, "height": h}, ignore_https_errors=True
-            )
-            self._page = await self._context.new_page()
-            self._viewport = {"width": w, "height": h}
-            self._last_error = ""
-            if target:
-                await self._page.goto(target, wait_until="domcontentloaded", timeout=30000)
-                self._current_url = self._page.url
-                self._title = await self._page.title()
+                    proxy = await execution_proxy()
+                    if proxy:
+                        launch_kwargs["proxy"] = {"server": proxy}
+                except Exception:
+                    pass
+                self._browser = await self._pw.chromium.launch(**launch_kwargs)
+                self._context = await self._browser.new_context(
+                    viewport={"width": w, "height": h}, ignore_https_errors=True
+                )
+                self._page = await self._context.new_page()
+                self._viewport = {"width": w, "height": h}
+                self._last_error = ""
+                if target:
+                    await self._page.goto(target, wait_until="domcontentloaded", timeout=30000)
+                    self._current_url = self._page.url
+                    self._title = await self._page.title()
+            except Exception as exc:
+                self._last_error = str(exc)
+                await self._close_locked()
+                raise
         return await self.status()
 
     async def stop_session(self) -> dict[str, Any]:

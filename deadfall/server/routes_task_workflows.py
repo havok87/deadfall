@@ -484,6 +484,33 @@ async def worker_message(task_id: int, iid: int, body: dict):
                 }
         if task["paused"] or task["queued"] or task["status"] not in ("running", "created"):
             raise HTTPException(409, "resume the task before continuing a worker")
+        if node["state"] == "running":
+            from deadfall.agent import worker_control
+
+            if worker_control.send(iid, expanded_message):
+                activity = await insert(
+                    "activity",
+                    {
+                        "exploration_id": task["exploration_id"],
+                        "node_id": iid,
+                        "worker": "worker",
+                        "kind": "user",
+                        "summary": message,
+                        "detail": message,
+                        "metadata": {"request_id": request_id, "live_injected": True},
+                    },
+                    connection=conn,
+                )
+                return {
+                    "id": iid,
+                    "state": "running",
+                    "accepted": True,
+                    "ok": True,
+                    "seq": activity["id"],
+                    "request_id": request_id,
+                    "queued": True,
+                    "live_injected": True,
+                }
         if node["state"] != "paused":
             raise HTTPException(409, "pause the worker before sending a message")
         activity = await insert(

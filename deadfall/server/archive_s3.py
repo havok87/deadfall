@@ -182,7 +182,9 @@ def _from_dict(raw: dict[str, Any]) -> S3ArchiveConfig:
         endpoint_url=str(raw.get("endpoint_url") or os.getenv("DEADFALL_ARCHIVE_S3_ENDPOINT", "")).strip(),
         access_key_id=str(raw.get("access_key_id") or os.getenv("DEADFALL_ARCHIVE_S3_ACCESS_KEY", "")).strip(),
         secret_access_key=str(raw.get("secret_access_key") or os.getenv("DEADFALL_ARCHIVE_S3_SECRET_KEY", "")).strip(),
-        encryption_mode=str(raw.get("encryption_mode") or "aes256-gcm").strip(),
+        encryption_mode=str(
+            raw["encryption_mode"] if "encryption_mode" in raw and raw["encryption_mode"] is not None else "aes256-gcm"
+        ).strip(),
         encryption_key_b64=str(raw.get("encryption_key_b64") or os.getenv("DEADFALL_ARCHIVE_ENC_KEY", "")).strip(),
         kms_key_id=str(raw.get("kms_key_id") or "").strip(),
     )

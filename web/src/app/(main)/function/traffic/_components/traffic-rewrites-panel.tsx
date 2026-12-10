@@ -36,8 +36,8 @@ const ACTIONS: { value: string; label: string; hint: string }[] = [
   { value: "replace_header", label: "Replace in header", hint: "Replaces `value` with `replace_with` inside header `target`" },
   { value: "replace_body", label: "Replace in body", hint: "Replaces `value` with `replace_with` in body" },
   { value: "replace_url", label: "Replace in URL", hint: "Replaces `value` with `replace_with` in URL" },
-  { value: "set_query", label: "Set query param", hint: "Sets query parameter `target` to `value`" },
-  { value: "remove_query", label: "Remove query param", hint: "Removes query parameter `target`" },
+  { value: "set_query_param", label: "Set query param", hint: "Sets query parameter `target` to `value`" },
+  { value: "remove_query_param", label: "Remove query param", hint: "Removes query parameter `target`" },
 ];
 
 type RuleForm = {

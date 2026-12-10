@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ from typing import Any
 log = logging.getLogger("deadfall.db.activity_outbox")
 
 _spool_lock = threading.Lock()
+_replay_lock = asyncio.Lock()
 _spool_path: Path | None = None
 
 
@@ -108,6 +110,11 @@ async def enqueue_db_outbox(payload: dict[str, Any], error: str = "") -> bool:
 
 async def replay_outbox(limit: int = 500) -> dict[str, int]:
     """Replay spooled disk records and pending PostgreSQL activity_outbox rows."""
+    async with _replay_lock:
+        return await _replay_outbox_locked(limit=limit)
+
+
+async def _replay_outbox_locked(limit: int = 500) -> dict[str, int]:
     from deadfall.db.connection import pool
     from deadfall.db.records import insert
 
@@ -116,7 +123,25 @@ async def replay_outbox(limit: int = 500) -> dict[str, int]:
     spool_drained = 0
 
     # 1. Drain local disk spool first
-    spooled = read_spool()
+    spooled: list[dict[str, Any]] = []
+    path = _spool_path
+    drain_path: Path | None = None
+    if path is not None:
+        drain_path = path.with_suffix(".jsonl.draining")
+        with _spool_lock:
+            if not drain_path.is_file() and path.is_file():
+                path.replace(drain_path)
+        if drain_path.is_file():
+            for raw in drain_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and isinstance(parsed.get("payload"), dict):
+                        spooled.append(parsed)
+                except json.JSONDecodeError:
+                    continue
     remaining_spool: list[dict[str, Any]] = []
     for item in spooled:
         payload = item.get("payload") or {}
@@ -136,8 +161,16 @@ async def replay_outbox(limit: int = 500) -> dict[str, int]:
             except Exception:
                 remaining_spool.append(item)
                 failed += 1
-    if spooled:
-        _write_spool_entries(remaining_spool)
+    if remaining_spool and path is not None:
+        with _spool_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                for item in remaining_spool:
+                    fh.write(json.dumps(item, default=str, ensure_ascii=False) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+    if drain_path is not None:
+        drain_path.unlink(missing_ok=True)
 
     # 2. Replay pending PostgreSQL activity_outbox rows
     rows = await pool().fetch(

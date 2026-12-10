@@ -137,7 +137,7 @@ export default function ChatBridgePage() {
 
   const applyConfig = React.useCallback((cfg: ChatBridgeConfig, forceFields = false) => {
     setConfig(cfg);
-    const hasToken = Boolean(cfg.bot_token_set) || (typeof cfg.bot_token === "string" && cfg.bot_token.length > 0);
+    const hasToken = Boolean(cfg.token_set) || (typeof cfg.bot_token === "string" && cfg.bot_token.length > 0);
     setBotTokenSet(hasToken);
     if (forceFields || !formDirtyRef.current) {
       setEnabled(Boolean(cfg.enabled));

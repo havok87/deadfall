@@ -82,14 +82,23 @@ async def on_planner_round(eid, provider, *, round_no=None, minor_threshold=20, 
     )
     nodes, edges = await _graph(eid)
     cold, _, _ = classify(nodes, edges)
+    to_mark: list[int] = []
+    to_clear: list[int] = []
     for row in nodes:
         if row["kind"] not in ("intent", "fact"):
             continue
         stamp = row["cold_since_round"]
         desired = (stamp if stamp is not None else round_no) if row["id"] in cold else None
         if stamp != desired:
-            await db.execute("UPDATE exploration_nodes SET cold_since_round=$2 WHERE id=$1", row["id"], desired)
+            if desired is not None:
+                to_mark.append(row["id"])
+            else:
+                to_clear.append(row["id"])
             row["cold_since_round"] = desired
+    if to_mark:
+        await db.execute("UPDATE exploration_nodes SET cold_since_round=$2 WHERE id=ANY($1::bigint[])", to_mark, round_no)
+    if to_clear:
+        await db.execute("UPDATE exploration_nodes SET cold_since_round=NULL WHERE id=ANY($1::bigint[])", to_clear)
     eligible = {
         n["id"]
         for n in nodes
@@ -136,7 +145,23 @@ async def fold(eid, provider, *, major=False):
         from deadfall.agent.run_context import scope
         from deadfall.agent.untrusted import Envelope, system_tail
 
-        with scope(agent_key="compactor", session_id=f"exp{eid}-compactor"):
+        task_id = await pool().fetchval("SELECT id FROM tasks WHERE exploration_id=$1 LIMIT 1", eid)
+        budget_ledger = None
+        if task_id:
+            try:
+                from deadfall.server.engine import get_engine
+
+                budget_ledger = get_engine().budget_for(task_id)
+            except Exception:
+                budget_ledger = None
+
+        with scope(
+            agent_key="compactor",
+            session_id=f"exp{eid}-compactor",
+            task_id=task_id,
+            exploration_id=eid,
+            budget_ledger=budget_ledger,
+        ):
             env = Envelope()
             content = json.dumps(
                 {"members": [hydrate(by_id[i]) for i in members], "anchors": [hydrate(by_id[i]) for i in anchors]},

@@ -61,6 +61,22 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await replay_outbox()
         except Exception:
             log.warning("activity_outbox startup replay skipped", exc_info=True)
+
+        async def _outbox_replayer():
+            while True:
+                await asyncio.sleep(15)
+                try:
+                    await replay_outbox()
+                except Exception:
+                    log.debug("activity_outbox periodic replay failed", exc_info=True)
+
+        outbox_task = asyncio.create_task(_outbox_replayer(), name="activity-outbox-replay")
+
+        async def stop_outbox_replayer():
+            outbox_task.cancel()
+            await asyncio.gather(outbox_task, return_exceptions=True)
+
+        stack.push_async_callback(stop_outbox_replayer)
         from deadfall.server.task_file_operations import recover as recover_task_files
 
         await recover_task_files(app.state.data_dir)
@@ -158,6 +174,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         stack.callback(set_bridge, None)
         await chat_bridge.start()
         stack.push_async_callback(chat_bridge.stop)
+
+        from deadfall.browser.manager import get_browser_manager
+
+        stack.push_async_callback(get_browser_manager().stop_session)
 
         engine = TaskEngine(pool=llm_pool, skill_dir=app.state.skill_dir, interceptor=interceptor)
         engine.data_dir = app.state.data_dir

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import Any
@@ -59,6 +60,8 @@ def build_run_args(
         "--label",
         f"deadfall.kind={kind}",
     ]
+    if runtime == "docker":
+        args.extend(["--add-host", "host.docker.internal:host-gateway"])
     if interactive:
         args.append("-i")
     if config.readonly_rootfs:
@@ -85,7 +88,8 @@ class ContainerSandboxRunner:
             existing = self._proxies.get(task_id)
             if existing is not None:
                 return existing
-            proxy = TaskEgressProxy(task_id, listen_host="127.0.0.1", listen_port=0)
+            bind_host = (os.getenv("DEADFALL_SANDBOX_PROXY_BIND", "0.0.0.0") or "0.0.0.0").strip()
+            proxy = TaskEgressProxy(task_id, listen_host=bind_host, listen_port=0)
             await proxy.start()
             self._proxies[task_id] = proxy
             return proxy
@@ -136,7 +140,7 @@ class ContainerSandboxRunner:
         runtime = self._runtime_bin()
         proxy = await self.ensure_task_proxy(task_id)
         env = dict(extra_env or {})
-        proxy_url = f"http://host.docker.internal:{proxy.bound_port}"
+        proxy_url = f"http://deadfall:{proxy.auth_token}@host.docker.internal:{proxy.bound_port}"
         env.update(
             {
                 "HTTP_PROXY": proxy_url,
@@ -195,7 +199,10 @@ class ContainerSandboxRunner:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        out, _ = await proc.communicate()
+        out, err = await proc.communicate()
+        if proc.returncode != 0:
+            detail = err.decode("utf-8", errors="replace").strip()
+            raise SandboxCleanupError(f"{runtime} ps failed (rc={proc.returncode}): {detail}")
         return [line.strip() for line in out.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
     async def cleanup_task(self, task_id: int) -> dict[str, Any]:

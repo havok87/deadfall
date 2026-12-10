@@ -283,7 +283,7 @@ export const api = {
       python_version?: string;
     }>("/health"),
   ready: () =>
-    get<{ ok: boolean; status?: string; db?: boolean; checks?: Record<string, unknown>; error?: string }>("/ready"),
+    get<{ ready: boolean; db: "ok" | "error"; error?: string }>("/ready"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
@@ -294,7 +294,7 @@ export const api = {
       Array.isArray(r) ? r : arr(r?.sessions ?? r?.items),
     ),
   revokeAuthSession: (id: string) =>
-    del<{ ok?: boolean; revoked?: boolean; id?: string }>(`/auth/sessions/${encodeURIComponent(id)}`),
+    del<{ ok?: boolean; revoked?: string; id?: string }>(`/auth/sessions/${encodeURIComponent(id)}`),
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>

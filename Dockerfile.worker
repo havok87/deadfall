@@ -25,4 +25,4 @@ RUN adduser --disabled-password --gecos "" --uid 10001 worker \
 
 USER worker
 WORKDIR /workspace
-ENTRYPOINT ["/bin/sh", "-c"]
+CMD ["/bin/sh"]

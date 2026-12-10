@@ -42,14 +42,16 @@ class ExplorationGraph:
         from datetime import datetime, timezone
 
         now = datetime.now(timezone.utc)
-        return [
-            i for i in self.intents if not i.get("inherited") and (
+        eligible = [
+            (idx, i) for idx, i in enumerate(self.intents) if not i.get("inherited") and (
                 i.get("state", "open") in ("open", "pending")
                 or i.get("state") == "running" and (
                     i.get("lease_expires_at") is None or i["lease_expires_at"] <= now
                 )
             )
         ]
+        eligible.sort(key=lambda pair: (-int(pair[1].get("priority") or 0), pair[0]))
+        return [item for _, item in eligible]
 
     def add_fact(self, fact: dict[str, Any]) -> None:
         self.facts.append(fact)
@@ -295,26 +297,29 @@ class PlannerAgent:
                 log.info("replanned: added %d new intents", len(new_intents))
                 if persistent:
                     await save_graph(self.graph)
-
-        await self._set_planner_state("idle", self.max_rounds, empty_rounds)
+        else:
+            await self._set_planner_state("idle", self.max_rounds, empty_rounds)
         return all_results
 
     async def _build_worker_prompt(self) -> str:
         from deadfall.agent.untrusted import Envelope, system_tail
 
         env = Envelope()
+        recent_facts = self.graph.facts[:20] if self.graph.exploration_id.isdigit() else self.graph.facts[-20:]
         variables = {
             "exploration_summary": self.graph.summary(),
             "goals": "\n".join(node_text(g) for g in self.graph.goals),
-            "known_facts": env.wrap("facts", self.graph.facts[-20:]),
+            "known_facts": env.wrap("facts", recent_facts),
             "known_assets": env.wrap("assets", self.graph.assets[-20:]),
         }
         if self.worker_bundle:
             prompt = await self.worker_bundle.prompt_for_run()
             if self.worker_bundle.prompt_loader:
-                # The refreshed bundle already supplies current goals. Appending the
-                # planner's earlier graph snapshot would reintroduce stale instructions.
-                variables.pop("goals")
+                # The refreshed bundle already supplies current goals, facts, and assets.
+                # Appending the planner's earlier graph snapshot would duplicate/stale them.
+                variables.pop("goals", None)
+                variables.pop("known_facts", None)
+                variables.pop("known_assets", None)
         else:
             prompt = self.system_prompt
         if prompt:
@@ -351,9 +356,14 @@ class PlannerAgent:
         try:
             start = response.index("[")
             end = response.rindex("]") + 1
-            return _parse_intents(json.loads(response[start:end]))
+            parsed = _parse_intents(json.loads(response[start:end]))
         except (ValueError, json.JSONDecodeError):
             return []
+
+        if not self.graph.exploration_id.isdigit() or not parsed:
+            return parsed
+
+        return await self._admit_parsed_intents(parsed)
 
     async def _replan(self, *, recovery_attempt: int = 0) -> list[dict[str, Any]]:
         if self.graph.exploration_id.isdigit():
@@ -368,16 +378,27 @@ class PlannerAgent:
         from deadfall.agent.skill_instructions import planner_catalog
 
         skill_prompt = planner_catalog(getattr(self.worker_bundle.catalog, "skills", {})) if self.worker_bundle else ""
+        has_add_intent = bool(self.graph.exploration_id.isdigit() and self.registry.get("add_intent"))
+        replan_instruction = (
+            "You are a planner. Given the exploration state, create concrete new intents using the "
+            "`add_intent` tool (with priority, goal, scope, and required_skills/no_skill_reason). "
+            "Do not duplicate intents in plain-text JSON if you already created them via `add_intent`. "
+            "If no new intents are needed, return an empty array []."
+            if has_add_intent
+            else (
+                "You are a planner. Given the exploration state, suggest new intents "
+                "as a JSON array of objects with 'description', 'goal', 'scope', 'state':'open'. "
+                "Return an empty array if no new intents are needed."
+            )
+        )
         session = AgentSession(
             pool=self.pool,
             registry=self.registry,
             system_prompt=(await self.prompt_loader() if self.prompt_loader else self.system_prompt)
             + "\n\n"
-            + (
-                "You are a planner. Given the exploration state, suggest new intents "
-                "as a JSON array of objects with 'description', 'goal', 'scope', 'state':'open'. "
-                "Return an empty array if no new intents are needed."
-            ) + "\n\n" + skill_prompt,
+            + replan_instruction
+            + "\n\n"
+            + skill_prompt,
             max_turns=self.max_turns,
             run_timeout_seconds=self.timeout_seconds,
             wrapup_prompt=self.wrapup_prompt,
@@ -414,9 +435,48 @@ class PlannerAgent:
         try:
             start = response.index("[")
             end = response.rindex("]") + 1
-            return _parse_intents(json.loads(response[start:end]))
+            parsed = _parse_intents(json.loads(response[start:end]))
         except (ValueError, json.JSONDecodeError):
             return []
+
+        if not self.graph.exploration_id.isdigit() or not parsed:
+            return parsed
+
+        return await self._admit_parsed_intents(parsed)
+
+
+    async def _admit_parsed_intents(self, parsed: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Enforce admission, scope, intercept, and skill policy on fallback JSON intents."""
+        from deadfall.agent.graph_nodes import persisted_payload
+        from deadfall.agent.run_context import current as current_run_ctx
+        from deadfall.agent.skill_policy import selection as skill_selection, validate_selection
+        from deadfall.db.asset_intercept_match import gate_inputs
+        from deadfall.db.intent_admission import admit_intent
+
+        eid = int(self.graph.exploration_id)
+        ctx = current_run_ctx.get()
+        tid = ctx.task_id if ctx else None
+        admitted: list[dict[str, Any]] = []
+        available_skills = getattr(self.worker_bundle.catalog, "skills", {}) if self.worker_bundle else {}
+        for item in parsed:
+            payload = persisted_payload(item)
+            payload = {**skill_selection(payload), **payload}
+            ok, reason = await admit_intent(eid, "intent", payload)
+            if not ok:
+                log.info("replan JSON intent rejected by admission (%s): %s", reason, node_text(item)[:120])
+                continue
+            blocked = await gate_inputs(payload, tid)
+            if blocked:
+                log.info("replan JSON intent blocked by intercept (%s): %s", blocked, node_text(item)[:120])
+                continue
+            if available_skills:
+                try:
+                    validate_selection(payload, available_skills)
+                except ValueError as exc:
+                    log.info("replan JSON intent rejected by skill policy (%s): %s", exc, node_text(item)[:120])
+                    continue
+            admitted.append({**item, **payload})
+        return admitted
 
 
 def _parse_intents(value: Any) -> list[dict[str, Any]]:

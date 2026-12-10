@@ -107,6 +107,12 @@ class Guard:
 
     async def _pre_tool_use(self, event: HookEvent) -> HookResult:
         command = self._extract_command(event)
+        if command:
+            from deadfall.guard.stateful import classify_http_shell_command
+
+            http_cls = classify_http_shell_command(command)
+            if http_cls.get("is_http") and isinstance(event.input, dict):
+                event.input.setdefault("_http_classification", http_cls)
         if command or event.tool_name in ("http_request", "WebFetch"):
             poll_key = command or str((event.input or {}).get("url") or "")
             poll_action, poll_msg = self._anti_poll.check_command(event.tool_name, poll_key)

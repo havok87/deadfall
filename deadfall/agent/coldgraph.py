@@ -24,7 +24,7 @@ async def load_graph(exploration_id: int) -> ExplorationGraph:
     graph.goals = [hydrate(dict(r)) for r in goals]
 
     intents = await p.fetch(
-        "SELECT * FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'intent' ORDER BY id",
+        "SELECT * FROM exploration_nodes WHERE exploration_id = $1 AND kind = 'intent' ORDER BY priority DESC, id ASC",
         exploration_id,
     )
     graph.intents = [hydrate(dict(r)) for r in intents]
@@ -148,6 +148,12 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         "UPDATE exploration_nodes SET state=CASE WHEN state IN ('paused','deleted','stopped') "
                         "OR (state='running' AND $1='open') "
                         "OR coalesce((payload->>'skill_revision')::bigint,0)<>$7 THEN state ELSE $1 END, "
+                        "lease_token=CASE WHEN $1<>'running' AND NOT (state IN ('paused','deleted','stopped') "
+                        "OR (state='running' AND $1='open') "
+                        "OR coalesce((payload->>'skill_revision')::bigint,0)<>$7) THEN '' ELSE lease_token END, "
+                        "lease_expires_at=CASE WHEN $1<>'running' AND NOT (state IN ('paused','deleted','stopped') "
+                        "OR (state='running' AND $1='open') "
+                        "OR coalesce((payload->>'skill_revision')::bigint,0)<>$7) THEN NULL ELSE lease_expires_at END, "
                         "payload=$2::jsonb || (payload - ARRAY(SELECT jsonb_object_keys(payload) "
                         "EXCEPT SELECT unnest(ARRAY['messages','required_skills','skill_rationale',"
                         "'no_skill_reason','skill_revision']::text[]))), "
@@ -165,9 +171,15 @@ async def save_graph(graph: ExplorationGraph) -> None:
                         node.get("lease_token", ""),
                     )
                     if saved_id is None:
-                        # A concurrent hard deletion is authoritative. Numeric
-                        # IDs identify persisted nodes, never new planner work.
-                        updates.append((node, node_id, "deleted"))
+                        still_exists = await conn.fetchval(
+                            "SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind=$3)",
+                            int(node_id),
+                            eid,
+                            kind,
+                        )
+                        if not still_exists:
+                            # A concurrent hard deletion is authoritative.
+                            updates.append((node, node_id, "deleted"))
                         continue
                 if saved_id is None:
                     saved_id = await conn.fetchval(

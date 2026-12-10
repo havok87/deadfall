@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-import time
 import asyncio
+import math
+import time
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -157,7 +158,7 @@ async def save(body, request):
                     raise ValueError(f"{price_key} must be a non-negative number or null")
                 else:
                     parsed = float(raw_price)
-                    if not (parsed >= 0):
+                    if not (math.isfinite(parsed) and parsed >= 0):
                         raise ValueError(f"{price_key} must be a non-negative number")
                     data[price_key] = parsed
     except (ValueError, TypeError, AttributeError) as exc:

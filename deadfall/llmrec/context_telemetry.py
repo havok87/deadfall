@@ -49,7 +49,6 @@ def measure_context(system: str, tools: list[dict[str, Any]] | None, messages: l
             assistant_bytes += msg_size
         elif role == "tool":
             tool_result_bytes += msg_size
-            user_bytes += msg_size
         elif role == "user":
             if isinstance(content, list):
                 tr_size = sum(

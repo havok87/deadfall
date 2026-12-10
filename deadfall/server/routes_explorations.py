@@ -603,7 +603,7 @@ async def bulk_findings(body: dict):
                 if old_status != new_status:
                     if new_status in DISMISSED_FINDING_STATUSES and r["node_id"]:
                         await _reopen_goals_for_invalidated_finding(conn, r["node_id"])
-                    if r["task_id"] and (new_status in DISMISSED_FINDING_STATUSES or old_status in DISMISSED_FINDING_STATUSES):
+                    if r["task_id"]:
                         affected_tasks.add(r["task_id"])
             for tid in sorted(affected_tasks):
                 await extract_lessons(tid, connection=conn)

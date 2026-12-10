@@ -161,7 +161,7 @@ class ChatBridgeService:
             "INSERT INTO chat_bridge_users(kind, external_user_id, external_chat_id, username, display_name, last_seen_at) "
             "VALUES('telegram', $1, $2, $3, $4, now()) "
             "ON CONFLICT(kind, external_user_id) DO UPDATE SET "
-            "external_chat_id = EXCLUDED.external_chat_id, "
+            "external_chat_id = CASE WHEN EXCLUDED.external_chat_id <> '' THEN EXCLUDED.external_chat_id ELSE chat_bridge_users.external_chat_id END, "
             "username = CASE WHEN EXCLUDED.username <> '' THEN EXCLUDED.username ELSE chat_bridge_users.username END, "
             "display_name = CASE WHEN EXCLUDED.display_name <> '' THEN EXCLUDED.display_name ELSE chat_bridge_users.display_name END, "
             "last_seen_at = now(), updated_at = now() "

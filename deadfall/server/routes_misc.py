@@ -648,10 +648,14 @@ async def test_proxy(body: dict):
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from exc
     else:
-        if not raw_url or masked(raw_url) or MASK in raw_url:
+        if not raw_url:
             raise HTTPException(400, "proxy url or id is required")
+        candidate = raw_url
+        if masked(raw_url) or MASK in raw_url:
+            saved_global = await get_setting("global_proxy", "")
+            candidate = restore_proxy(raw_url, saved_global)
         try:
-            proxy_url = _validate_proxy_url(raw_url)
+            proxy_url = _validate_proxy_url(candidate)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

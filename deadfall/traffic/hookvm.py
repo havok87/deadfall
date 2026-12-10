@@ -379,8 +379,24 @@ def _apply_binop(op: ast.operator, left: Any, right: Any) -> Any:
     if isinstance(op, ast.FloorDiv):
         return left // right
     if isinstance(op, ast.Mod):
-        if isinstance(left, str) and len(left) > MAX_HOOK_BODY:
-            raise HookError("format string exceeds maximum size")
+        if isinstance(left, (str, bytes)):
+            if len(left) > MAX_HOOK_BODY:
+                raise HookError("format string exceeds maximum size")
+            text = left if isinstance(left, str) else left.decode("latin1")
+            for match in re.finditer(r"%%|%(?:\([^)]*\))?[#0\- +]*(\d+|\*)?(?:\.(\d+|\*))?", text):
+                if match.group(0) == "%%":
+                    continue
+                for field in (match.group(1), match.group(2)):
+                    if not field:
+                        continue
+                    if field == "*":
+                        raise HookError("dynamic format width is not supported")
+                    if int(field) > MAX_HOOK_BODY:
+                        raise HookError("format width exceeds maximum size")
+            result = left % right
+            if len(result) > MAX_HOOK_BODY:
+                raise HookError("formatted value exceeds maximum size")
+            return result
         return left % right
     if isinstance(op, ast.Pow):
         if isinstance(right, (int, float)) and abs(right) > 64:
@@ -691,7 +707,13 @@ def run_hook(
             val = eval_expr(node.value)
             if node.format_spec is not None:
                 spec = str(eval_expr(node.format_spec))
-                return format(val, spec)
+                for num in re.findall(r"\d+", spec):
+                    if int(num) > MAX_HOOK_BODY:
+                        raise HookError("format width exceeds maximum size")
+                formatted = format(val, spec)
+                if len(formatted) > MAX_HOOK_BODY:
+                    raise HookError("formatted value exceeds maximum size")
+                return formatted
             return str(val)
         if isinstance(node, ast.UnaryOp):
             operand = eval_expr(node.operand)

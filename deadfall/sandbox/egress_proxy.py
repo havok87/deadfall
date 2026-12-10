@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import logging
+import secrets
 import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -57,12 +59,14 @@ class TaskEgressProxy:
         listen_port: int = 0,
         grant_loader: Callable[[int], Awaitable[list[dict[str, Any]]]] | None = None,
         decision_recorder: Callable[..., Awaitable[None]] | None = None,
+        auth_token: str | None = None,
     ) -> None:
         self.task_id = int(task_id)
         self.listen_host = listen_host
         self.listen_port = int(listen_port)
         self._grant_loader = grant_loader or self._default_grant_loader
         self._decision_recorder = decision_recorder or record_egress_decision
+        self.auth_token = auth_token if auth_token is not None else secrets.token_hex(16)
         self._server: asyncio.AbstractServer | None = None
         self.bound_port: int = 0
 
@@ -147,6 +151,24 @@ class TaskEgressProxy:
                 if not hline or hline in (b"\r\n", b"\n"):
                     break
                 raw_headers.append(hline)
+
+            if self.auth_token:
+                expected = "Basic " + base64.b64encode(f"deadfall:{self.auth_token}".encode("ascii")).decode("ascii")
+                provided = ""
+                for h in raw_headers:
+                    text = h.decode("latin-1", errors="replace")
+                    name, sep, val = text.partition(":")
+                    if sep and name.strip().lower() == "proxy-authorization":
+                        provided = val.strip()
+                        break
+                if not secrets.compare_digest(provided, expected):
+                    writer.write(
+                        b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                        b'Proxy-Authenticate: Basic realm="deadfall-sandbox"\r\n'
+                        b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    await writer.drain()
+                    return
 
             if method == "CONNECT":
                 host, _, port_str = target.rpartition(":")

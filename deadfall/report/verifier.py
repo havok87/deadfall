@@ -323,12 +323,12 @@ def verify_evidence_archive(archive_path: str | Path) -> dict[str, Any]:
                 return _result()
 
             try:
-                bad_member = zf.testzip()
-            except (zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
+                crc_state = {"total_read": 0}
+                for info in infos:
+                    if not info.is_dir():
+                        _measure_member_bounded(zf, info, state=crc_state)
+            except (ValueError, zipfile.BadZipFile, RuntimeError, zlib.error, EOFError) as exc:
                 errors.append(f"archive integrity check failed: {exc}")
-                return _result()
-            if bad_member is not None:
-                errors.append(f"corrupt zip member (CRC failure): {bad_member}")
                 return _result()
 
             state = {"total_read": 0}

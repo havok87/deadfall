@@ -11,7 +11,7 @@ from deadfall.chatbridge.service import get_bridge
 from deadfall.chatbridge.telegram import TelegramBotClient, safe_telegram_error
 from deadfall.db.connection import pool
 from deadfall.db.records import decoded, delete, get, insert, update
-from deadfall.server.auth import require_auth
+from deadfall.server.auth import require_auth, require_permission
 
 router = APIRouter(prefix="/api/chat-bridge", tags=["chat-bridge"], dependencies=[Depends(require_auth)])
 _MASK = "__masked__"
@@ -58,7 +58,7 @@ async def get_config() -> dict[str, Any]:
     return _config_dto(decoded(row) if row else None)
 
 
-@router.put("/config")
+@router.put("/config", dependencies=[Depends(require_permission("system:admin"))])
 async def save_config(body: dict[str, Any]) -> dict[str, Any]:
     existing_raw = await pool().fetchrow("SELECT * FROM chat_bridge_configs WHERE kind = 'telegram'")
     existing = decoded(existing_raw) if existing_raw else None
