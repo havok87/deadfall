@@ -1,4 +1,13 @@
-import type { NoiseStatus, TargetPin, TargetExemption, TrafficStreamPage } from "@/lib/types";
+import type {
+  EgressGrant,
+  EgressGrantKind,
+  NoiseStatus,
+  TargetExemption,
+  TargetGatePosture,
+  TargetPin,
+  TaskEgressGrantsResp,
+  TrafficStreamPage,
+} from "@/lib/types";
 // Real backend client. /api/* is served by the Python backend.
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
@@ -1029,7 +1038,19 @@ export const api = {
   targetExemptions: () => get<{exemptions: TargetExemption[]; derived: TargetExemption[]; digest: string}>("/target-gate/exemptions"),
   setTargetExemptions: (exemptions: TargetExemption[]) => put("/target-gate/exemptions", {exemptions}),
   targetExemptionHistory: () => get<{changes: {id: number; exemptions: TargetExemption[]; changed_by: string; changed_at: string}[]}>("/target-gate/exemptions/history"),
-  setTargetGate: (kind: "tasks" | "conversations", id: string, target_gate: boolean) => patch(`/${kind}/${id}/target-gate`, {target_gate}),
+  setTargetGate: (kind: "tasks" | "conversations", id: string, target_gate: boolean) =>
+    patch(`/${kind}/${id}/target-gate`, { target_gate }),
+  targetGatePosture: () => get<TargetGatePosture>("/target-gate/posture"),
+  taskEgressGrants: (taskId: string) =>
+    get<TaskEgressGrantsResp>(`/tasks/${encodeURIComponent(taskId)}/egress-grants`),
+  createEgressGrant: (taskId: string, input: { kind: EgressGrantKind; value: string; note?: string }) =>
+    post<EgressGrant>(`/tasks/${encodeURIComponent(taskId)}/egress-grants`, input),
+  approveEgressGrant: (taskId: string, grantId: number) =>
+    post<EgressGrant>(`/tasks/${encodeURIComponent(taskId)}/egress-grants/${grantId}/approve`, {}),
+  revokeEgressGrant: (taskId: string, grantId: number) =>
+    post<EgressGrant>(`/tasks/${encodeURIComponent(taskId)}/egress-grants/${grantId}/revoke`, {}),
+  deleteEgressGrant: (taskId: string, grantId: number) =>
+    del<{ ok: boolean; deleted: number }>(`/tasks/${encodeURIComponent(taskId)}/egress-grants/${grantId}`),
   trafficExchange: (id: string) => get<TrafficDetail>(`/traffic/exchange?id=${encodeURIComponent(id)}`),
   replayRequest: (req: ReplayRequest) => post<ReplayResponse>(`/traffic/replay`, req),
   trafficHosts: () => get<{ hosts: TrafficHost[] }>(`/traffic/hosts`),

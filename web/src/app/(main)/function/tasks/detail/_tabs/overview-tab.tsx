@@ -22,6 +22,7 @@ import {
   XIcon,
 } from "lucide-react";
 
+import { EgressAllowlistCard } from "@/components/egress-allowlist-card";
 import { StatusBadge } from "@/components/status-badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -1035,6 +1036,9 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           </CardContent>
         </Card>
       )}
+
+      {/* Operator-owned Egress Allowlist & Target Gate (PARITY-038 / PARITY-039) */}
+      <EgressAllowlistCard taskId={taskId} />
 
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-3">

@@ -1990,3 +1990,55 @@ export interface BrowserActionInput {
   delta_x?: number;
   delta_y?: number;
 }
+
+// ---- Phase 4A: Operator-owned Egress Allowlist & Target-Gate Posture (PARITY-038/039) ----
+export interface TargetGatePosture {
+  tasks_running: number;
+  tasks_gated_running: number;
+  tasks_ungated_running: number;
+  ungated_tasks: Array<{ id: string; name: string }>;
+  exemptions_count: number;
+}
+
+export type EgressGrantKind = "domain" | "domain_suffix" | "ip" | "cidr" | "company";
+export type EgressGrantStatus = "pending" | "approved" | "denied" | "revoked";
+
+export interface EgressGrant {
+  id: number;
+  task_id: number;
+  kind: EgressGrantKind;
+  value: string;
+  status: EgressGrantStatus;
+  frozen_entries: Array<{ kind: string; value: string }>;
+  note: string;
+  requested_by: string;
+  approved_by: string;
+  approved_at?: string | null;
+  revoked_at?: string | null;
+  created_at: string;
+}
+
+export interface UnapprovedScopeItem {
+  kind: string;
+  value: string;
+  source?: string;
+}
+
+export interface EgressDecision {
+  id: number;
+  task_id: number;
+  host: string;
+  port: number;
+  ip: string;
+  decision: "allow" | "deny" | "pending";
+  reason: string;
+  source: string;
+  created_at: string;
+}
+
+export interface TaskEgressGrantsResp {
+  grants: EgressGrant[];
+  pending_requests: EgressGrant[];
+  unapproved_scope: UnapprovedScopeItem[];
+  decisions: EgressDecision[];
+}

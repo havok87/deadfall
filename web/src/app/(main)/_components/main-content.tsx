@@ -2,9 +2,10 @@
 
 import { type ReactNode, useEffect, useState } from "react";
 
+import Link from "next/link";
 import { usePathname } from "next/navigation";
 
-import { X } from "lucide-react";
+import { ShieldAlert, X } from "lucide-react";
 
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -12,6 +13,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { setVisibleInterval } from "@/lib/polling";
+import type { TargetGatePosture } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 import { AccountSwitcher } from "./sidebar/account-switcher";
@@ -46,6 +49,21 @@ export function MainContent({ children }: { children: ReactNode }) {
   // Only set when the backend has the opt-in update check on (DEADFALL_UPDATE_CHECK) and found a newer release.
   const [latest, setLatest] = useState("");
   const [releaseURL, setReleaseURL] = useState("");
+  const [posture, setPosture] = useState<TargetGatePosture | null>(null);
+  const [postureDismissed, setPostureDismissed] = useState(false);
+
+  useEffect(() => {
+    const loadPosture = () => {
+      api
+        .targetGatePosture()
+        .then(setPosture)
+        .catch(() => {
+          /* Ignore transient posture fetch errors. */
+        });
+    };
+    const stop = setVisibleInterval(loadPosture, 30_000, true);
+    return () => stop?.();
+  }, []);
 
   useEffect(() => {
     api
@@ -91,10 +109,38 @@ export function MainContent({ children }: { children: ReactNode }) {
     </div>
   ) : null;
 
+  const postureBanner =
+    posture && posture.tasks_ungated_running > 0 && !postureDismissed ? (
+      <div className="flex shrink-0 flex-wrap items-center justify-center gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-1 text-xs text-amber-800 dark:text-amber-300">
+        <ShieldAlert className="size-3.5 shrink-0" />
+        <span>
+          Target Gate is disabled on {posture.tasks_ungated_running} running task
+          {posture.tasks_ungated_running > 1 ? "s" : ""}:{" "}
+          {posture.ungated_tasks.slice(0, 3).map((t, idx) => (
+            <span key={t.id}>
+              {idx > 0 ? ", " : ""}
+              <Link href={`/function/tasks/detail?id=${encodeURIComponent(t.id)}`} className="font-medium underline">
+                #{t.id} {t.name}
+              </Link>
+            </span>
+          ))}
+        </span>
+        <button
+          type="button"
+          aria-label="Dismiss target gate warning"
+          className="opacity-70 hover:opacity-100"
+          onClick={() => setPostureDismissed(true)}
+        >
+          <X className="size-3.5" />
+        </button>
+      </div>
+    ) : null;
+
   if (isFullBleed(pathname)) {
     return (
       <>
         {updateBanner}
+        {postureBanner}
         {children}
       </>
     );
@@ -103,6 +149,7 @@ export function MainContent({ children }: { children: ReactNode }) {
   return (
     <>
       {updateBanner}
+      {postureBanner}
       <header
         className={cn(
           "flex h-12 shrink-0 items-center gap-2 border-b transition-[width,height] ease-linear group-has-data-[collapsible=icon]/sidebar-wrapper:h-12",
