@@ -60,9 +60,24 @@ async def _bash(params: dict[str, Any]) -> str:
     if denied:
         raise PermissionError(denied)
     ctx = current.get()
+    timeout = params.get("timeout", 120)
+    from deadfall.sandbox.runner import get_sandbox_runner
+
+    sandbox = get_sandbox_runner()
+    if sandbox.config.enabled and ctx and ctx.task_id:
+        rc, output = await sandbox.exec_command(
+            ctx.task_id,
+            cmd,
+            work_dir=ctx.work_dir or "",
+            timeout=timeout,
+            kind="worker",
+        )
+        if rc:
+            raise RuntimeError(f"command exited with status {rc}\n{output}")
+        return output
+
     env = sealed_subprocess_env(os.environ)
     env.update(await bash_proxy_env(ctx.task_id if ctx else None, ctx.work_dir if ctx else None))
-    timeout = params.get("timeout", 120)
     proc = await asyncio.create_subprocess_shell(
         cmd,
         stdout=asyncio.subprocess.PIPE,

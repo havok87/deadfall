@@ -1,0 +1,23 @@
+# Optional per-task container sandbox overlay (PARITY-041).
+# Usage: docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+services:
+  worker-image:
+    image: ${DEADFALL_SANDBOX_IMAGE:-deadfall-worker:local}
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    command: ["true"]
+    restart: "no"
+
+  deadfall:
+    environment:
+      DEADFALL_SANDBOX_ENABLED: "true"
+      DEADFALL_SANDBOX_RUNTIME: "${DEADFALL_SANDBOX_RUNTIME:-docker}"
+      DEADFALL_SANDBOX_IMAGE: "${DEADFALL_SANDBOX_IMAGE:-deadfall-worker:local}"
+      DEADFALL_SANDBOX_NETWORK: "${DEADFALL_SANDBOX_NETWORK:-bridge}"
+      DEADFALL_SANDBOX_READONLY_ROOTFS: "true"
+      DEADFALL_SANDBOX_MEMORY_MB: "${DEADFALL_SANDBOX_MEMORY_MB:-1024}"
+      DEADFALL_SANDBOX_CPUS: "${DEADFALL_SANDBOX_CPUS:-1.0}"
+      DEADFALL_SANDBOX_PIDS_LIMIT: "${DEADFALL_SANDBOX_PIDS_LIMIT:-256}"
+    volumes:
+      - "${DEADFALL_DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock"

@@ -239,6 +239,7 @@ def create_app(
     from deadfall.server.routes_intercept import router as intercept_router
     from deadfall.server.routes_llm import router as llm_router
     from deadfall.server.routes_misc import router as misc_router, public_router
+    from deadfall.server.routes_sandbox import router as sandbox_router
     from deadfall.server.routes_side_questions import router as side_questions_router
     from deadfall.server.routes_notifications import router as notifications_router
     from deadfall.server.routes_skills import router as skills_router
@@ -270,6 +271,7 @@ def create_app(
     app.include_router(intercept_router)
     app.include_router(traffic_router)
     app.include_router(notifications_router)
+    app.include_router(sandbox_router)
     app.include_router(conversations_router)
     app.include_router(side_questions_router)
     app.include_router(skills_router)

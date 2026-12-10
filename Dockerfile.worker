@@ -1,0 +1,28 @@
+# Disposable read-only worker container image for per-task sandboxing (PARITY-041).
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        dnsutils \
+        git \
+        jq \
+        netcat-openbsd \
+        nmap \
+        openssl \
+        procps \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY wordlists/ /opt/deadfall/wordlists/
+ENV DEADFALL_WORDLISTS_DIR=/opt/deadfall/wordlists \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONSAFEPATH=1
+
+RUN adduser --disabled-password --gecos "" --uid 10001 worker \
+    && mkdir -p /workspace \
+    && chown -R worker:worker /workspace
+
+USER worker
+WORKDIR /workspace
+ENTRYPOINT ["/bin/sh", "-c"]
