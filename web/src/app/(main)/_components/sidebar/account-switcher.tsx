@@ -14,6 +14,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { cn, getInitials } from "@/lib/utils";
 
@@ -33,7 +34,10 @@ export function AccountSwitcher({
   const [activeUser, setActiveUser] = useState(users[0]);
   const [pwOpen, setPwOpen] = useState(false);
 
-  function handleLogout() {
+  async function handleLogout() {
+    await api.logout().catch(() => {
+      // Clear local session state even if backend revocation fails or session already expired.
+    });
     auth.clearToken();
     window.location.href = "/login";
   }
@@ -90,7 +94,7 @@ export function AccountSwitcher({
             <KeyRound />
             Change password
           </DropdownMenuItem>
-          <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
+          <DropdownMenuItem onClick={() => void handleLogout()} className="text-destructive focus:text-destructive">
             <LogOut />
             Sign out
           </DropdownMenuItem>

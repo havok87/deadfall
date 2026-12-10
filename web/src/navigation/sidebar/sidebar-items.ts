@@ -8,9 +8,11 @@ import {
   ClipboardList,
   FolderOpen,
   FolderSync,
+  Globe,
   LayoutDashboard,
   type LucideIcon,
   MessageSquare,
+  MessagesSquare,
   Network,
   Plug,
   Radio,
@@ -78,6 +80,7 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "traffic", title: "Traffic", url: "/function/traffic", icon: Activity },
       { id: "repeater", title: "Repeater", url: "/function/repeater", icon: Repeat2 },
+      { id: "browser", title: "Browser", url: "/function/browser", icon: Globe },
       { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
       { id: "sync", title: "Asset Sync", url: "/function/sync", icon: FolderSync },
       { id: "commands", title: "Commands", url: "/function/commands", icon: Terminal },
@@ -95,6 +98,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "skills", title: "Skills", url: "/system/skills", icon: Sparkles },
       { id: "tools", title: "Tools", url: "/system/tools", icon: Wrench },
       { id: "notify", title: "Notifications", url: "/system/notify", icon: BellRing },
+      { id: "chat-bridge", title: "Chat Bridge", url: "/system/chat-bridge", icon: MessagesSquare },
     ],
   },
   {

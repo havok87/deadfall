@@ -8,6 +8,7 @@ import * as React from "react";
 import {
   CheckCircle2Icon,
   CpuIcon,
+  DatabaseIcon,
   FlaskConicalIcon,
   GaugeIcon,
   KeyboardIcon,
@@ -40,7 +41,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { PacingMode, ProxyPoolEntry, Settings } from "@/lib/types";
+import type { ArchiveStorageConfig, PacingMode, ProxyPoolEntry, Settings } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 export default function SystemSettingsPage() {
@@ -1253,7 +1254,188 @@ export default function SystemSettingsPage() {
             </Select>
           </CardContent>
         </Card>
+        <ArchiveStorageCard />
       </div>
     </div>
+  );
+}
+
+function ArchiveStorageCard() {
+  const [cfg, setCfg] = React.useState<ArchiveStorageConfig>({
+    backend: "local",
+    bucket: "",
+    prefix: "deadfall/archives/",
+    region: "us-east-1",
+    endpoint_url: "",
+    encryption_mode: "aes256-gcm",
+    access_key_id: "",
+    secret_access_key: "",
+    encryption_key_b64: "",
+    configured: false,
+  });
+  const [loaded, setLoaded] = React.useState(false);
+  const [saving, setSaving] = React.useState(false);
+
+  React.useEffect(() => {
+    api
+      .archiveStorage()
+      .then((res) => {
+        setCfg(res);
+        setLoaded(true);
+      })
+      .catch(() => setLoaded(true));
+  }, []);
+
+  async function save() {
+    setSaving(true);
+    try {
+      const updated = await api.saveArchiveStorage(cfg);
+      setCfg(updated);
+      toast.success("Archive storage settings saved");
+    } catch (e) {
+      toast.error("Save failed: " + (e as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Card className="mb-4 break-inside-avoid md:mb-6">
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2 text-base">
+          <DatabaseIcon className="size-4" />
+          Task archive storage
+          <Badge variant={cfg.backend === "s3" ? "default" : "secondary"} className="ml-auto text-xs">
+            {cfg.backend === "s3" ? `S3 (${cfg.encryption_mode || "plain"})` : "Local"}
+          </Badge>
+        </CardTitle>
+        <CardDescription>
+          Store cold task archives on local disk or in an encrypted S3-compatible bucket (AES-256-GCM, SSE-S3, or
+          SSE-KMS).
+        </CardDescription>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        <div className="flex items-center justify-between gap-4">
+          <Label htmlFor="archive-backend" className="text-sm font-normal text-muted-foreground">
+            Storage backend
+          </Label>
+          <Select
+            value={cfg.backend}
+            onValueChange={(v) => setCfg((c) => ({ ...c, backend: v as "local" | "s3" }))}
+            disabled={!loaded || saving}
+          >
+            <SelectTrigger id="archive-backend" className="w-52">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="local">Local filesystem</SelectItem>
+              <SelectItem value="s3">Encrypted S3</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+        {cfg.backend === "s3" && (
+          <div className="grid gap-2.5 pt-1">
+            <div className="grid grid-cols-2 gap-2">
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Bucket</Label>
+                <Input
+                  value={cfg.bucket}
+                  placeholder="my-deadfall-archives"
+                  onChange={(e) => setCfg((c) => ({ ...c, bucket: e.target.value }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Region</Label>
+                <Input
+                  value={cfg.region}
+                  placeholder="us-east-1"
+                  onChange={(e) => setCfg((c) => ({ ...c, region: e.target.value }))}
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Key prefix</Label>
+                <Input
+                  value={cfg.prefix}
+                  placeholder="deadfall/archives/"
+                  onChange={(e) => setCfg((c) => ({ ...c, prefix: e.target.value }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Encryption</Label>
+                <Select
+                  value={cfg.encryption_mode || "aes256-gcm"}
+                  onValueChange={(v) => setCfg((c) => ({ ...c, encryption_mode: v }))}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="aes256-gcm">Client-side AES-256-GCM</SelectItem>
+                    <SelectItem value="SSE-S3">SSE-S3 (AES256)</SelectItem>
+                    <SelectItem value="SSE-KMS">SSE-KMS</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+            <div className="grid gap-1">
+              <Label className="text-xs text-muted-foreground">Custom Endpoint URL (optional, for MinIO/R2)</Label>
+              <Input
+                value={cfg.endpoint_url}
+                placeholder="https://s3.internal.example:9000"
+                onChange={(e) => setCfg((c) => ({ ...c, endpoint_url: e.target.value }))}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Access Key ID</Label>
+                <Input
+                  value={cfg.access_key_id}
+                  onChange={(e) => setCfg((c) => ({ ...c, access_key_id: e.target.value }))}
+                />
+              </div>
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">Secret Access Key</Label>
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  spellCheck={false}
+                  value={cfg.secret_access_key ?? ""}
+                  placeholder={cfg.secret_key_set ? "Configured (leave masked to keep)" : "Enter secret key"}
+                  onChange={(e) => setCfg((c) => ({ ...c, secret_access_key: e.target.value }))}
+                />
+              </div>
+            </div>
+            {cfg.encryption_mode === "aes256-gcm" && (
+              <div className="grid gap-1">
+                <Label className="text-xs text-muted-foreground">
+                  AES-256-GCM Key (base64, leave blank to auto-generate)
+                </Label>
+                <Input
+                  type="password"
+                  autoComplete="new-password"
+                  data-1p-ignore="true"
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  spellCheck={false}
+                  value={cfg.encryption_key_b64 ?? ""}
+                  placeholder={cfg.encryption_key_set ? "Configured (leave masked to keep)" : "Auto-generated if blank"}
+                  onChange={(e) => setCfg((c) => ({ ...c, encryption_key_b64: e.target.value }))}
+                />
+              </div>
+            )}
+          </div>
+        )}
+        <div className="flex justify-end pt-1">
+          <Button size="sm" onClick={save} disabled={!loaded || saving}>
+            {saving ? "Saving…" : "Save storage"}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
   );
 }

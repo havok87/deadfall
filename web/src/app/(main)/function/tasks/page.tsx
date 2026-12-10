@@ -1933,7 +1933,14 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
                       className="whitespace-nowrap text-xs"
                       title={`Before compression: ${formatArchiveBytes(archive.original_size)}`}
                     >
-                      {archiveCompressionLabel(archive)}
+                      <div className="flex flex-col gap-1">
+                        <span>{archiveCompressionLabel(archive)}</span>
+                        <Badge variant="outline" className="w-fit text-[10px] font-normal">
+                          {archive.storage_backend === "s3"
+                            ? `S3${archive.encryption_mode ? ` · ${archive.encryption_mode}` : ""}`
+                            : "Local"}
+                        </Badge>
+                      </div>
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">{archiveDataTotal(archive).toLocaleString()}</TableCell>
                     <TableCell>

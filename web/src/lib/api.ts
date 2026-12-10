@@ -14,15 +14,23 @@ import type {
   AgentDetail,
   AgentTrigger,
   ArchiveBatchItem,
+  ArchiveStorageConfig,
   Asset,
   AssetInterceptRule,
   AssetInterceptRuleInput,
   TaskCredential,
   TaskCredentialInput,
   Audit,
+  AuthSession,
   BatchCategoryItem,
   BatchControlItem,
+  BrowserActionInput,
   ChatAttachment,
+  ChatBridgeConfig,
+  ChatBridgeMessage,
+  ChatBridgeUser,
+  ChatBridgeUserRole,
+  ChatBridgeUserStatus,
   CommandRecord,
   Company,
   CompanyScopeMutation,
@@ -83,6 +91,7 @@ import type {
   SessionTokenUsage,
   Settings,
   Severity,
+  SharedBrowserStatus,
   SkillCall,
   SkillItem,
   SkillPolicyMode,
@@ -253,11 +262,30 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
 
 export const api = {
   // Backend application version (injected via ldflags at release, default "dev").
-  health: () => get<{ ok: boolean; service: string; version: string; latest_version?: string; release_url?: string }>("/health"),
+  health: () =>
+    get<{
+      ok: boolean;
+      service: string;
+      version: string;
+      latest_version?: string;
+      release_url?: string;
+      git_sha?: string;
+      build_time?: string;
+      python_version?: string;
+    }>("/health"),
+  ready: () =>
+    get<{ ok: boolean; status?: string; db?: boolean; checks?: Record<string, unknown>; error?: string }>("/ready"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
+  logout: () => post<{ ok?: boolean; status?: string }>("/auth/logout", {}),
+  authSessions: () =>
+    get<{ sessions?: AuthSession[]; items?: AuthSession[] } | AuthSession[]>("/auth/sessions").then((r) =>
+      Array.isArray(r) ? r : arr(r?.sessions ?? r?.items),
+    ),
+  revokeAuthSession: (id: string) =>
+    del<{ ok?: boolean; revoked?: boolean; id?: string }>(`/auth/sessions/${encodeURIComponent(id)}`),
   initPassword: (password: string, setupToken: string) =>
     post<{ token: string }>("/auth/init", { password, setup_token: setupToken }),
   changePassword: (oldPassword: string, newPassword: string) =>
@@ -377,6 +405,9 @@ export const api = {
   deleteTaskArchive: (id: number) => del<TaskArchive>(`/task-archives/${id}`),
   deleteTaskArchives: (archiveIds: number[]) =>
     post<{ items: ArchiveBatchItem[] }>("/task-archives/delete/batch", { archive_ids: archiveIds }),
+  archiveStorage: () => get<ArchiveStorageConfig>("/task-archives/storage"),
+  saveArchiveStorage: (cfg: Partial<ArchiveStorageConfig>) =>
+    put<ArchiveStorageConfig>("/task-archives/storage", cfg),
   controlIntent: (
     taskId: string,
     intentId: string,
@@ -1538,4 +1569,81 @@ export const api = {
   // ledger, exact per call, covering per-agent bindings / pooling / interrupted spend).
   tokensByModel: (task: string) =>
     get<{ models: ModelTokenStat[] }>(`/llm/records/by-model?task=${encodeURIComponent(task)}`),
+
+  // ---- Inbound Chat Bridge (PARITY-032) ----
+  chatBridgeConfig: () =>
+    get<ChatBridgeConfig | { config: ChatBridgeConfig }>("/chat-bridge/config").then((r) =>
+      "config" in r && r.config ? r.config : (r as ChatBridgeConfig),
+    ),
+  saveChatBridgeConfig: (cfg: Partial<ChatBridgeConfig>) =>
+    put<ChatBridgeConfig | { config: ChatBridgeConfig }>("/chat-bridge/config", cfg).then((r) =>
+      "config" in r && r.config ? r.config : (r as ChatBridgeConfig),
+    ),
+  testChatBridge: (input?: { bot_token?: string; base_url?: string }) =>
+    post<{ ok: boolean; username?: string; bot_name?: string; bot_id?: number; error?: string; latency_ms?: number }>(
+      "/chat-bridge/test",
+      input ?? {},
+    ),
+  chatBridgeUsers: () =>
+    get<{ users?: ChatBridgeUser[]; items?: ChatBridgeUser[] } | ChatBridgeUser[]>("/chat-bridge/users").then((r) =>
+      Array.isArray(r) ? r : arr(r?.users ?? r?.items),
+    ),
+  createChatBridgeUser: (input: {
+    kind?: string;
+    external_user_id: string;
+    external_chat_id?: string;
+    username?: string;
+    display_name?: string;
+    role?: ChatBridgeUserRole;
+    status?: ChatBridgeUserStatus;
+  }) => post<ChatBridgeUser>("/chat-bridge/users", input),
+  updateChatBridgeUser: (
+    id: number,
+    input: Partial<Pick<ChatBridgeUser, "role" | "status" | "display_name" | "username" | "external_chat_id">>,
+  ) => patch<ChatBridgeUser>(`/chat-bridge/users/${id}`, input),
+  deleteChatBridgeUser: (id: number) => del<{ ok?: boolean; deleted?: number }>(`/chat-bridge/users/${id}`),
+  chatBridgeMessages: (limit = 100) =>
+    get<{ messages?: ChatBridgeMessage[]; items?: ChatBridgeMessage[] } | ChatBridgeMessage[]>(
+      `/chat-bridge/messages?limit=${encodeURIComponent(String(limit))}`,
+    ).then((r) => (Array.isArray(r) ? r : arr(r?.messages ?? r?.items))),
+
+  // ---- Shared Browser Console (PARITY-033) ----
+  browserStatus: () => get<SharedBrowserStatus>("/browser/status"),
+  saveBrowserConfig: (cfg: { novnc_url: string }) => put<SharedBrowserStatus>("/browser/config", cfg),
+  startBrowserSession: (input?: { url?: string; width?: number; height?: number }) =>
+    post<SharedBrowserStatus>("/browser/start", input ?? {}),
+  stopBrowserSession: () => post<SharedBrowserStatus>("/browser/stop", {}),
+  browserNavigate: (url: string) => post<SharedBrowserStatus>("/browser/navigate", { url }),
+  browserAction: (action: BrowserActionInput) => post<SharedBrowserStatus>("/browser/action", action),
+  browserScreenshotBlob: async (): Promise<Blob> => {
+    if (MOCK) {
+      return new Blob([], { type: "image/png" });
+    }
+    const token = getToken();
+    const r = await fetch(`/api/browser/screenshot?t=${Date.now()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+      cache: "no-store",
+    });
+    if (r.status === 401) {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("deadfall_token");
+        document.cookie = "deadfall_token=; path=/; max-age=0";
+        window.location.href = "/login";
+      }
+      throw new Error("Unauthorized");
+    }
+    if (!r.ok) {
+      let message = `Screenshot failed: ${r.status}`;
+      try {
+        const payload = (await r.json()) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) {
+          message = payload.error.trim();
+        }
+      } catch {
+        // Keep status fallback when error body is not JSON.
+      }
+      throw new Error(message);
+    }
+    return r.blob();
+  },
 };

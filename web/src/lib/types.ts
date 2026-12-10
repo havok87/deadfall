@@ -117,6 +117,10 @@ export interface TaskArchive {
   sha256?: string;
   original_size: number;
   compressed_size: number;
+  storage_backend?: string;
+  s3_bucket?: string;
+  s3_key?: string;
+  encryption_mode?: string;
   task_name: string;
   task_description: string;
   task_goal: string;
@@ -136,6 +140,24 @@ export interface TaskArchive {
   requested_at: string;
   created_at: string;
   updated_at: string;
+}
+
+export type ArchiveStorageBackend = "local" | "s3";
+
+export interface ArchiveStorageConfig {
+  backend: ArchiveStorageBackend;
+  bucket: string;
+  prefix: string;
+  region: string;
+  endpoint_url: string;
+  encryption_mode: string;
+  kms_key_id?: string;
+  access_key_id: string;
+  secret_access_key?: string;
+  encryption_key_b64?: string;
+  configured: boolean;
+  secret_key_set?: boolean;
+  encryption_key_set?: boolean;
 }
 
 export interface TaskArchivePage {
@@ -1876,3 +1898,95 @@ export interface TargetPin {
   state: string; name_only: boolean; approved_by: string;
 }
 export interface TargetExemption { host: string; port: number; note?: string }
+
+// ---- Auth sessions (PARITY-034) ----
+export interface AuthSession {
+  id: string;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  last_seen_at: string;
+  expires_at: string;
+  current: boolean;
+}
+
+// ---- Inbound Chat Bridge (PARITY-032) ----
+export type ChatBridgeUserRole = "admin" | "operator" | "viewer";
+export type ChatBridgeUserStatus = "pending" | "approved" | "blocked";
+
+export interface ChatBridgeConfig {
+  id?: number;
+  kind: string;
+  enabled: boolean;
+  bot_token?: string;
+  bot_token_set?: boolean;
+  base_url: string;
+  poll_interval_seconds: number;
+  default_agent_key: string;
+  allow_approvals: boolean;
+  running?: boolean;
+  last_update_id?: number;
+  last_poll_at?: string | null;
+  last_error?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ChatBridgeUser {
+  id: number;
+  kind: string;
+  external_user_id: string;
+  external_chat_id: string;
+  username: string;
+  display_name: string;
+  role: ChatBridgeUserRole;
+  status: ChatBridgeUserStatus;
+  conversation_id?: number | null;
+  last_seen_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ChatBridgeMessage {
+  id: number;
+  kind: string;
+  external_user_id: string;
+  external_chat_id: string;
+  direction: "inbound" | "outbound";
+  command: string;
+  body: string;
+  meta?: Record<string, unknown>;
+  created_at: string;
+}
+
+// ---- Shared Browser Console (PARITY-033) ----
+export interface SharedBrowserStatus {
+  mode: "playwright" | "novnc" | "unconfigured" | string;
+  active: boolean;
+  playwright_available?: boolean;
+  novnc_url?: string;
+  current_url?: string;
+  url?: string;
+  title?: string;
+  viewport?: { width: number; height: number };
+  viewport_width?: number;
+  viewport_height?: number;
+  can_go_back?: boolean;
+  can_go_forward?: boolean;
+  started_at?: string | null;
+  error?: string;
+  last_error?: string;
+}
+
+export type BrowserActionKind = "click" | "type" | "press" | "scroll" | "back" | "forward" | "reload";
+
+export interface BrowserActionInput {
+  kind: BrowserActionKind;
+  x?: number;
+  y?: number;
+  button?: "left" | "right" | "middle";
+  text?: string;
+  key?: string;
+  delta_x?: number;
+  delta_y?: number;
+}

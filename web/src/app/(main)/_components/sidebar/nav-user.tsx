@@ -16,6 +16,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "@/components/ui/sidebar";
+import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getInitials } from "@/lib/utils";
 
@@ -33,7 +34,10 @@ export function NavUser({
   const { isMobile } = useSidebar();
   const [pwOpen, setPwOpen] = React.useState(false);
 
-  function handleLogout() {
+  async function handleLogout() {
+    await api.logout().catch(() => {
+      // Clear local session state even if backend revocation fails or session already expired.
+    });
     auth.clearToken();
     // Hard navigation: let the browser start a fresh request with the cleared cookie,
     // so middleware reads the empty token correctly and lets /login through
@@ -90,7 +94,7 @@ export function NavUser({
               Change password
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={handleLogout} className="text-destructive focus:text-destructive">
+            <DropdownMenuItem onClick={() => void handleLogout()} className="text-destructive focus:text-destructive">
               <LogOut />
               Sign out
             </DropdownMenuItem>
