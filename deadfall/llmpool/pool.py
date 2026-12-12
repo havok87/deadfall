@@ -361,35 +361,44 @@ class LLMPool:
             self._rotation[task_id] = index + 1
             return ready[index % len(ready)]
 
-    async def candidates(self, preferred=None, *, task_id=None, rotate=True):
+    async def candidates(self, preferred=None, *, task_id=None, rotate=True, role=None):
         from deadfall.agent.run_context import current
 
         ctx = current.get()
         task_id = task_id or (ctx.task_id if ctx else None)
+        resolved_role = str(role or (ctx.agent_key if ctx else "") or "").strip().lower()
         available = [p for p in self._profiles if p.breaker.available and self.usable(p)]
         global_chain = [p for p in available if p.is_default or not p.pool_exclude]
         bound = next((p for p in available if preferred in (p.name, str(p.id))), None) if preferred else None
         chain = ([bound] if bound else []) + [p for p in global_chain if p is not bound]
-        if ctx is not None or task_id:
+        if ctx is not None or task_id or resolved_role:
             from deadfall.db.settings import get_setting
 
             fallback = await get_setting("llm_pool_enabled", False)
             bind_fallback = await get_setting("llm_pool_bind_fallback", False)
             task_chain = []
+            role_chain = []
             if task_id:
                 from deadfall.db.task_context import task_chain_snapshot
-                task, rows = await task_chain_snapshot(task_id)
+                task, all_rows = await task_chain_snapshot(task_id)
+                role_rows = [
+                    r for r in all_rows if resolved_role and str(r.get("role") or "").strip().lower() == resolved_role
+                ]
+                rows = [r for r in all_rows if not str(r.get("role") or "").strip()]
+                for r in role_rows:
+                    if r.get("status", "ready") == "ready":
+                        role_chain.extend(p for p in available if p.id == r["profile_id"])
                 active = task["active_llm_profile_id"] if task else None
                 active_entry = next(
                     (row for row in rows if row["profile_id"] == active and row["status"] == "ready"),
                     None,
                 )
-                if rows and active_entry is None and not preferred:
+                if rows and active_entry is None and not preferred and not role_chain:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted")
                 for row in rows:
                     if row["status"] == "ready":
                         task_chain.extend(p for p in available if p.id == row["profile_id"])
-                if rows and not preferred and not task_chain:
+                if rows and not preferred and not task_chain and not role_chain:
                     raise RuntimeError("all selected task LLM profiles are quota exhausted or unavailable")
                 if task_chain and not preferred:
                     pin = ctx.llm_profile_pin if ctx and ctx.agent_key == "worker" else None
@@ -399,10 +408,20 @@ class LLMPool:
                     elif active_entry:
                         eligible = {row["profile_id"] for row in rows if row["position"] >= active_entry["position"]}
                         task_chain = [p for p in task_chain if p.id in eligible]
+            if not preferred and not role_chain and resolved_role:
+                role_defaults = await get_setting("llm_role_profiles", {})
+                if isinstance(role_defaults, dict):
+                    role_target = role_defaults.get(resolved_role)
+                    if role_target:
+                        matched = next((p for p in available if str(role_target) in (p.name, str(p.id))), None)
+                        if matched:
+                            role_chain = [matched]
             if preferred:
                 chain = ([bound] if bound else []) + (
                     [p for p in global_chain if p is not bound] if fallback and bind_fallback else []
                 )
+            elif role_chain:
+                chain = role_chain + [p for p in task_chain if p not in role_chain]
             elif task_chain:
                 chain = task_chain
             elif not fallback:
@@ -422,13 +441,15 @@ class LLMPool:
             if not task or task["llm_chain_revision"] != revision:
                 return
             entry = await conn.fetchrow(
-                "SELECT position FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2", task_id, profile_id
+                "SELECT position FROM task_llm_profiles WHERE task_id=$1 AND role='' AND profile_id=$2",
+                task_id,
+                profile_id,
             )
             if not entry or task["active_llm_profile_id"] is None:
                 return
             await conn.execute(
                 "UPDATE task_llm_profiles SET status='quota_exhausted',last_error=$3,exhausted_at=now() "
-                "WHERE task_id=$1 AND profile_id=$2",
+                "WHERE task_id=$1 AND role='' AND profile_id=$2",
                 task_id,
                 profile_id,
                 str(error)[:1000],
@@ -436,7 +457,7 @@ class LLMPool:
             if task["active_llm_profile_id"] != profile_id:
                 return
             next_id = await conn.fetchval(
-                "SELECT profile_id FROM task_llm_profiles WHERE task_id=$1 AND position>$2 AND status='ready' "
+                "SELECT profile_id FROM task_llm_profiles WHERE task_id=$1 AND role='' AND position>$2 AND status='ready' "
                 "ORDER BY position LIMIT 1",
                 task_id,
                 entry["position"],

@@ -4,15 +4,14 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Optional
+from typing import Any, Optional
 
 import time
 import uuid
 
 from deadfall.agent.assembly import assemble_agent
-from deadfall.agent.goals import advance_round, check_all_goals_met, evaluate_goals
-from deadfall.agent.coldgraph import load_graph, save_graph
-from deadfall.agent.planner import PlannerAgent
+from deadfall.agent.goals import check_all_goals_met, evaluate_goals
+from deadfall.agent.coldgraph import load_graph
 from deadfall.agent.session import AgentSession
 from deadfall.agent.taskclock import TaskClock
 from deadfall.agent.terminalreason import classify
@@ -66,7 +65,8 @@ class TaskEngine:
         interceptor: Interceptor | None = None,
     ) -> None:
         self._tasks: dict[int, RunningTask] = {}
-        self._queue: asyncio.Queue[RunningTask] = asyncio.Queue()
+        self._queue: asyncio.PriorityQueue = asyncio.PriorityQueue()
+        self._queue_seq = 0
         self._capacity = asyncio.Condition()
         self._admission_lock = asyncio.Lock()
         self._slots = 0
@@ -76,10 +76,24 @@ class TaskEngine:
         self._skill_dir = skill_dir
         self.interceptor = interceptor or Interceptor()
         self._worker_runs: dict[int, tuple[int, asyncio.Task]] = {}
+        self._supervisors: dict[int, Any] = {}
         self._budgets = {}
         self._shutting_down = False
         self.data_dir = "data"
         self.proxy_addr = ""
+
+    def _enqueue(self, rt: RunningTask, *, priority: int = 0, company_id: int | None = None) -> None:
+        self._queue_seq += 1
+        company_active = 0
+        if company_id is not None:
+            company_active = sum(
+                1
+                for other in self._tasks.values()
+                if other.state == TaskState.RUNNING and getattr(other, "company_id", None) == company_id
+            )
+            rt.company_id = company_id
+        rt.priority = int(priority or 0)
+        self._queue.put_nowait((-rt.priority, company_active, self._queue_seq, rt))
 
     async def start(self) -> None:
         if self._dispatcher_handle and not self._dispatcher_handle.done():
@@ -185,12 +199,14 @@ class TaskEngine:
             if task["status"] in ("done", "timeout", "failed"):
                 self._budgets.pop(task_id, None)
             self._tasks[task_id] = rt
-            self._queue.put_nowait(rt)
+            self._enqueue(rt, priority=int(task.get("priority") or 0), company_id=task.get("company_id"))
             return {"queued": True, "status": "created", "mutation": result}
 
     def wake(self, task_id):
         if rt := self._tasks.get(task_id):
             rt.wake_event.set()
+        if sup := self._supervisors.get(task_id):
+            sup.notify_work()
 
     async def _idle(self, rt, seconds=30):
         try:
@@ -279,11 +295,11 @@ class TaskEngine:
         if handles:
             await asyncio.gather(*handles, return_exceptions=True)
 
-    def budget_for(self, task_id):
-        from deadfall.agent.budget import from_env
+    def budget_for(self, task_id, *, task_row: dict | None = None):
+        from deadfall.agent.budget import from_env, from_task_row
 
-        if task_id not in self._budgets:
-            self._budgets[task_id] = from_env()
+        if task_id not in self._budgets or (task_row is not None and self._budgets.get(task_id) is None):
+            self._budgets[task_id] = from_task_row(task_row) if task_row is not None else from_env()
         return self._budgets[task_id]
 
     def continue_worker(self, task_id, intent_id, message, *, lease_token):
@@ -312,7 +328,7 @@ class TaskEngine:
             state, error = "done", None
             meter = None
             try:
-                budget = self.budget_for(task_id)
+                budget = self.budget_for(task_id, task_row=dict(task))
                 if budget:
                     meter = budget.start_intent()
                     if meter is None:
@@ -377,7 +393,18 @@ class TaskEngine:
                         skill_runtime=bundle.skill_runtime,
                         budget_meter=meter,
                     )
-                    async with heartbeat(intent_id, lease_token):
+                    from contextlib import asynccontextmanager
+
+                    @asynccontextmanager
+                    async def _maybe_slot():
+                        sup = self._supervisors.get(task_id)
+                        if sup is not None:
+                            async with sup.concurrency.slot():
+                                yield
+                        else:
+                            yield
+
+                    async with _maybe_slot(), heartbeat(intent_id, lease_token):
                         result = await asyncio.wait_for(
                             worker.execute_intent(
                                 intent, await bundle.prompt_for_run(), json.loads(history) if history else None
@@ -417,7 +444,7 @@ class TaskEngine:
 
     async def _dispatcher(self) -> None:
         while True:
-            rt = await self._queue.get()
+            _, _, _, rt = await self._queue.get()
             if self._tasks.get(rt.task_id) is not rt or rt.cancel_event.is_set():
                 self._queue.task_done()
                 continue
@@ -428,7 +455,7 @@ class TaskEngine:
             except (ValueError, RuntimeError):
                 # Admission remains durable while configuration is repaired.
                 await self._idle(rt, 1)
-                self._queue.put_nowait(rt)
+                self._enqueue(rt, priority=getattr(rt, "priority", 0), company_id=getattr(rt, "company_id", None))
                 self._queue.task_done()
                 continue
             async with self._capacity:
@@ -516,10 +543,12 @@ class TaskEngine:
         rt.started_monotonic = time.monotonic()
         bundle = None
         worker_bundle = None
+        wrapup_max_seconds = int(await get_setting("wrapup_max_seconds", 180))
         clock = TaskClock(
             timeout_seconds=task_row.get("timeout_seconds", 0),
             max_turns=0,
             deadline_unix=task_row["deadline_at"].timestamp() if task_row["deadline_at"] else 0,
+            wrapup_max_seconds=wrapup_max_seconds,
         )
         clock.start()
 
@@ -550,7 +579,7 @@ class TaskEngine:
             await self.interceptor.load_rules_from_db()
             from deadfall.agent.goal_decomposition import initialize as initialize_goals
 
-            budget = self.budget_for(rt.task_id)
+            budget = self.budget_for(rt.task_id, task_row=dict(task_row))
             # Goal extraction shares the task ledger. Preserve the existing
             # reserved wrap-up path when there is already no work budget.
             if budget is None or budget.can_dispatch():
@@ -563,18 +592,38 @@ class TaskEngine:
             clock.wrapup_prompt = bundle.task_timeout_wrapup_prompt or bundle.wrapup_prompt
             clock.wrapup_max_turns = bundle.task_timeout_wrapup_max_turns
 
-            while not rt.cancel_event.is_set():
-                await rt.pause_event.wait()
+            from deadfall.agent.supervisor import TaskSupervisor
 
-                if clock.is_expired():
-                    log.info("task %d expired", rt.task_id)
-                    break
+            supervisor = TaskSupervisor(
+                task_id=rt.task_id,
+                exploration_id=exploration_id,
+                pool=self._pool,
+                planner_bundle=bundle,
+                worker_bundle=worker_bundle,
+                clock=clock,
+                budget=budget,
+                max_workers=int(await get_setting("workers", 3)),
+                cancel_event=rt.cancel_event,
+                pause_event=rt.pause_event,
+                wake_event=rt.wake_event,
+            )
+            self._supervisors[rt.task_id] = supervisor
+            try:
+                remaining = clock.remaining_seconds()
+                if remaining < float("inf"):
+                    await asyncio.wait_for(supervisor.run(), max(0.001, remaining))
+                else:
+                    await supervisor.run()
+            except asyncio.TimeoutError:
+                pass
+            finally:
+                self._supervisors.pop(rt.task_id, None)
 
-                goals_met = await check_all_goals_met(exploration_id)
-                if goals_met:
-                    log.info("task %d all goals met", rt.task_id)
-                    break
-                if budget and not budget.can_dispatch():
+            goals_met = supervisor.goals_met
+            budget_ended = supervisor.budget_ended
+
+            if not rt.cancel_event.is_set() and not goals_met:
+                if budget and (budget_ended or not budget.can_dispatch()):
                     from deadfall.agent.budget import WRAPUP
                     from deadfall.agent.run_context import scope
                     from deadfall.agent.untrusted import overview
@@ -593,11 +642,9 @@ class TaskEngine:
                         with scope(budget_ledger=budget, budget_meter=None, budget_wrapup=True):
                             await asyncio.wait_for(
                                 session.run(WRAPUP + "\n" + budget.line() + "\n" + overview(await planning_view(graph))),
-                                min(120, clock.remaining_seconds()),
+                                min(120, max(0.001, clock.remaining_seconds())),
                             )
-                    break
-
-                if clock.should_wrapup():
+                elif clock.should_wrapup() and not clock.is_expired():
                     session = AgentSession(
                         pool=self._pool,
                         registry=bundle.registry,
@@ -608,57 +655,6 @@ class TaskEngine:
                         preferred_profile=bundle.preferred_profile,
                     )
                     await asyncio.wait_for(run_wrapup(session, clock, exploration_id), max(0.001, clock.remaining_seconds()))
-                    break
-
-                graph = await load_graph(exploration_id)
-                if not graph.pending_intents() and any(i["state"] in ("running", "paused") for i in graph.intents):
-                    await self._idle(rt, min(1, clock.remaining_seconds()))
-                    continue
-
-                planner = PlannerAgent(
-                    pool=self._pool,
-                    registry=bundle.registry,
-                    graph=graph,
-                    hooks=bundle.hooks,
-                    permission_ctx=bundle.permission_ctx,
-                    preferred_profile=bundle.preferred_profile,
-                    system_prompt=bundle.system_prompt,
-                    max_turns=bundle.max_turns,
-                    timeout_seconds=bundle.timeout_seconds,
-                    wrapup_prompt=bundle.wrapup_prompt,
-                    wrapup_max_turns=bundle.wrapup_max_turns,
-                    deadline_unix=bundle.deadline_unix,
-                    worker_bundle=worker_bundle,
-                    prompt_loader=bundle.prompt_for_run,
-                    max_rounds=1,
-                    max_concurrent_workers=int(await get_setting("workers", 3)),
-                    worker_timeout=clock.remaining_seconds(),
-                )
-
-                try:
-                    results = await asyncio.wait_for(planner.run(), clock.remaining_seconds())
-                except asyncio.TimeoutError:
-                    # Cancel/drain in-flight workers before final persistence;
-                    # pending work must remain distinguishable from success.
-                    for intent in graph.intents:
-                        if not intent.get("inherited") and intent.get("state") == "running":
-                            intent["state"] = "exhausted"
-                    await save_graph(graph)
-                    break
-                await save_graph(graph)
-                clock.tick()
-                await advance_round(exploration_id)
-
-                if not graph.pending_intents() and not results:
-                    if budget and not budget.can_dispatch():
-                        continue
-                    current_goals = await evaluate_goals(exploration_id)
-                    if any(not goal.met for goal in current_goals):
-                        log.info("task %d waiting for work with unmet goals", rt.task_id)
-                        await self._idle(rt, min(30, clock.remaining_seconds()))
-                        continue
-                    log.info("task %d no pending work and no open goals", rt.task_id)
-                    break
 
         except asyncio.TimeoutError:
             # Wrap-up is bounded by the same task budget.

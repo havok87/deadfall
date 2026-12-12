@@ -36,6 +36,8 @@ DEFAULTS = {
     "pacing_max_ms": 0,
     "python_interpreter": "",
     "workers": 3,
+    "wrapup_max_seconds": 180,
+    "llm_role_profiles": {},
     "task_concurrency_enabled": False,
     "task_concurrency_limit": 5,
     "llm_pool_enabled": False,

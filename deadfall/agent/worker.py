@@ -53,17 +53,37 @@ class WorkerAgent:
         start = time.monotonic()
 
         if context_messages is None and str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
+            import json
             from deadfall.db.connection import pool
             from deadfall.agent.transcript import load_transcript
-            previous = await pool().fetchval(
-                "SELECT detail FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind='transcript' ORDER BY id DESC LIMIT 1",
-                int(self.exploration_id), int(intent["id"]),
-            )
-            if previous is not None:
-                context_messages = load_transcript(previous)
+
+            turn_rows = []
+            try:
+                turn_rows = await pool().fetch(
+                    "SELECT role, content FROM session_turns WHERE node_id=$1 ORDER BY turn_index ASC",
+                    int(intent["id"]),
+                )
+            except Exception:
+                turn_rows = []
+            if turn_rows:
+                context_messages = [
+                    {
+                        "role": r["role"],
+                        "content": json.loads(r["content"]) if isinstance(r["content"], str) else r["content"],
+                    }
+                    for r in turn_rows
+                ]
+            else:
+                previous = await pool().fetchval(
+                    "SELECT detail FROM activity WHERE exploration_id=$1 AND node_id=$2 AND kind='transcript' ORDER BY id DESC LIMIT 1",
+                    int(self.exploration_id), int(intent["id"]),
+                )
+                if previous is not None:
+                    context_messages = load_transcript(previous)
         if context_messages is not None:
             from deadfall.agent.transcript import validate_messages
             context_messages = validate_messages(context_messages)
+        initial_turn_count = len(context_messages or [])
         mandate = (
             f"\n\nCurrent intent mandate (retain throughout this run): {intent.get('description', intent['id'])}\n"
             f"Goal: {intent.get('goal', 'unspecified')}\nScope: {intent.get('scope', 'unspecified')}"
@@ -159,18 +179,42 @@ class WorkerAgent:
                 if str(self.exploration_id).isdigit() and str(intent["id"]).isdigit():
                     import json
 
+                    from deadfall.db.connection import pool
                     from deadfall.db.records import insert
 
-                    await insert(
-                        "activity",
-                        {
-                            "exploration_id": int(self.exploration_id),
-                            "node_id": int(intent["id"]),
-                            "worker": "worker",
-                            "kind": "transcript",
-                            "detail": json.dumps(session.messages, default=str),
-                        },
-                    )
+                    # Append new turns to session_turns; if compaction shortened the list, replace rows atomically.
+                    persisted_turns = False
+                    try:
+                        async with pool().acquire() as conn, conn.transaction():
+                            if len(session.messages) < initial_turn_count:
+                                await conn.execute("DELETE FROM session_turns WHERE node_id=$1", int(intent["id"]))
+                                start_idx, to_write = 0, session.messages
+                            else:
+                                start_idx, to_write = initial_turn_count, session.messages[initial_turn_count:]
+                            for offset, msg in enumerate(to_write):
+                                await conn.execute(
+                                    "INSERT INTO session_turns(exploration_id, node_id, turn_index, role, content) "
+                                    "VALUES($1, $2, $3, $4, $5::jsonb) ON CONFLICT (node_id, turn_index) DO NOTHING",
+                                    int(self.exploration_id),
+                                    int(intent["id"]),
+                                    start_idx + offset,
+                                    str(msg.get("role", "user")),
+                                    json.dumps(msg.get("content", ""), default=str),
+                                )
+                        persisted_turns = True
+                    except Exception:
+                        log.debug("session_turns append fell back to activity transcript", exc_info=True)
+                    if not persisted_turns:
+                        await insert(
+                            "activity",
+                            {
+                                "exploration_id": int(self.exploration_id),
+                                "node_id": int(intent["id"]),
+                                "worker": "worker",
+                                "kind": "transcript",
+                                "detail": json.dumps(session.messages, default=str),
+                            },
+                        )
                     if result.final_text:
                         await insert(
                             "activity",

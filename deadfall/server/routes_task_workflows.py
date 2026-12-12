@@ -223,10 +223,10 @@ async def llm_chain(task_id: int, body: dict):
     async with pool().acquire() as conn, conn.transaction():
         if len(ids) != await conn.fetchval("SELECT count(*) FROM llm_profiles WHERE id=ANY($1::bigint[])", ids):
             raise HTTPException(400, "profile not found")
-        await conn.execute("DELETE FROM task_llm_profiles WHERE task_id=$1", task_id)
+        await conn.execute("DELETE FROM task_llm_profiles WHERE task_id=$1 AND role=''", task_id)
         for pos, ident in enumerate(ids):
             await conn.execute(
-                "INSERT INTO task_llm_profiles(task_id,profile_id,position) VALUES($1,$2,$3)", task_id, ident, pos
+                "INSERT INTO task_llm_profiles(task_id,role,profile_id,position) VALUES($1,'',$2,$3)", task_id, ident, pos
             )
         await conn.execute(
             "UPDATE tasks SET llm_profile_id=$2,active_llm_profile_id=$3,"
@@ -628,3 +628,115 @@ async def task_retarget(task_id: int, body: dict):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     return result
+
+
+@router.patch("/tasks/{task_id}/intents/{iid}")
+async def patch_intent(task_id: int, iid: int, body: dict):
+    """Reprioritize an intent, attach an operator note, or transition between open/paused."""
+    task, node = await node_for_task(task_id, iid, "intent")
+    updates: list[str] = []
+    params: list = [iid, task["exploration_id"]]
+    idx = 3
+
+    if "priority" in body and body["priority"] is not None:
+        try:
+            priority = max(-100, min(1000, int(body["priority"])))
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "priority must be an integer") from exc
+        updates.append(f"priority=${idx}")
+        params.append(priority)
+        idx += 1
+
+    if "note" in body:
+        import json
+
+        note = str(body.get("note") or "").strip()[:2000]
+        updates.append(f"payload=payload || ${idx}::jsonb")
+        params.append(json.dumps({"operator_note": note}))
+        idx += 1
+
+    if "state" in body and body["state"] is not None:
+        target_state = str(body["state"]).strip().lower()
+        if target_state not in ("open", "paused"):
+            raise HTTPException(400, "state must be 'open' or 'paused'")
+        if node["state"] == "running":
+            from deadfall.agent import worker_control
+
+            worker_control.stop(iid)
+        updates.append(f"state=${idx}")
+        params.append(target_state)
+        idx += 1
+        updates.append("lease_token='', lease_expires_at=NULL")
+
+    if not updates:
+        raise HTTPException(400, "no supported intent fields provided")
+
+    updates.append("updated_at=now()")
+    row = await pool().fetchrow(
+        f"UPDATE exploration_nodes SET {', '.join(updates)} "
+        "WHERE id=$1 AND exploration_id=$2 AND kind='intent' RETURNING *",
+        *params,
+    )
+    if not row:
+        raise HTTPException(404, "intent not found")
+    get_engine().wake(task_id)
+    return decoded(row)
+
+
+@router.get("/tasks/{task_id}/orchestration/metrics")
+async def task_orchestration_metrics(task_id: int):
+    """Aggregated orchestration telemetry, active concurrency limit, and budget spend."""
+    task = await _task_or_404(task_id)
+    from deadfall.agent.goals import goal_progress_snapshot
+
+    rows = []
+    try:
+        rows = await pool().fetch(
+            "SELECT * FROM orchestration_metrics WHERE task_id=$1 ORDER BY id DESC LIMIT 200",
+            task_id,
+        )
+    except Exception:
+        rows = []
+
+    intent_rows = [dict(r) for r in rows if r["kind"] == "intent"]
+    durations = [int(r["duration_ms"] or 0) for r in intent_rows if int(r["duration_ms"] or 0) > 0]
+    queue_waits = [int(r["queue_wait_ms"] or 0) for r in intent_rows]
+    total_tokens_in = sum(int(r["tokens_in"] or 0) for r in rows)
+    total_tokens_out = sum(int(r["tokens_out"] or 0) for r in rows)
+    total_cache_read = sum(int(r["cache_read_tokens"] or 0) for r in rows)
+    total_findings = sum(int(r["findings_created"] or 0) for r in intent_rows)
+
+    avg_duration_ms = (sum(durations) / len(durations)) if durations else 0.0
+    max_duration_ms = max(durations) if durations else 0
+    straggler_ratio = round(max_duration_ms / avg_duration_ms, 2) if avg_duration_ms > 0 else 1.0
+    cache_hit_ratio = round(total_cache_read / total_tokens_in, 4) if total_tokens_in > 0 else 0.0
+
+    engine = get_engine()
+    sup = engine._supervisors.get(task_id)
+    budget = engine._budgets.get(task_id)
+    progress = await goal_progress_snapshot(task["exploration_id"])
+
+    return {
+        "task_id": str(task_id),
+        "intents_recorded": len(intent_rows),
+        "avg_queue_wait_ms": int(sum(queue_waits) / len(queue_waits)) if queue_waits else 0,
+        "avg_duration_ms": int(avg_duration_ms),
+        "max_duration_ms": max_duration_ms,
+        "straggler_ratio": straggler_ratio,
+        "cache_hit_ratio": cache_hit_ratio,
+        "tokens_in": total_tokens_in,
+        "tokens_out": total_tokens_out,
+        "findings_created": total_findings,
+        "concurrency": {
+            "limit": sup.concurrency.limit if sup else 0,
+            "max": sup.concurrency.max_workers if sup else 0,
+            "in_use": sup.concurrency.in_use if sup else 0,
+        },
+        "budget": {
+            "spent_tokens": int(budget.spent.tokens) if budget else int(task.get("spent_tokens") or 0),
+            "spent_turns": int(budget.spent.turns) if budget else int(task.get("spent_turns") or 0),
+            "budget_tokens": int(task.get("budget_tokens") or 0),
+            "budget_turns": int(task.get("budget_turns") or 0),
+        },
+        "progress": progress,
+    }

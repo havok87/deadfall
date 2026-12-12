@@ -177,7 +177,7 @@ class AgentSession:
         if self._dynamic_context_window and hasattr(self.pool, "candidates"):
             profiles = await self.pool.candidates(self.preferred_profile, rotate=False)
             profile = profiles[0]
-            overhead = (len(self.system_prompt) + len(json.dumps(self.registry.schemas(), default=str))) // 4
+            overhead = (len(self.system_prompt) + len(json.dumps(self._schemas(), default=str))) // 4
             self.max_context_tokens = (
                 profile.context_window if self._model_compaction is not None
                 else max(1, profile.context_window - profile.max_tokens - overhead)
@@ -428,10 +428,29 @@ class AgentSession:
 
     async def _execute_tools(self, tool_calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         from deadfall.agent.run_context import scope
-        results = []
-        for call in tool_calls:
+
+        async def _run_one(call: dict[str, Any]) -> list[dict[str, Any]]:
             with scope(tool_use_id=call["id"]):
-                results.extend(await self._execute_tools_inner([call]))
+                return await self._execute_tools_inner([call])
+
+        results: list[dict[str, Any]] = []
+        idx = 0
+        total = len(tool_calls)
+        while idx < total:
+            if tool_calls[idx].get("name") in _READ_ONLY_TOOLS:
+                batch: list[dict[str, Any]] = []
+                while idx < total and tool_calls[idx].get("name") in _READ_ONLY_TOOLS:
+                    batch.append(tool_calls[idx])
+                    idx += 1
+                if len(batch) > 1:
+                    grouped = await asyncio.gather(*(_run_one(c) for c in batch))
+                    for item in grouped:
+                        results.extend(item)
+                else:
+                    results.extend(await _run_one(batch[0]))
+            else:
+                results.extend(await _run_one(tool_calls[idx]))
+                idx += 1
         return results
 
     async def _execute_tools_inner(self, tool_calls):
@@ -583,6 +602,14 @@ class AgentSession:
                 output = {"result": result_text}
                 await self.hooks.post_tool_use_async(name, inp, output, is_error)
                 result_text = output["result"]
+
+            if isinstance(result_text, str) and len(result_text) > 16_384:
+                from deadfall.agent.compaction import spill_oversized_tool_output
+                from deadfall.agent.run_context import current as current_run_ctx
+
+                ctx = current_run_ctx.get()
+                if ctx and ctx.work_dir:
+                    result_text = spill_oversized_tool_output(result_text, ctx.work_dir, tc["id"])
 
             await activity("tool_result", tool=name, tool_use_id=tc["id"], detail=result_text, is_error=is_error)
             results.append(

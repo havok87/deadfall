@@ -1667,4 +1667,27 @@ export const api = {
     }
     return r.blob();
   },
+
+  // ---- Orchestrator Phase 3: Intent Reprioritization & Metrics ----
+  patchIntent: (
+    taskId: string | number,
+    intentId: string | number,
+    body: { priority?: number; note?: string; state?: "open" | "paused" },
+  ) => patch<Record<string, unknown>>(`/tasks/${encodeURIComponent(String(taskId))}/intents/${encodeURIComponent(String(intentId))}`, body),
+  orchestrationMetrics: (taskId: string | number) =>
+    get<{
+      task_id: string;
+      intents_recorded: number;
+      avg_queue_wait_ms: number;
+      avg_duration_ms: number;
+      max_duration_ms: number;
+      straggler_ratio: number;
+      cache_hit_ratio: number;
+      tokens_in: number;
+      tokens_out: number;
+      findings_created: number;
+      concurrency: { limit: number; max: number; in_use: number };
+      budget: { spent_tokens: number; spent_turns: number; budget_tokens: number; budget_turns: number };
+      progress: Record<string, number>;
+    }>(`/tasks/${encodeURIComponent(String(taskId))}/orchestration/metrics`),
 };

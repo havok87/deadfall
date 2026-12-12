@@ -33,6 +33,32 @@ async def claim(exploration_id, intent_id, *, ttl=TTL_SECONDS, resume=False, con
     )
 
 
+async def claim_next_open(exploration_id, *, ttl=TTL_SECONDS, connection=None):
+    """Atomically claim the highest-priority open or lease-expired intent."""
+    if connection is None:
+        async with pool().acquire() as conn, conn.transaction():
+            return await claim_next_open(exploration_id, ttl=ttl, connection=conn)
+    token = uuid.uuid4().hex
+    tid = await connection.fetchval("SELECT id FROM tasks WHERE exploration_id=$1", exploration_id)
+    if tid:
+        await lock_task(connection, tid, shared=True)
+    return await connection.fetchrow(
+        "WITH candidate AS ("
+        "  SELECT id FROM exploration_nodes "
+        "  WHERE exploration_id=$1 AND kind='intent' AND "
+        "  (state='open' OR (state='running' AND (lease_expires_at<=now() OR lease_expires_at IS NULL))) "
+        "  ORDER BY priority DESC, id ASC "
+        "  FOR UPDATE SKIP LOCKED LIMIT 1"
+        ") "
+        "UPDATE exploration_nodes n SET state='running',blocked_reason=NULL,lease_token=$2,"
+        "lease_heartbeat_at=now(),lease_expires_at=now()+$3*interval '1 second',updated_at=now() "
+        "FROM candidate c WHERE n.id=c.id RETURNING n.*",
+        exploration_id,
+        token,
+        ttl,
+    )
+
+
 async def renew(intent_id, token, *, ttl=TTL_SECONDS):
     return bool(await pool().fetchval(
         "UPDATE exploration_nodes SET lease_heartbeat_at=now(),lease_expires_at=now()+$3*interval '1 second' "
@@ -54,9 +80,17 @@ async def assert_owner(conn, *, allow_paused=False):
         raise LeaseLost("intent ownership was lost")
 
 
-async def finish(intent_id, token, state, error=None):
+async def finish(intent_id, token, state, error=None, *, end_reason=None):
+    import json
+
+    if end_reason:
+        return bool(await pool().fetchval(
+            "UPDATE exploration_nodes SET state=$3,blocked_reason=$4,lease_token='',lease_expires_at=NULL,"
+            "payload=payload || $5::jsonb,updated_at=now() "
+            "WHERE id=$1 AND lease_token=$2 AND state='running' RETURNING id",
+            intent_id, token, state, error, json.dumps({"end_reason": str(end_reason)})))
     return bool(await pool().fetchval(
-        "UPDATE exploration_nodes SET state=$3,blocked_reason=$4,lease_expires_at=NULL "
+        "UPDATE exploration_nodes SET state=$3,blocked_reason=$4,lease_token='',lease_expires_at=NULL,updated_at=now() "
         "WHERE id=$1 AND lease_token=$2 AND state='running' RETURNING id",
         intent_id, token, state, error))
 

@@ -11,6 +11,7 @@ class TaskClock:
     wrapup_prompt: str = ""
     wrapup_max_turns: int = 10
     deadline_unix: float = 0.0
+    wrapup_max_seconds: int = 180
     _start_time: float = field(default=0.0, init=False)
     _turn_count: int = field(default=0, init=False)
     _wrapup_started: bool = field(default=False, init=False)
@@ -32,7 +33,10 @@ class TaskClock:
 
     def should_wrapup(self) -> bool:
         if self.timeout_seconds > 0:
-            if self.remaining_seconds() <= self.timeout_seconds * 0.2:
+            window = self.timeout_seconds * 0.15
+            if self.wrapup_max_seconds > 0:
+                window = min(window, float(self.wrapup_max_seconds))
+            if self.remaining_seconds() <= window:
                 return True
         if self.max_turns > 0 and self._turn_count >= max(1, int(self.max_turns * 0.8)):
             return True

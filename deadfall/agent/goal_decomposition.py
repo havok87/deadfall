@@ -43,7 +43,7 @@ async def initialize(task_id, planner_bundle, model_pool, *, data_dir="", skill_
             base_prompt = await bundle.prompt_for_run()
             session = AgentSession(pool=model_pool, registry=registry,
                                    system_prompt=join_system_prompt(MANDATE.strip(), base_prompt, use_boundary=True),
-                                   preferred_profile=planner_bundle.preferred_profile, max_turns=8,
+                                   preferred_profile=bundle.preferred_profile or planner_bundle.preferred_profile, max_turns=8,
                                    run_timeout_seconds=120,
                                    deadline_unix=task["deadline_at"].timestamp() if task["deadline_at"] else 0,
                                    hooks=bundle.hooks, permission_ctx=bundle.permission_ctx)

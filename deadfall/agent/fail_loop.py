@@ -51,34 +51,55 @@ def _canonical_error(result_text: str) -> str:
 
 @dataclass
 class FailLoopDetector:
-    """Detects when an agent gets stuck repeating the same failing tool call."""
+    """Detects when an agent gets stuck repeating failing or identical no-op tool calls."""
 
     threshold: int = 4
+    noop_threshold: int = 5
     window: int = 8
     _history: deque[tuple[str, str, str]] = field(default_factory=deque, init=False)
     _consecutive_same_call: int = field(default=0, init=False)
     _consecutive_same_error: int = field(default=0, init=False)
+    _consecutive_same_noop: int = field(default=0, init=False)
     _last_call_key: tuple[str, str] | None = field(default=None, init=False)
     _last_error_key: tuple[str, str] | None = field(default=None, init=False)
+    _last_noop_key: tuple[str, str, str] | None = field(default=None, init=False)
 
     def reset(self) -> None:
         self._history.clear()
         self._consecutive_same_call = 0
         self._consecutive_same_error = 0
+        self._consecutive_same_noop = 0
         self._last_call_key = None
         self._last_error_key = None
+        self._last_noop_key = None
 
     def record(self, tool_name: str, tool_input: Any, result_text: str, is_error: bool) -> str | None:
-        """Record a tool execution outcome. Returns a pause reason if a fail-loop is detected."""
+        """Record a tool execution outcome. Returns a pause reason if a fail-loop or spin-loop is detected."""
+        input_sig = _canonical_input(tool_input)
+        output_sig = _canonical_error(result_text)
+
         if not is_tool_failure(result_text, is_error):
             self._consecutive_same_call = 0
             self._consecutive_same_error = 0
             self._last_call_key = None
             self._last_error_key = None
+            noop_key = (tool_name, input_sig, output_sig)
+            if noop_key == self._last_noop_key:
+                self._consecutive_same_noop += 1
+            else:
+                self._last_noop_key = noop_key
+                self._consecutive_same_noop = 1
+            if self._consecutive_same_noop >= self.noop_threshold:
+                return (
+                    f"repeated identical tool loop: {tool_name} returned identical output "
+                    f"{self._consecutive_same_noop} consecutive times with identical input"
+                )
             return None
 
-        call_key = (tool_name, _canonical_input(tool_input))
-        err_key = (tool_name, _canonical_error(result_text))
+        self._consecutive_same_noop = 0
+        self._last_noop_key = None
+        call_key = (tool_name, input_sig)
+        err_key = (tool_name, output_sig)
 
         if call_key == self._last_call_key:
             self._consecutive_same_call += 1
