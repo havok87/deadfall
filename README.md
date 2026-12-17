@@ -59,6 +59,37 @@ docker compose -f docker-compose.yml -f deploy/compose.proxy.yml up -d --wait
 
 The overlay defaults to loopback 8788. App restart does not delete volumes. `docker compose down -v` is deliberately absent from lifecycle commands.
 
+### Observability (OpenTelemetry & Arize Phoenix)
+
+DEADFALL ships with OpenTelemetry (OTLP + OpenInference) tracing baked into the Docker image. Under plain `docker compose up -d`, tracing stays **disabled (zero-overhead no-op)** until an OTLP endpoint is configured.
+
+To launch DEADFALL alongside a local [Arize Phoenix](https://phoenix.arize.com/) trace UI (`http://127.0.0.1:6006`):
+
+```sh
+docker compose -f docker-compose.yml -f docker-compose.phoenix.yml up -d --wait
+```
+
+To export traces to an external OTLP collector (such as a remote Phoenix, Langfuse, or Grafana Tempo instance) without starting the local Phoenix container, set `OTEL_EXPORTER_OTLP_ENDPOINT` (and optional `OTEL_EXPORTER_OTLP_HEADERS`) in your environment or `.env`:
+
+```sh
+OTEL_EXPORTER_OTLP_ENDPOINT=http://your-collector:6006/v1/traces
+OTEL_SERVICE_NAME=deadfall
+DEADFALL_OTEL_PROJECT=deadfall
+```
+
+For source installations, install the optional extra with `uv sync --extra otel`.
+
+### Notifications (Slack & Telegram)
+
+Outbound notifications are configured in the web console under **System → Notifications** (or via `/api/notifications/channels`):
+
+- **Slack (`slack`):** Configure an Incoming Webhook URL (`webhook_url`). Messages are rendered using Slack Block Kit / mrkdwn.
+- **Telegram (`telegram`):** Configure a `bot_token`, target `chat_id`, optional forum topic `message_thread_id`, and optional custom `base_url` (defaults to `https://api.telegram.org`). Messages are rendered using Telegram HTML.
+- **Events:** Each channel can subscribe to **new findings** and **exploration/broadcast messages** (`goal`, `intent`, `fact`, `hint`, and `digest` nodes), with built-in test delivery and persisted digest/render limits in **System → Settings**.
+- **Interactive Telegram Chat Bridge:** For two-way Telegram control (operator pairing, slash commands, and inline approve/deny buttons for pending target-gate/intercept approvals), configure the bridge under **System → Chat Bridge** (`/api/chat-bridge/config`).
+
+Local/private notification endpoints are blocked by default and require `DEADFALL_NOTIFY_ALLOW_LOCAL=true`.
+
 ### Runtime controls
 
 `.env.example` documents defaults. Compose forwards:
@@ -74,6 +105,7 @@ The overlay defaults to loopback 8788. App restart does not delete volumes. `doc
 | `DEADFALL_NOTIFY_ALLOW_LOCAL` | false; local notification endpoints require deliberate opt-in |
 | `DEADFALL_LLM_PROVIDER`, `MODEL`, `BASE_URL`, `PROXY`, `STREAM` | environment-profile fallback; provider-specific keys in `ANTHROPIC_API_KEY` / `OPENAI_API_KEY`; stored profile chains stay authoritative |
 | `DEADFALL_UPDATE_CHECK`, `DEADFALL_RELEASE_REPOSITORY` | false / empty; no update request unless enabled with a configured owner/repository |
+| `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME`, `DEADFALL_OTEL_PROJECT` | empty / `deadfall`; optional OTLP + OpenInference tracing (no-op when endpoint is unset; auto-wired by `docker-compose.phoenix.yml`) |
 
 Noise filtering is applied by the runtime; there is no separate supported noise environment toggle. Request pacing, notification render limits, optional context compaction and other persisted controls remain in System settings. Do not infer a supported environment variable from an upstream name that is absent from this implementation.
 

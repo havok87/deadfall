@@ -559,44 +559,56 @@ class AgentSession:
                         await self.hooks.post_tool_use_async(name, inp, {"error": decision.message}, True)
                     continue
 
-            tool = resolved_tool or self.registry.get(name)
-            if tool is None:
-                result_text = f"error: unknown tool {name}"
-                is_error = True
-            else:
-                is_error = False
-                try:
-                    # Override defaults are scalar-only and fill omitted, null or
-                    # empty-string values, preserving explicit false and zero.
-                    inp = dict(inp)
-                    for key, prop in tool.input_schema.get("properties", {}).items():
-                        if (
-                            isinstance(prop, dict)
-                            and prop.get("type") in ("string", "integer", "number", "boolean")
-                            and prop.get("default") is not None
-                            and (key not in inp or inp[key] is None or inp[key] == "")
-                        ):
-                            inp[key] = prop["default"]
+            from deadfall.observability.otel import span as otel_span
+
+            with otel_span(
+                f"tool.{name}",
+                kind="TOOL",
+                attributes={
+                    "tool.name": name,
+                    "tool.call.id": tc["id"],
+                    "input.value": json.dumps(inp, default=str)[:4000],
+                },
+            ) as tool_span:
+                tool = resolved_tool or self.registry.get(name)
+                if tool is None:
+                    result_text = f"error: unknown tool {name}"
+                    is_error = True
+                else:
+                    is_error = False
                     try:
-                        await tool_usage(name)
-                    except Exception as exc:
+                        # Override defaults are scalar-only and fill omitted, null or
+                        # empty-string values, preserving explicit false and zero.
+                        inp = dict(inp)
+                        for key, prop in tool.input_schema.get("properties", {}).items():
+                            if (
+                                isinstance(prop, dict)
+                                and prop.get("type") in ("string", "integer", "number", "boolean")
+                                and prop.get("default") is not None
+                                and (key not in inp or inp[key] is None or inp[key] == "")
+                            ):
+                                inp[key] = prop["default"]
+                        try:
+                            await tool_usage(name)
+                        except Exception as exc:
+                            from deadfall.db.intent_leases import LeaseLost
+                            if isinstance(exc, LeaseLost):
+                                raise
+                            log.exception("tool usage recording failed for %s", name)
+                        result_text = await asyncio.wait_for(
+                            tool.execute(inp),
+                            timeout=300,
+                        )
+                    except asyncio.TimeoutError:
+                        result_text = f"error: tool {name} timed out"
+                        is_error = True
+                    except Exception as e:
                         from deadfall.db.intent_leases import LeaseLost
-                        if isinstance(exc, LeaseLost):
+                        if isinstance(e, LeaseLost):
                             raise
-                        log.exception("tool usage recording failed for %s", name)
-                    result_text = await asyncio.wait_for(
-                        tool.execute(inp),
-                        timeout=300,
-                    )
-                except asyncio.TimeoutError:
-                    result_text = f"error: tool {name} timed out"
-                    is_error = True
-                except Exception as e:
-                    from deadfall.db.intent_leases import LeaseLost
-                    if isinstance(e, LeaseLost):
-                        raise
-                    result_text = f"error: {e}"
-                    is_error = True
+                        result_text = f"error: {e}"
+                        is_error = True
+                tool_span.set_many({"tool.is_error": is_error, "output.value": str(result_text)[:4000]})
 
             if self.hooks:
                 output = {"result": result_text}

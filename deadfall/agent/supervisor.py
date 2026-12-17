@@ -13,6 +13,7 @@ from deadfall.agent.graph_nodes import hydrate, text as node_text
 from deadfall.agent.planner import PlannerAgent
 from deadfall.agent.run_context import scope
 from deadfall.agent.worker import WorkerAgent
+from deadfall.observability.otel import span as otel_span
 
 log = logging.getLogger("deadfall.agent.supervisor")
 
@@ -156,6 +157,21 @@ class TaskSupervisor:
             await finish(int(intent_id), token, state, error, end_reason=end_reason)
 
     async def _run_replan(self, recovery_attempt: int) -> int:
+        with otel_span(
+            "supervisor.replan",
+            kind="CHAIN",
+            attributes={
+                "deadfall.task_id": self.task_id,
+                "deadfall.exploration_id": self.exploration_id,
+                "deadfall.recovery_attempt": recovery_attempt,
+                "session.id": f"task:{self.task_id}",
+            },
+        ) as sp:
+            created = await self._run_replan_inner(recovery_attempt)
+            sp.set_many({"deadfall.round": self._replan_round, "deadfall.intents_created": created})
+            return created
+
+    async def _run_replan_inner(self, recovery_attempt: int) -> int:
         if self._replan_fn is not None:
             return await self._replan_fn(recovery_attempt)
         from deadfall.agent.coldgraph import load_graph, save_graph
@@ -224,6 +240,23 @@ class TaskSupervisor:
         intent_id = intent["id"]
         lease_token = str(intent.get("lease_token") or "")
         t0 = time.monotonic()
+        with otel_span(
+            "worker.intent",
+            kind="AGENT",
+            attributes={
+                "deadfall.task_id": self.task_id,
+                "deadfall.exploration_id": self.exploration_id,
+                "deadfall.intent_id": str(intent_id),
+                "deadfall.priority": int(intent.get("priority") or 0),
+                "session.id": f"task:{self.task_id}",
+                "input.value": node_text(intent)[:1000],
+            },
+        ) as worker_span:
+            await self._run_worker_inner(intent, intent_id, lease_token, t0, worker_span)
+
+    async def _run_worker_inner(
+        self, intent: dict[str, Any], intent_id: Any, lease_token: str, t0: float, worker_span: Any
+    ) -> None:
         queue_wait_ms = 0
         created_at = intent.get("created_at")
         if created_at is not None and hasattr(created_at, "timestamp"):
@@ -319,6 +352,15 @@ class TaskSupervisor:
             dur_ms = int((time.monotonic() - t0) * 1000)
             findings_n = len(getattr(result, "findings", []) or []) if result is not None else 0
             turns_n = int(getattr(result, "turns_used", 0) or 0) if result is not None else 0
+            worker_span.set_many(
+                {
+                    "deadfall.status": state,
+                    "deadfall.turns": turns_n,
+                    "deadfall.findings_created": findings_n,
+                    "deadfall.end_reason": end_reason or "",
+                    "output.value": (getattr(result, "final_text", "") or "")[:1000] if result is not None else "",
+                }
+            )
             await record_orchestration_metric(
                 task_id=self.task_id,
                 exploration_id=self.exploration_id,
@@ -390,6 +432,25 @@ class TaskSupervisor:
                         return
 
     async def run(self) -> None:
+        with otel_span(
+            "task.run",
+            kind="AGENT",
+            attributes={
+                "deadfall.task_id": self.task_id,
+                "deadfall.exploration_id": self.exploration_id,
+                "session.id": f"task:{self.task_id}",
+            },
+        ) as task_span:
+            await self._run_inner()
+            task_span.set_many(
+                {
+                    "deadfall.goals_met": self._goals_met,
+                    "deadfall.budget_ended": self._budget_ended,
+                    "deadfall.replan_rounds": self._replan_round,
+                }
+            )
+
+    async def _run_inner(self) -> None:
         replan_task = asyncio.create_task(self._replan_loop(), name=f"task-{self.task_id}-replanner")
         try:
             while not self.cancel_event.is_set():

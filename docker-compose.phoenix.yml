@@ -1,0 +1,31 @@
+# Optional Arize Phoenix OpenTelemetry (OTLP + OpenInference) observability overlay.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.phoenix.yml up -d
+# UI:    http://127.0.0.1:6006 (override host port via DEADFALL_PHOENIX_PORT)
+services:
+  phoenix:
+    image: ${DEADFALL_PHOENIX_IMAGE:-arizephoenix/phoenix:latest}
+    restart: unless-stopped
+    ports:
+      - "${DEADFALL_PHOENIX_BIND:-127.0.0.1}:${DEADFALL_PHOENIX_PORT:-6006}:6006"
+    environment:
+      PHOENIX_WORKING_DIR: /phoenix
+      PHOENIX_ENABLE_PROMETHEUS: "false"
+    volumes:
+      - phoenix_data:/phoenix
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  deadfall:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://phoenix:6006/v1/traces"
+      OTEL_SERVICE_NAME: "${OTEL_SERVICE_NAME:-deadfall}"
+      DEADFALL_OTEL_PROJECT: "${DEADFALL_OTEL_PROJECT:-deadfall}"
+    depends_on:
+      - phoenix
+
+volumes:
+  phoenix_data:

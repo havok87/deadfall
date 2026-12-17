@@ -54,6 +54,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await asyncio.gather(noise_reporter, return_exceptions=True)
 
         stack.push_async_callback(stop_noise_reporter)
+        from deadfall.observability.otel import init_otel, shutdown_otel
+
+        if init_otel():
+            stack.callback(shutdown_otel)
         from deadfall.db.activity_outbox import configure_spool, replay_outbox
 
         configure_spool(app.state.data_dir)

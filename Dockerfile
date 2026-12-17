@@ -17,14 +17,14 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
 WORKDIR /app
 
 COPY pyproject.toml uv.lock hatch_build.py ./
-RUN uv sync --frozen --no-dev --no-install-project
+RUN uv sync --frozen --no-dev --extra otel --no-install-project
 
 COPY deadfall/ deadfall/
 COPY skills/ skills/
 COPY wordlists/ wordlists/
 COPY scripts/poc/ scripts/poc/
 COPY --from=frontend /frontend/out web/out/
-RUN uv sync --frozen --no-dev --no-editable
+RUN uv sync --frozen --no-dev --extra otel --no-editable
 
 FROM base AS runtime
 

@@ -528,10 +528,24 @@ class LLMPool:
                 failure = None
                 from deadfall.db.settings import get_setting
                 from deadfall.llmrec.wire import capture_wire
+                from deadfall.observability.otel import span as otel_span
                 from deadfall.sidequestion.snapshots import checkpoint
 
                 wire_scope = capture_wire(enabled=ctx is not None and await get_setting("llm_record", False))
                 wire = wire_scope.__enter__()
+                otel_cm = otel_span(
+                    f"llm.{profile.model}",
+                    kind="LLM",
+                    attributes={
+                        "llm.model_name": profile.model,
+                        "llm.provider": profile.kind.value,
+                        "deadfall.profile_name": profile.name,
+                        "deadfall.role": ctx.agent_key if ctx else "",
+                        "deadfall.task_id": ctx.task_id if ctx and ctx.task_id else None,
+                        "session.id": ctx.session_id if ctx and ctx.session_id else (f"task:{ctx.task_id}" if ctx and ctx.task_id else ""),
+                    },
+                )
+                llm_span = otel_cm.__enter__()
                 await checkpoint(profile, messages, system, tools, max_tokens)
                 probe_claimed = False
                 try:
@@ -610,6 +624,22 @@ class LLMPool:
                     raise
                 finally:
                     try:
+                        in_tok = sum(getattr(c, "input_tokens", 0) or 0 for c in chunks)
+                        out_tok = sum(getattr(c, "output_tokens", 0) or 0 for c in chunks)
+                        cache_read = sum(getattr(c, "cache_read_tokens", 0) or 0 for c in chunks)
+                        cache_write = sum(getattr(c, "cache_creation_tokens", 0) or 0 for c in chunks)
+                        llm_span.set_many(
+                            {
+                                "llm.token_count.prompt": in_tok,
+                                "llm.token_count.completion": out_tok,
+                                "llm.token_count.total": in_tok + out_tok,
+                                "llm.token_count.prompt_details.cache_read": cache_read,
+                                "llm.token_count.prompt_details.cache_write": cache_write,
+                                "output.value": "".join(getattr(c, "delta_text", "") or "" for c in chunks)[:2000],
+                            }
+                        )
+                        if failure is not None:
+                            llm_span.record_error(failure)
                         if probe_claimed:
                             profile.breaker.release_probe()
                         if ctx is not None:
@@ -617,6 +647,7 @@ class LLMPool:
 
                             await meter(profile, messages, system, tools, chunks, started, failure, wire=wire)
                     finally:
+                        otel_cm.__exit__(None, None, None)
                         wire_scope.__exit__(None, None, None)
             if revision is not None:
                 # A user may replace/reset the chain while an old provider is in
